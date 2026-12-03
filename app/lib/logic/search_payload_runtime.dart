@@ -243,6 +243,7 @@ String _searchRequestKey(
   bool deferSideSurfaces = false,
   String searchMode = '',
   String resultType = '',
+  String cursor = '',
   int offset = 0,
   int? revision,
   int? revisionWaitMs,
@@ -251,7 +252,7 @@ String _searchRequestKey(
   final storageScopeId = read(authProvider).storageScopeId;
   final normalizedSearchMode =
       searchMode.isNotEmpty ? searchMode : classifySearchQueryMode(query);
-  return '$storageScopeId|$limit|$normalizedQuery|${deferSideSurfaces ? 'tracks_first' : 'full'}|$normalizedSearchMode|$resultType|$offset|${revision ?? 0}|${revisionWaitMs ?? 0}';
+  return '$storageScopeId|$limit|$normalizedQuery|${deferSideSurfaces ? 'tracks_first' : 'full'}|$normalizedSearchMode|$resultType|$offset|$cursor|${revision ?? 0}|${revisionWaitMs ?? 0}';
 }
 
 Future<SearchFetchResult> fetchSearchPayload(
@@ -262,6 +263,7 @@ Future<SearchFetchResult> fetchSearchPayload(
   bool deferSideSurfaces = false,
   String searchMode = '',
   String resultType = '',
+  String cursor = '',
   int offset = 0,
   int? revision,
   int? revisionWaitMs,
@@ -280,6 +282,7 @@ Future<SearchFetchResult> fetchSearchPayload(
     deferSideSurfaces: deferSideSurfaces,
     searchMode: normalizedSearchMode,
     resultType: resultType,
+    cursor: cursor,
     offset: offset,
     revision: revision,
     revisionWaitMs: revisionWaitMs,
@@ -306,7 +309,7 @@ Future<SearchFetchResult> fetchSearchPayload(
         proxyControlHttpClient.post(
           buildProxyUri('/search'),
           headers: {'Content-Type': 'application/json'},
-          body: jsonEncode(body),
+          body: jsonEncode({ ...body, if (cursor.isNotEmpty) 'cursor': cursor }),
         ),
         timeout,
       );

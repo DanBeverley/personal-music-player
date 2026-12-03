@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Iterable, Optional
 import time
+from typing import Any, Iterable, Optional
 
 from ..runtime_context import resolve_server
 
@@ -67,8 +67,9 @@ class SearchServerAdapter:
         if remaining <= 0:
             return None
         admission = self.raw.search_upstream_admission
-        wait_seconds = min(remaining, max(0.0, float(
-            getattr(self.raw, "search_admission_wait_seconds", 0) or 0)))
+        wait_seconds = min(
+            remaining, max(0.0, float(getattr(self.raw, "search_admission_wait_seconds", 0) or 0))
+        )
         if not admission.acquire(timeout=wait_seconds):
             return None
         try:

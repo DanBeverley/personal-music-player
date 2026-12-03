@@ -385,36 +385,6 @@ def catalog_import_coverage_report(
 
 
 
-def _append_catalog_backfill_seed(
-    seeds: List[Dict[str, Any]],
-    seen: set[str],
-    query: str,
-    *,
-    seed_type: str,
-    priority: float,
-) -> None:
-    normalized_query = _text(query)
-    query_key = normalize_track_title(normalized_query)
-    if not query_key or query_key in seen:
-        return
-    seen.add(query_key)
-    seeds.append(
-        {
-            "query": normalized_query,
-            "seed_type": seed_type,
-            "priority": float(priority or 0.0),
-        }
-    )
-
-
-
-
-
-
-
-
-
-
 def populate_catalog_from_user_signals(
     server: Any,
     *,

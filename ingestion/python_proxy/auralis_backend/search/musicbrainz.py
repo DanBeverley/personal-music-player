@@ -94,14 +94,6 @@ def _identity_text(value: Any) -> str:
     return " ".join(re.sub(r"[^\w]+", " ", normalized).split())
 
 
-def _first_text(values: Iterable[Any]) -> str:
-    for value in values:
-        text = _text(value)
-        if text:
-            return text
-    return ""
-
-
 def _artist_credit_name(artist_credit: Any) -> str:
     if not isinstance(artist_credit, list):
         return ""

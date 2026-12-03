@@ -3,12 +3,12 @@ import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'artist_identity.dart';
 import 'audio_provider_recommendation.dart';
 import 'auth_provider.dart';
 import 'assistant_identity.dart';
 import 'cloud_search_queries.dart';
 import 'history_manager.dart';
-import 'interaction_events.dart';
 import 'library_catalog_provider.dart';
 import 'playback_models.dart';
 import 'proxy_runtime.dart';
@@ -32,72 +32,25 @@ Future<Map<String, dynamic>?> resolveArtistReference(
   ProviderReader read,
   Map<String, dynamic> artist,
 ) async {
-  final directId = (artist['id'] ?? artist['browseId'] ?? artist['artist_id'])
-          ?.toString()
-          .trim() ??
-      '';
-  final resolutionStatus =
-      artist['resolution_status']?.toString().trim().toLowerCase() ?? '';
-  final isCanonicalBrowseId = directId.startsWith('UC');
-  if (directId.isNotEmpty &&
-      isCanonicalBrowseId &&
-      resolutionStatus != 'derived_from_track') {
-    return <String, dynamic>{...artist, 'id': directId};
+  final directId = catalogArtistId(artist);
+  if (directId != null && artist['resolution_status'] != 'derived_from_track') {
+    return {...artist, 'id': directId};
   }
-  final artistName = artist['name']?.toString().trim() ?? '';
-  if (artistName.isEmpty) return null;
-  Map<String, dynamic>? payload;
-  try {
-    final response = await runSearchRequest(
-      appHttpClient.post(
-        buildProxyUri('/resolve_artist'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'query': artistName,
-          'anchor_artist_id': directId,
-          'limit': 4,
-          'user_scope_id': read(authProvider).storageScopeId,
-          'search_mode': 'entity',
-          'defer_side_surfaces': true,
-        }),
-      ),
-      const Duration(seconds: 12),
-    );
-    if (response.statusCode == 200) {
-      payload = jsonDecode(response.body) as Map<String, dynamic>;
-    }
-  } catch (_) {
-    payload = null;
-  }
-  final directArtist = payload?['artist'];
-  if (directArtist is Map) {
-    final resolved = Map<String, dynamic>.from(directArtist);
-    final resolvedId =
-        (resolved['id'] ?? resolved['browseId'])?.toString().trim() ?? '';
-    if (resolvedId.isNotEmpty) {
-      return <String, dynamic>{...resolved, 'id': resolvedId};
-    }
-  }
-  final candidates = (payload?['artists'] as List<dynamic>? ?? const [])
-      .whereType<Map>()
-      .map((entry) => Map<String, dynamic>.from(entry))
-      .toList(growable: false);
-  if (candidates.isEmpty) {
-    return isCanonicalBrowseId
-        ? <String, dynamic>{...artist, 'id': directId}
-        : null;
-  }
-  final normalizedName = artistName.toLowerCase();
-  final resolved = candidates.firstWhere(
-    (candidate) =>
-        candidate['name']?.toString().trim().toLowerCase() == normalizedName,
-    orElse: () => candidates.first,
+
+  final name = (artist['name'] ?? artist['artist'] ?? artist['channel'] ?? '')
+      .toString()
+      .trim();
+  if (name.isEmpty) return null;
+  final scope = read(authProvider).storageScopeId;
+  final result = await fetchSearchPayload(
+    read,
+    name,
+    limit: 12,
+    timeout: const Duration(seconds: 12),
+    resultType: 'artists',
   );
-  final resolvedId =
-      (resolved['id'] ?? resolved['browseId'])?.toString().trim() ?? '';
-  return resolvedId.isEmpty
-      ? null
-      : <String, dynamic>{...resolved, 'id': resolvedId};
+  if (read(authProvider).storageScopeId != scope) return null;
+  return findArtistReference(artist, result.payload ?? const {});
 }
 
 class TrackDetailsNotifier extends StateNotifier<Map<String, dynamic>?> {
@@ -127,79 +80,6 @@ final trackDetailsProvider =
   return TrackDetailsNotifier(ref);
 });
 
-class AlbumSearchNotifier extends StateNotifier<List<Map<String, dynamic>>> {
-  final Ref ref;
-  int _requestVersion = 0;
-
-  AlbumSearchNotifier(this.ref) : super(const []);
-  bool isLoading = false;
-
-  Future<void> search(String query) async {
-    final requestVersion = ++_requestVersion;
-    isLoading = true;
-    state = [...state];
-    try {
-      final body = await buildSemanticSearchRequestBody(
-        ref.read,
-        query,
-        limit: 12,
-      );
-      final res = await proxyControlHttpClient
-          .post(
-            buildProxyUri('/search_albums'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 10));
-      if (requestVersion != _requestVersion) return;
-      if (res.statusCode == 200) {
-        final payload = jsonDecode(res.body) as Map<String, dynamic>;
-        final albums = (payload['albums'] as List<dynamic>? ?? const []);
-        state = albums
-            .map((album) => Map<String, dynamic>.from(album as Map))
-            .toList(growable: false);
-        debugProxyLog(
-          'search',
-          'album query="$query" status=200 results=${state.length} diagnostics=${compactDiagnosticValue(payload['diagnostics'])}',
-        );
-        unawaited(
-          recordProxySearchEvent(
-            query,
-            resultCount: state.length,
-            searchScope: 'album',
-          ),
-        );
-      } else {
-        debugProxyLog(
-          'search',
-          'album query="$query" status=${res.statusCode} body=${res.body}',
-        );
-        state = const [];
-      }
-    } catch (error) {
-      debugProxyLog('search', 'album query="$query" error=$error');
-      if (requestVersion != _requestVersion) return;
-      state = const [];
-    } finally {
-      if (requestVersion == _requestVersion) {
-        isLoading = false;
-        state = [...state];
-      }
-    }
-  }
-
-  void clear() {
-    _requestVersion++;
-    isLoading = false;
-    state = const [];
-  }
-}
-
-final albumSearchProvider =
-    StateNotifierProvider<AlbumSearchNotifier, List<Map<String, dynamic>>>(
-        (ref) {
-  return AlbumSearchNotifier(ref);
-});
 
 class AlbumDetailsState {
   final bool isLoading;
@@ -256,84 +136,6 @@ final albumDetailsProvider =
   return AlbumDetailsNotifier(ref);
 });
 
-class ArtistSearchNotifier extends StateNotifier<List<Map<String, dynamic>>> {
-  final Ref ref;
-  int _requestVersion = 0;
-  bool isLoading = false;
-
-  ArtistSearchNotifier(this.ref) : super(const []);
-
-  Future<void> search(String query) async {
-    final trimmed = query.trim();
-    if (trimmed.isEmpty) {
-      clear();
-      return;
-    }
-    final requestVersion = ++_requestVersion;
-    isLoading = true;
-    state = [...state];
-    try {
-      final body = await buildSemanticSearchRequestBody(
-        ref.read,
-        trimmed,
-        limit: 12,
-      );
-      final res = await proxyControlHttpClient
-          .post(
-            buildProxyUri('/search_artists'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 10));
-      if (requestVersion != _requestVersion) return;
-      if (res.statusCode == 200) {
-        final payload = jsonDecode(res.body) as Map<String, dynamic>;
-        final artists = (payload['artists'] as List<dynamic>? ?? const []);
-        state = artists
-            .map((artist) => Map<String, dynamic>.from(artist as Map))
-            .toList(growable: false);
-        debugProxyLog(
-          'search',
-          'artist query="$trimmed" status=200 results=${state.length} diagnostics=${compactDiagnosticValue(payload['diagnostics'])}',
-        );
-        unawaited(
-          recordProxySearchEvent(
-            trimmed,
-            resultCount: state.length,
-            searchScope: 'artist',
-          ),
-        );
-      } else {
-        debugProxyLog(
-          'search',
-          'artist query="$trimmed" status=${res.statusCode} body=${res.body}',
-        );
-        state = const [];
-      }
-    } catch (error) {
-      debugProxyLog('search', 'artist query="$trimmed" error=$error');
-      if (requestVersion != _requestVersion) return;
-      state = const [];
-    } finally {
-      if (requestVersion == _requestVersion) {
-        isLoading = false;
-        state = [...state];
-      }
-    }
-  }
-
-  void clear() {
-    _requestVersion++;
-    isLoading = false;
-    state = const [];
-  }
-}
-
-final artistSearchProvider =
-    StateNotifierProvider<ArtistSearchNotifier, List<Map<String, dynamic>>>(
-        (ref) {
-  return ArtistSearchNotifier(ref);
-});
 
 class RecommendedArtistsNotifier
     extends StateNotifier<List<Map<String, dynamic>>> {
@@ -607,6 +409,17 @@ class ArtistDetailsState {
   });
 }
 
+final artistOverviewProvider = FutureProvider.autoDispose
+    .family<Map<String, dynamic>, String>((ref, artistId) async {
+  final response = await appHttpClient
+      .get(buildProxyUri(artistOverviewPath(artistId)))
+      .timeout(const Duration(seconds: 14));
+  if (response.statusCode != 200) {
+    throw StateError('Artist unavailable');
+  }
+  return jsonDecode(response.body) as Map<String, dynamic>;
+});
+
 class ArtistDetailsNotifier extends StateNotifier<ArtistDetailsState> {
   final Ref ref;
   int _requestVersion = 0;
@@ -622,16 +435,8 @@ class ArtistDetailsNotifier extends StateNotifier<ArtistDetailsState> {
     final requestVersion = ++_requestVersion;
     state = const ArtistDetailsState(isLoading: true);
     try {
-      final res = await appHttpClient
-          .get(buildProxyUri('/artist/$artistId'))
-          .timeout(const Duration(seconds: 14));
+      final payload = await ref.read(artistOverviewProvider(artistId).future);
       if (requestVersion != _requestVersion) return;
-      if (res.statusCode != 200) {
-        state = const ArtistDetailsState(error: 'Artist unavailable.');
-        return;
-      }
-
-      final payload = jsonDecode(res.body) as Map<String, dynamic>;
       state = ArtistDetailsState(artist: payload);
     } catch (_) {
       if (requestVersion != _requestVersion) return;

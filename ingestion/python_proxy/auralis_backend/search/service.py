@@ -13,14 +13,14 @@ import weakref
 from uuid import uuid4
 from typing import Any, Dict, List
 
-from ..domain.catalog import cache_search_payload, normalized_popularity
+from ..domain.catalog import cache_search_payload, normalize_artist_name
 from ..recommend.store_runtime import open_recommendation_store_connection
 from ..storage.cache_runtime import retained_size
 from .intelligence import search_query_key, load_catalog_artist_records
 from ..storage.artist_artwork import register_artist_metadata_listener, attach_persisted_artist_artwork, artist_artwork_is_pending
 from .runtime import search_canonical_album_for_track
 from .pipeline import rank_provider_inventory, normalize_provider_top
-from .runtime import search_artists_direct_cached, semantic_search_suggestion_items
+from .runtime import semantic_search_suggestion_items
 from .server_adapter import SearchServerAdapter
 from .upstream_runtime import normalize_song_result, _search_http_deadline
 
@@ -39,6 +39,16 @@ _SURFACES = ('tracks', 'artists', 'albums', 'playlists')
 _OWNERS = weakref.WeakSet()
 _MEMORY_IDLE_SECONDS = 1800
 _METADATA_MAX_PASSES = 48
+_COMMUNITY_REFRESH_SECONDS = 8 * 60 * 60
+_COMMUNITY_EMPTY_SECONDS = 30 * 60
+_COMMUNITY_RETRY_SECONDS = 60
+_COMMUNITY_PAGE_SIZE = 24
+_COMMUNITY_DETAIL_LIMIT = 100
+_COMMUNITY_SAMPLE_SECONDS = 10 * 60
+_COMMUNITY_STALE_SECONDS = 24 * 60 * 60
+_COMMUNITY_ANCHORS = 8
+_COMMUNITY_SCHEDULE_PER_READ = 2
+_COMMUNITY_RESULT_LIMIT = 6
 
 
 def prune_search_memory(now=None):
@@ -79,6 +89,11 @@ def _unique(items):
 
 def _key(query):
     return _NAMESPACE + search_query_key(query)
+
+
+def _public_playlist_id(value):
+    identity = str(value or '').removeprefix('VL')
+    return identity if re.fullmatch(r'PL[A-Za-z0-9_-]{10,126}', identity) else ''
 
 
 def _empty_inventory(snapshot):
@@ -180,7 +195,7 @@ class SearchService:
             if current is not None:
                 self._snapshots.move_to_end(key)
                 self._accessed[key] = time.time()
-                return deepcopy(current)
+                return current
         connection = None
         try:
             connection = open_recommendation_store_connection(self._server)
@@ -195,10 +210,12 @@ class SearchService:
             with self._condition:
                 if key not in self._snapshots:
                     self._remember(key,snapshot)
-                return deepcopy(self._snapshots[key])
+                return self._snapshots[key]
         return None
 
     def _remember(self, key, snapshot):
+        # Published revisions are replaced as a unit. Read paths may borrow one
+        # revision and copy only the public page. Writers build their own copy.
         self._snapshots[key] = snapshot
         self._accessed[key] = time.time()
         self._snapshots.move_to_end(key)
@@ -604,11 +621,11 @@ class SearchService:
         result['diagnostics']={'ranking_backend':'provider_search_v1','search_snapshot_hit':hit,
             'search_snapshot_revision':snapshot['revision'],'inventory_id':inventory,
             'search_pending_surfaces':pending,'search_exhausted_surfaces':[],
-            'search_failed_sources':failed,'provider_states':states,
-            'provider_counts':snapshot.get('latest_provider_counts',
-                {k:len(v) for k,v in snapshot.get('provider_shelves',{}).items()}),
+            'search_failed_sources':failed,'provider_states':dict(states),
+            'provider_counts':dict(snapshot.get('latest_provider_counts',
+                {k:len(v) for k,v in snapshot.get('provider_shelves',{}).items()})),
             'search_refresh_retained':snapshot.get('latest_refresh_empty') is True,
-            'inventory_count':len(snapshot.get('tracks') or []),'ranking':snapshot.get('ranking'),
+            'inventory_count':len(snapshot.get('tracks') or []),'ranking':deepcopy(snapshot.get('ranking')),
             'results_age_seconds':round(time.time()-snapshot['fetched_at'],2),
             'results_stale':_snapshot_stale(snapshot,time.time()),
             'metadata_state':snapshot.get('metadata_state'),'request_ms':round((time.perf_counter()-started)*1000),
@@ -630,7 +647,7 @@ class SearchService:
                 return {'status':'success','pagination_expired':True}
             if not snapshot or snapshot['inventory_id']!=match[1]:
                 with self._condition:
-                    snapshot=deepcopy(self._snapshots.get(key+'||'+match[1]))
+                    snapshot=self._snapshots.get(key+'||'+match[1])
             if snapshot is None:
                 return {'status':'success','pagination_expired':True}
             return self._response(req,snapshot,hit=True,started=started)
@@ -642,7 +659,7 @@ class SearchService:
             with self._condition:
                 while snapshot and snapshot['revision']<=since and time.monotonic()<deadline:
                     self._condition.wait(timeout=max(0,deadline-time.monotonic()))
-                    snapshot=deepcopy(self._snapshots.get(key))
+                    snapshot=self._snapshots.get(key)
             if not snapshot or snapshot['revision']<=since:
                 return {'status':'success','not_modified':True,'diagnostics':{
                     'search_snapshot_revision':since,'revision_wait_timed_out':True,'ranking_backend':'provider_search_v1'}}
@@ -687,13 +704,14 @@ class SearchService:
                 snapshot={**snapshot,'metadata_state':'pending'}
             self._schedule(key,snapshot,refresh=refresh)
 
-    def search_albums(self, req):
-        return self.search(req)
-
-    def search_artists(self, req):
-        return self.search(req)
-
     def search(self, req):
+        if req.result_type == 'community_playlists':
+            return self.community_playlists(req.anchor_artist_hints, getattr(req, 'known_home_version', None))
+        if req.result_type == 'community_playlist':
+            return self.playlist_details(
+                req.query, community=True,
+                offset=req.offset if req.context_surface == 'community_detail' else None,
+            )
         started=time.perf_counter()
         trace=None
         if hasattr(self._server,'_trace_start'):
@@ -719,29 +737,232 @@ class SearchService:
             raise
 
 
-    def playlist_details(self, playlist_id: str) -> Dict[str, Any]:
+    def community_playlists(self, artists, edition=None):
+        anchors = {}
+        for artist in artists[:12]:
+            artist = artist.strip()
+            if 0 < len(artist) <= 100 and (key := normalize_artist_name(artist)):
+                anchors.setdefault(key, artist)
+        rows, scheduled_count = [], 0
+        now = time.time()
+        warming = unavailable = False
+        for identity, artist in list(anchors.items())[:_COMMUNITY_ANCHORS]:
+            key = _NAMESPACE + 'community||' + identity
+            snapshot = self._load(key) or {}
+            with self._condition:
+                pending = key in self._pending
+            expired = snapshot.get('retry_at', 0) <= now or not snapshot.get('expanded')
+            if expired and not pending and scheduled_count < _COMMUNITY_SCHEDULE_PER_READ:
+                pending = self._schedule_community(key, artist)
+                scheduled_count += int(pending)
+                unavailable |= not pending
+            warming |= pending or expired
+            unavailable |= snapshot.get('provider_unavailable', False)
+            if now - snapshot.get('validated_at', snapshot.get('fetched_at', 0)) <= _COMMUNITY_STALE_SECONDS:
+                if (playlists := snapshot.get('playlists')):
+                    rows.append(playlists)
+        # Interleave independently matched listening interests.
+        picks, seen, creators = [], set(), {}
+        if rows:
+            shift = max(0, edition or 0) % len(rows)
+            rows = rows[shift:] + rows[:shift]
+        for depth in range(2):
+            for row in rows:
+                for item in row[depth:]:
+                    identity = item['id']
+                    creator = normalize_artist_name(item['author'])
+                    sample = set(item.get('sample_ids') or ())
+                    if (identity in seen or creators.get(creator, 0) >= 2
+                            or any(len(sample & other) * 4 >= 3 * max(len(sample), len(other), 1)
+                                   for _, other in picks)):
+                        continue
+                    picks.append((item, sample))
+                    seen.add(identity)
+                    creators[creator] = creators.get(creator, 0) + 1
+                    break
+                if len(picks) >= 8:
+                    break
+            if len(picks) >= 8:
+                break
+        return {
+            'playlists': [{key: value for key, value in item.items() if key != 'sample_ids'}
+                          for item, _ in picks],
+            'warming': warming,
+            'status': 'ready' if picks else 'warming' if warming
+                      else 'unavailable' if unavailable else 'empty',
+        }
+
+    def _schedule_community(self, key, artist):
+        with self._condition:
+            if key in self._pending:
+                return True
+            if not _BACKGROUND_ADMISSION.acquire(blocking=False):
+                return False
+            self._pending.add(key)
+
+        def finish(_future=None):
+            with self._condition:
+                self._pending.discard(key)
+            _BACKGROUND_ADMISSION.release()
+
+        def run():
+            failed = False
+            previous = self._load(key) or {}
+            try:
+                playlists = self._fetch_community_playlists(artist)
+            except Exception as exc:
+                print(f'[EBB:search] event=community_failed error={type(exc).__name__}', flush=True)
+                playlists, failed = [], True
+            now = time.time()
+            wait_seconds = (_COMMUNITY_RETRY_SECONDS if failed else
+                            _COMMUNITY_REFRESH_SECONDS if playlists else _COMMUNITY_EMPTY_SECONDS)
+            validated_at = now
+            if failed:
+                validated_at = previous.get('validated_at', previous.get('fetched_at', 0))
+                if now - validated_at <= _COMMUNITY_STALE_SECONDS:
+                    playlists = previous.get('playlists') or []
+            self._publish(key, {
+                'schema': 1, 'revision': int(now * 1000), 'inventory_id': uuid4().hex,
+                'fetched_at': now, 'retry_at': now + wait_seconds,
+                'playlists': playlists, 'provider_unavailable': failed,
+                'validated_at': validated_at, 'expanded': True,
+            })
+
+        try:
+            _SEARCH_BACKGROUND.submit(run).add_done_callback(finish)
+        except RuntimeError:
+            finish()
+            return False
+        return True
+
+    def _fetch_community_playlists(self, artist):
+        server = self._search_server()
+        deadline = time.monotonic() + 6
+
+        def retrieve(call):
+            def bounded():
+                token = _search_http_deadline.set(deadline)
+                try:
+                    return call()
+                finally:
+                    _search_http_deadline.reset(token)
+            future = server.submit_search_upstream(bounded, deadline=deadline)
+            if future is None:
+                raise TimeoutError('community provider unavailable')
+            try:
+                return future.result(timeout=max(.01, deadline - time.monotonic()))
+            finally:
+                future.cancel()
+
+        found = retrieve(lambda: self._server.ytmusic.search(
+            artist, filter='community_playlists', limit=_COMMUNITY_RESULT_LIMIT,
+        ))
+        identities = dict.fromkeys(_public_playlist_id(row.get('browseId') or row.get('playlistId'))
+                                   for row in found or [] if isinstance(row, dict))
+        identities.pop('', None)
+        anchor = normalize_artist_name(artist)
+        picks = []
+        unavailable = False
+        for identity in list(identities)[:4]:
+            try:
+                playlist = retrieve(lambda: self._server.ytmusic.get_playlist(identity, limit=24))
+            except Exception:
+                unavailable = True
+                continue
+            if not playlist or playlist.get('privacy') != 'PUBLIC':
+                continue
+            author = self._server.extract_artist(playlist)
+            title = str(playlist.get('title') or '').strip()
+            if not title or not author or author == 'Unknown Artist':
+                continue
+            artists_by_track = {
+                row['videoId']: {normalize_artist_name(credit.get('name'))
+                    for credit in row.get('artists') or [] if isinstance(credit, dict)}
+                for row in (playlist.get('tracks') or [])[:24]
+                if isinstance(row, dict) and row.get('isAvailable') is not False
+                and re.fullmatch(r'[A-Za-z0-9_-]{11}', str(row.get('videoId') or ''))
+            }
+            matches = sum(anchor in credits for credits in artists_by_track.values())
+            if len(artists_by_track) < 4 or matches < 2:
+                continue
+            now = time.time()
+            self._publish(_NAMESPACE + 'community-detail||' + identity, {
+                'schema': 1, 'revision': int(now * 1000), 'inventory_id': uuid4().hex,
+                'fetched_at': now, 'retry_at': now + _COMMUNITY_SAMPLE_SECONDS,
+                'sample': (playlist.get('tracks') or [])[:_COMMUNITY_PAGE_SIZE],
+                'track_count': playlist.get('trackCount'),
+            })
+            picks.append({
+                'id': identity, 'title': title, 'author': author,
+                'thumbnail': self._server.extract_thumbnail(playlist),
+                'provider': 'ytmusic', 'matching_tracks': matches,
+                'artist_count': len(set().union(*artists_by_track.values()) - {''}),
+                'sample_ids': list(artists_by_track),
+            })
+        if unavailable and not picks:
+            raise TimeoutError('community playlists could not be verified')
+        return sorted(picks, key=lambda row: (-row['artist_count'], -row['matching_tracks']))[:3]
+
+    def playlist_details(self, playlist_id: str, *, community: bool = False,
+                         offset: int | None = None) -> Dict[str, Any]:
         normalized_id = str(playlist_id or "").strip()
+        if community:
+            normalized_id = _public_playlist_id(normalized_id)
         if not normalized_id:
-            return {"status": "success", "playlist": {}, "tracks": []}
-        payload = self._search_server().search_upstream_call_with_retry(
+            return {"status": "not_public" if community else "success",
+                    "playlist": {}, "tracks": []}
+        paged = community and offset is not None
+        page_start = max(0, min(_COMMUNITY_DETAIL_LIMIT, offset or 0))
+        fetch_limit = min(_COMMUNITY_DETAIL_LIMIT, page_start + _COMMUNITY_PAGE_SIZE) if paged else 100
+        cached = self._load(_NAMESPACE + 'community-detail||' + normalized_id) if paged and page_start == 0 else None
+        sample = cached.get("sample") if cached and cached.get("retry_at", 0) > time.time() else None
+        server = self._search_server()
+        raw = server.search_upstream_call_with_retry(
             lambda: self._server.ytmusic.get_playlist(
                 playlistId=normalized_id,
-                limit=100,
+                limit=1 if sample else fetch_limit,
             ),
-            default={},
+            default=None if community else {},
         )
-        payload = dict(payload or {})
+        payload = dict(raw or {})
+        if community:
+            privacy = payload.get("privacy")
+            if privacy in {"PRIVATE", "UNLISTED"}:
+                return {"status": "not_public", "playlist": {}, "tracks": []}
+            if privacy != "PUBLIC":
+                return {"status": "temporarily_unavailable", "playlist": {}, "tracks": []}
+        raw_tracks = payload.get("tracks") or []
+        if sample:
+            # The small live read rechecks visibility. When the first track
+            # or count changed, fetch a fresh first page before exposing rows.
+            first = raw_tracks[0].get("videoId") if raw_tracks and isinstance(raw_tracks[0], dict) else None
+            cached_first = sample[0].get("videoId") if isinstance(sample[0], dict) else None
+            if first and first == cached_first and payload.get("trackCount") == cached.get("track_count"):
+                raw_tracks = sample
+            else:
+                fresh = server.search_upstream_call_with_retry(
+                    lambda: self._server.ytmusic.get_playlist(
+                        playlistId=normalized_id, limit=fetch_limit), default=None)
+                if not fresh or fresh.get("privacy") != "PUBLIC":
+                    status = ("not_public" if fresh and fresh.get("privacy") in {"PRIVATE", "UNLISTED"}
+                              else "temporarily_unavailable")
+                    return {"status": status, "playlist": {}, "tracks": []}
+                payload = fresh
+                raw_tracks = payload.get("tracks") or []
         tracks: List[Dict[str, Any]] = []
         seen: set[str] = set()
-        for raw_track in payload.get("tracks") or []:
-            track = self._search_server().normalize_track(raw_track)
+        for index, raw_track in enumerate(raw_tracks[:fetch_limit]):
+            if community and (not isinstance(raw_track, dict) or raw_track.get("isAvailable") is False):
+                continue
+            track = server.normalize_track(raw_track)
             if track is None:
                 continue
             track_id = str(track.get("id") or "").strip()
             if not track_id or track_id in seen:
                 continue
             seen.add(track_id)
-            tracks.append(track)
+            if index >= page_start:
+                tracks.append(track)
         playlist = {
             "id": normalized_id,
             "name": payload.get("title") or "Playlist",
@@ -751,69 +972,17 @@ class SearchService:
             "author": self._server.extract_artist(payload),
             "track_count": len(tracks),
             "provider": "ytmusic",
-            "tracks": tracks,
+            **({} if community else {"tracks": tracks}),
         }
         cache_search_payload(tracks=tracks, artists=[], albums=[])
-        return {"status": "success", "playlist": playlist, "tracks": tracks}
+        result = {"status": "success", "playlist": playlist, "tracks": tracks}
+        if paged:
+            count = payload.get("trackCount")
+            result["next_offset"] = fetch_limit if (
+                fetch_limit < _COMMUNITY_DETAIL_LIMIT and len(raw_tracks) >= fetch_limit
+                and (not isinstance(count, int) or count > fetch_limit)) else None
+        return result
 
-    def resolve_artist(self, req):
-        started_at = time.perf_counter()
-        query = self._search_server().trim_text(req.query)
-        requested_artist_id = self._search_server().trim_text(
-            getattr(req, "anchor_artist_id", "")
-        )
-        try:
-            artists = search_artists_direct_cached(
-                query,
-                max(1, min(req.limit or 4, 4)),
-                server=self._server,
-            )
-            error = ""
-        except Exception as exc:
-            artists = []
-            error = str(exc)
-        normalized_query = self._search_server().normalize_text(query)
-        resolved = next(
-            (
-                artist
-                for artist in artists
-                if requested_artist_id
-                and str(
-                    artist.get("provider_artist_id")
-                    or artist.get("id")
-                    or ""
-                ).strip()
-                == requested_artist_id
-            ),
-            None,
-        )
-        if resolved is None:
-            exact_matches = [
-                artist
-                for artist in artists
-                if self._search_server().normalize_text(artist.get("name"))
-                == normalized_query
-            ]
-            resolved = max(
-                exact_matches,
-                key=lambda artist: (
-                    normalized_popularity(artist),
-                    bool(str(artist.get("thumbnail") or "").strip()),
-                ),
-                default=artists[0] if artists else None,
-            )
-        return {
-            "status": "success",
-            "artist": resolved,
-            "artists": artists,
-            "diagnostics": {
-                "ranking_backend": "canonical_artist_resolver_v1",
-                "request_ms": int((time.perf_counter() - started_at) * 1000),
-                "candidate_count": len(artists),
-                "resolved": resolved is not None,
-                "error": error,
-            },
-        }
 
     def suggest(self, req):
         server = self._server

@@ -51,10 +51,57 @@ def _json_loads(value: Any) -> Dict[str, Any]:
     return dict(parsed) if isinstance(parsed, dict) else {}
 
 
+def link_provider_title_aliases(items: List[Dict[str, Any]]) -> None:
+    """Link bilingual provider titles only through exact native title + artist ID.
+
+    Alternate titles come from provider text, never the submitted query. An
+    artist name, duration or album match alone cannot bridge two recordings.
+    """
+    groups = {}
+    for item in items:
+        segments = [part.strip() for part in re.split(r"\s+(?:-|–|—|\||/)\s+", _text(item.get("title"))) if part.strip()]
+        if len(segments) < 2:
+            continue
+        artists = set(item.get("artist_ids") or []) | {item.get("artist_id")}
+        for segment in segments[:4]:
+            native = search_folded_key(segment)
+            if len(native) < 6 or sum(c.isalpha() and not c.isascii() for c in native) < 2:
+                continue
+            for artist in artists - {None, ""}:
+                groups.setdefault((artist, native), []).append((item, segments[:4]))
+    for matches in groups.values():
+        if len(matches) < 2:
+            continue
+        aliases = list(dict.fromkeys(title for _, parts in matches for title in parts))[:16]
+        for item, _ in matches:
+            item["title_aliases"] = list(dict.fromkeys([*search_title_aliases(item), *aliases]))[:32]
+
+
+def search_title_aliases(item: Dict[str, Any]) -> List[str]:
+    """Read alternate titles supplied on the recording itself."""
+    values = []
+    for field in (
+        "title_aliases", "alternate_titles", "native_title", "original_title",
+        "romanized_title", "translated_title",
+    ):
+        raw = item.get(field) or []
+        for value in raw if isinstance(raw, (list, tuple)) else [raw]:
+            title = value.get("name") or value.get("title") if isinstance(value, dict) else value
+            title = _text(title)
+            if title and title not in values:
+                values.append(title)
+    return values[:32]
+
+
 def search_query_key(query: str) -> str:
     # Apostrophes within words are optional in typed queries. Keep this
     # normalization local to Search so catalog identities do not change.
     return normalize_track_title(re.sub(r"(?<=\w)['’](?=\w)", "", str(query or "")))
+
+
+def search_folded_key(value: str) -> str:
+    text = unicodedata.normalize("NFKD", search_query_key(value).casefold())
+    return "".join(char for char in text if not unicodedata.combining(char)).replace("đ", "d")
 
 
 def search_spacing_equivalent(query: str, candidate: str) -> bool:

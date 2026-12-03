@@ -16,26 +16,6 @@ def feed_session_key(server: Any, session_id: str) -> str:
     return f"reco:feed:{server._recommendation_trim_text(session_id)}"
 
 
-def _store_feed_session(server: Any, session: Dict[str, Any]) -> None:
-    if not isinstance(session, dict):
-        return
-    session_id = server._recommendation_trim_text(session.get("session_id"))
-    if not session_id:
-        return
-    ttl_seconds = max(int(server.RECOMMENDATION_FEED_SESSION_TTL_SECONDS or 0), 60)
-    payload = deepcopy(session)
-    with _FEED_LOCK:
-        _FEED_SESSIONS[session_id] = payload
-    try:
-        get_session_store().set(
-            feed_session_key(server, session_id),
-            payload,
-            ttl_seconds,
-        )
-    except Exception:
-        return
-
-
 def load_feed_session(server: Any, session_id: str) -> Optional[Dict[str, Any]]:
     normalized_session_id = server._recommendation_trim_text(session_id)
     if not normalized_session_id:

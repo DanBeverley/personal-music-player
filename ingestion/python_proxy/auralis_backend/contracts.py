@@ -29,6 +29,7 @@ class SearchRequest(BaseModel):
     # remains explicit so ordinary full-feed polls never rotate the queue.
     promote_ready_on_launch: bool = False
     launch_token: str = ""
+    known_home_version: Optional[int] = None
     feed_queue_status_only: bool = False
     # Metadata-only queue long poll. The server waits on the per-scope
     # condition until this revision changes, target depth is reached, or the

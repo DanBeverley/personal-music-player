@@ -1,3 +1,4 @@
+import '../logic/artist_identity.dart';
 import '../logic/search_semantics.dart';
 import '../logic/track_metadata.dart';
 import '../logic/charts_provider.dart' show ChartQuery, ChartsSnapshot;
@@ -171,7 +172,7 @@ class CatalogApi {
 
   Future<Map<String, dynamic>> artist(String id) =>
       _snapshot('artist:$id',
-          () => _get('/artist/${Uri.encodeComponent(id)}?view=overview'),
+          () => _get(artistOverviewPath(id)),
           (value) => (value['name'] as String?)?.isNotEmpty == true);
 
   Future<List<Map<String, dynamic>>> artistWorks(

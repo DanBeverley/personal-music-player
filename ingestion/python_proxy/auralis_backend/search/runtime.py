@@ -17,7 +17,6 @@ from .intelligence import load_fuzzy_catalog_entity_memories, search_spacing_equ
 from .server_adapter import SearchServerAdapter, adapt_search_server
 from .upstream_runtime import (
     search_artists as resolve_search_artists,
-    search_artists_direct as resolve_search_artists_direct,
     ytmusic_song_search as resolve_ytmusic_song_search,
 )
 
@@ -149,25 +148,6 @@ def _normalize_playlist_entries(
         if len(output) >= limit:
             break
     return output
-
-
-def search_artists_direct_cached(query: str, limit: int, *, server: Any | None = None, force_refresh: bool = False):
-    server = _resolve_server(server)
-    query = (query or "").strip()
-    limit = max(1, min(limit, 18))
-    if not query:
-        return []
-    cache_key = _search_cache_key(query, limit, server=server)
-    cached = None if force_refresh else lookup_search_result("artists_direct", cache_key)
-    if cached:
-        return [dict(item) for item in cached]
-
-    results = resolve_search_artists_direct(server, query, limit, **({'force_refresh': True} if force_refresh else {}))
-    final_results = [dict(item) for item in list(results or [])[:limit] if isinstance(item, dict)]
-    # `resolve_search_artists_direct` owns this cache namespace. Do not store
-    # the same response twice, and never turn a transient empty provider call
-    # into a ten-minute successful result.
-    return [dict(item) for item in final_results]
 
 
 def search_albums_direct(query: str, limit: int, *, server: Any | None = None, force_refresh: bool = False):

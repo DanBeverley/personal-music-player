@@ -193,24 +193,9 @@ async def recognize_audio(request: Request):
     return await _require_recognition_service().recognize_audio(request)
 
 
-@router.post("/search_albums")
-def search_albums(req: SearchRequest):
-    return _require_search_service().search_albums(req)
-
-
-@router.post("/search_artists")
-def search_artists(req: SearchRequest):
-    return _require_search_service().search_artists(req)
-
-
 @router.get("/search_playlist/{playlist_id}")
 def search_playlist(playlist_id: str):
     return _require_search_service().playlist_details(playlist_id)
-
-
-@router.post("/resolve_artist")
-def resolve_artist(req: SearchRequest):
-    return _require_search_service().resolve_artist(req)
 
 
 @router.post("/recommended_artists")

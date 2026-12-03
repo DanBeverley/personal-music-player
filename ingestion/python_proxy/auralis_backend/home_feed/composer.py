@@ -28,9 +28,6 @@ from ..discovery.inventory import (
 )
 from ..discovery.radio_inventory import (
     ArtistRadioInventory,
-    artist_radio_inventory_from_payload,
-    radio_card_candidates,
-    select_radio_rotation,
 )
 from ..discovery.ranking import admitted_artist_candidates, build_rows_from_pools, _album_identity_keys
 from ..discovery.schema import DiscoveryArtifact, DiscoveryRow
@@ -44,7 +41,6 @@ from .contracts import (
     FeedArtifactRecord,
     artist_identity_aliases,
     evaluate_feed_contract,
-    evaluate_popular_radio_contract,
 )
 from .bundles import with_feed_bundle_manifest
 from .repositories import (
@@ -257,7 +253,10 @@ class ComposeOutcome:
 def artifact_from_record(record: FeedArtifactRecord | None) -> DiscoveryArtifact | None:
     if record is None:
         return None
-    return _artifact_from_dict(dict(record.payload or {}))
+    artifact = _artifact_from_dict(dict(record.payload or {}))
+    if artifact is not None:
+        artifact.rows = [row for row in artifact.rows if row.kind != "popular_radio"]
+    return artifact
 
 
 def artifact_exposure_entries(
@@ -366,32 +365,6 @@ def _visible_track_ids(artifacts: Iterable[DiscoveryArtifact]) -> list[str]:
     return output
 
 
-def _radio_exclusions(
-    artifacts: Sequence[DiscoveryArtifact],
-) -> tuple[set[str], set[str], set[str]]:
-    card_ids: set[str] = set()
-    track_ids: set[str] = set()
-    comparison: set[str] = set()
-    for artifact_index, artifact in enumerate(artifacts):
-        row_cards: set[str] = set()
-        for row in artifact.rows or []:
-            if row.kind != "popular_radio":
-                continue
-            for card in row.items or []:
-                if not isinstance(card, Mapping):
-                    continue
-                card_id = str(card.get("id") or "").strip()
-                if card_id:
-                    card_ids.add(card_id)
-                    row_cards.add(card_id)
-                for track in card.get("tracks") or card.get("items") or []:
-                    if isinstance(track, Mapping):
-                        identity = canonical_item_identity(dict(track), item_type="track")
-                        if identity:
-                            track_ids.add(identity)
-        if artifact_index == len(artifacts) - 1:
-            comparison = row_cards
-    return card_ids, track_ids, comparison
 
 
 def _preserve_complete_optional_rows(
@@ -432,29 +405,15 @@ def _preserve_complete_optional_rows(
         recipe = ROW_RECIPES.get(row.kind)
         if recipe is None or len(row.items or []) < recipe.min_items:
             continue
-        if (
-            row.kind == "popular_radio"
-            and not evaluate_popular_radio_contract(row.items or []).accepted
-        ):
-            continue
-        existing_index = positions.get(row.kind)
-        existing = output[existing_index] if existing_index is not None else None
-        existing_complete = bool(
-            existing is not None
-            and len(existing.items or []) >= recipe.min_items
-            and (
-                row.kind != "popular_radio"
-                or evaluate_popular_radio_contract(existing.items or []).accepted
-            )
-        )
-        if existing_complete:
-            continue
         row = replace(row, meta={**row.meta, 'retained_since': retained_since})
-        if existing_index is None:
+        position = positions.get(row.kind)
+        if position is None:
             positions[row.kind] = len(output)
             output.append(row)
+        elif len(output[position].items or []) < recipe.min_items:
+            output[position] = row
         else:
-            output[existing_index] = row
+            continue
         preserved.append(row.kind)
     order = {kind: index for index, kind in enumerate(ROW_ORDER)}
     output.sort(key=lambda row: order.get(row.kind, len(order)))
@@ -665,76 +624,14 @@ def compose_snapshot_artifact(
             f"{candidate.generation_id}:{max(int(rotation_epoch or 0), 0)}:{reason}"
         ),
     )
-    pools = {name: list(values or []) for name, values in candidate.pools.items()}
+    pools = {
+        name: list(values or [])
+        for name, values in candidate.pools.items()
+        if name != "popular_radio_cards" and not name.startswith("radio_")
+    }
     parent = prior_artifacts[-1] if prior_artifacts else None
     independent_warnings: list[str] = []
-    selected_radio: ArtistRadioInventory | None = None
-    if radio is not None:
-        # Discovery is measured against actual taste evidence and the radio's
-        # own durable exposure ledger. Artists shown by unrelated Home rows are
-        # not proof that the user knows them.
-        known_radio_artists: set[str] = set()
-        for value in (
-            *list(getattr(taste, "listened_artists", []) or []),
-            *list(getattr(taste, "top_artists", []) or []),
-            *list(getattr(taste, "artist_hints", []) or []),
-        ):
-            known_radio_artists.update(artist_identity_aliases(str(value or "")))
-        for artifact in prior_artifacts:
-            for row in artifact.rows or []:
-                if row.kind != "popular_radio":
-                    continue
-                for card in row.items or []:
-                    if isinstance(card, Mapping):
-                        known_radio_artists.update(artist_identity_aliases(card))
-        card_ids, track_ids, comparison = _radio_exclusions(prior_artifacts)
-        selected_radio = select_radio_rotation(
-            radio,
-            excluded_card_ids=card_ids,
-            excluded_track_ids=track_ids,
-            comparison_card_ids=comparison,
-            known_artist_identities=known_radio_artists,
-            epoch=max(int(rotation_epoch or 0), 0),
-        )
-        if selected_radio is not None and selected_radio.is_ready:
-            cards = list(selected_radio.cards or [])
-            previous_radio_artists = {
-                str(
-                    card.get("seed_artist_identity")
-                    or card.get("seed_artist_key")
-                    or card.get("id")
-                    or ""
-                ).strip().casefold()
-                for artifact in prior_artifacts[-1:]
-                for row in artifact.rows or []
-                if row.kind == "popular_radio"
-                for card in row.items or []
-                if isinstance(card, Mapping)
-            }
-            base_radio_report = evaluate_popular_radio_contract(
-                cards,
-                known_artist_identities=known_radio_artists,
-            )
-            radio_report = evaluate_popular_radio_contract(
-                cards,
-                previous_artist_identities=previous_radio_artists,
-                known_artist_identities=known_radio_artists,
-            )
-            if base_radio_report.accepted:
-                pools["popular_radio_cards"] = radio_card_candidates(selected_radio)
-                if parent is not None and not radio_report.accepted:
-                    independent_warnings.extend(radio_report.violations)
-            elif parent is not None:
-                independent_warnings.extend(base_radio_report.violations)
-    if (
-        parent is not None
-        and any(row.kind == "popular_radio" for row in parent.rows or [])
-        and "popular_radio_cards" not in pools
-        and not any("radio_" in value for value in independent_warnings)
-    ):
-        independent_warnings.append("popular_radio_replacement_unavailable")
 
-    stage_ms['radio_selection'] = int((time.perf_counter() - started) * 1000)
     row_started = time.perf_counter()
     rows, row_status, lanes, lane_diagnostics = build_rows_from_pools(
         pools,
@@ -792,9 +689,6 @@ def compose_snapshot_artifact(
         artifact_quality = "rejected"
     stage_ms['quality'] = int((time.perf_counter() - quality_started) * 1000)
     candidate_counts = dict(candidate.candidate_counts or {})
-    candidate_counts["popular_radio_cards"] = len(
-        pools.get("popular_radio_cards") or []
-    )
     diagnostics = build_diagnostics(
         artifact_source="home_snapshot_v2",
         artifact_quality=artifact_quality,
@@ -816,9 +710,6 @@ def compose_snapshot_artifact(
             "discovery_trial": home_discovery_trial_enabled(),
             "feed_promotion_contract": FEED_PROMOTION_CONTRACT_VERSION,
             "candidate_snapshot_id": candidate.generation_id,
-            "radio_snapshot_id": (
-                selected_radio.generation_id if selected_radio is not None else ""
-            ),
             "inventory_generation_id": candidate.generation_id,
             "rotation_epoch": max(int(rotation_epoch or 0), 0),
             "feed_external_calls": 0,
@@ -968,32 +859,10 @@ class HomeFeedComposer:
             taste,
             profile_key=candidate_record.profile_fingerprint,
         )
-        radio_record = (
-            self._repositories.radio.get(radio_snapshot_id)
-            if radio_snapshot_id
-            else self._repositories.radio.latest_usable(
-                scope,
-                profile_fingerprint=candidate_record.profile_fingerprint,
-            )
-        )
-        if radio_record is None and not radio_snapshot_id:
-            # One-time compatibility path for reservoirs written before the
-            # stable Home supply fingerprint existed.
-            radio_record = self._repositories.radio.latest_usable(scope)
-        if radio_record is not None and radio_record.user_scope_id != scope:
-            radio_record = None
-        radio = (
-            artist_radio_inventory_from_payload(dict(radio_record.payload))
-            if radio_record is not None
-            else None
-        )
-        if radio is not None and not radio.is_ready:
-            radio = None
-            radio_record = None
         existing_pair = self._repositories.artifacts.get_by_supply(
             scope,
             candidate_record.snapshot_id,
-            radio_record.snapshot_id if radio_record else "",
+            "",
             allocation_epoch=epoch,
         )
         if existing_pair is not None:
@@ -1013,7 +882,7 @@ class HomeFeedComposer:
         artifact = compose_snapshot_artifact(
             taste=composition_taste,
             candidate=candidate,
-            radio=radio,
+            radio=None,
             prior_artifacts=prior_artifacts,
             exposure_times=self._repositories.exposures.recent_exposures(
                 scope,
@@ -1026,7 +895,7 @@ class HomeFeedComposer:
         if not artifact.accepted:
             return ComposeOutcome(
                 candidate_snapshot_id=candidate_record.snapshot_id,
-                radio_snapshot_id=radio_record.snapshot_id if radio_record else "",
+                radio_snapshot_id="",
                 failed_contracts=tuple(artifact.quality_reasons or ()),
                 reason="artifact_contract_rejected",
             )
@@ -1035,7 +904,7 @@ class HomeFeedComposer:
         ):
             return ComposeOutcome(
                 candidate_snapshot_id=candidate_record.snapshot_id,
-                radio_snapshot_id=radio_record.snapshot_id if radio_record else "",
+                radio_snapshot_id="",
                 reason="artifact_unchanged",
             )
         enforce_novelty = not home_discovery_trial_enabled()
@@ -1043,7 +912,7 @@ class HomeFeedComposer:
             novelty = _successor_novelty(prior_artifacts[-1], artifact)
             return ComposeOutcome(
                 candidate_snapshot_id=candidate_record.snapshot_id,
-                radio_snapshot_id=radio_record.snapshot_id if radio_record else "",
+                radio_snapshot_id="",
                 failed_contracts=(
                     "successor_visible_novelty:"
                     f"row_fraction={novelty['row_novelty_fraction']}/"
@@ -1063,7 +932,7 @@ class HomeFeedComposer:
             user_scope_id=scope,
             profile_fingerprint=composition_taste.profile_key,
             candidate_snapshot_id=candidate_record.snapshot_id,
-            radio_snapshot_id=radio_record.snapshot_id if radio_record else "",
+            radio_snapshot_id="",
             allocation_epoch=epoch,
             created_at=artifact.generated_at,
             expires_at=artifact.expires_at,
@@ -1075,7 +944,7 @@ class HomeFeedComposer:
             existing_pair = self._repositories.artifacts.get_by_supply(
                 scope,
                 candidate_record.snapshot_id,
-                radio_record.snapshot_id if radio_record else "",
+                "",
                 allocation_epoch=epoch,
             )
             if existing_pair is None:
@@ -1096,7 +965,7 @@ class HomeFeedComposer:
                     initialized_active=True,
                     artifact_id=record.artifact_id,
                     candidate_snapshot_id=candidate_record.snapshot_id,
-                    radio_snapshot_id=radio_record.snapshot_id if radio_record else "",
+                    radio_snapshot_id="",
                     reason="active_initialized",
                 )
             self._repositories.state.append_ready(
@@ -1108,13 +977,13 @@ class HomeFeedComposer:
             return ComposeOutcome(
                 artifact_id=record.artifact_id,
                 candidate_snapshot_id=candidate_record.snapshot_id,
-                radio_snapshot_id=radio_record.snapshot_id if radio_record else "",
+                radio_snapshot_id="",
                 reason="state_commit_conflict",
             )
         return ComposeOutcome(
             stored=True,
             artifact_id=record.artifact_id,
             candidate_snapshot_id=candidate_record.snapshot_id,
-            radio_snapshot_id=radio_record.snapshot_id if radio_record else "",
+            radio_snapshot_id="",
             reason="ready_appended",
         )

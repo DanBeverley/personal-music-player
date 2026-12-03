@@ -20,8 +20,6 @@ class SearchPageState {
   final List<Map<String, dynamic>> albums;
   final List<Map<String, dynamic>> similarArtists;
   final List<Map<String, dynamic>> similarTracks;
-  final List<Map<String, dynamic>> artistTracks;
-  final List<Map<String, dynamic>> artistAlbums;
   final List<Map<String, dynamic>> relatedAlbums;
   final List<Map<String, dynamic>> playlists;
   final Map<String, dynamic> pagination;
@@ -43,8 +41,6 @@ class SearchPageState {
     this.albums = const [],
     this.similarArtists = const [],
     this.similarTracks = const [],
-    this.artistTracks = const [],
-    this.artistAlbums = const [],
     this.relatedAlbums = const [],
     this.playlists = const [],
     this.pagination = const {},
@@ -61,8 +57,6 @@ class SearchPageState {
       albums.isNotEmpty ||
       similarArtists.isNotEmpty ||
       similarTracks.isNotEmpty ||
-      artistTracks.isNotEmpty ||
-      artistAlbums.isNotEmpty ||
       relatedAlbums.isNotEmpty ||
       playlists.isNotEmpty;
 
@@ -89,10 +83,6 @@ class SearchPageState {
         (json['similar_artists'] as List<dynamic>? ?? const []);
     final rawSimilarTracks =
         (json['similar_tracks'] as List<dynamic>? ?? const []);
-    final rawArtistTracks =
-        (json['artist_tracks'] as List<dynamic>? ?? const []);
-    final rawArtistAlbums =
-        (json['artist_albums'] as List<dynamic>? ?? const []);
     final rawRelatedAlbums =
         (json['related_albums'] as List<dynamic>? ?? const []);
     final rawPlaylists = (json['playlists'] as List<dynamic>? ?? const []);
@@ -144,16 +134,6 @@ class SearchPageState {
           .map((entry) => normalizeTrack(Map<String, dynamic>.from(entry)))
           .where((track) => extractTrackId(track)?.isNotEmpty ?? false)
           .toList(growable: false),
-      artistTracks: rawArtistTracks
-          .whereType<Map>()
-          .map((entry) => normalizeTrack(Map<String, dynamic>.from(entry)))
-          .where((track) => extractTrackId(track)?.isNotEmpty ?? false)
-          .toList(growable: false),
-      artistAlbums: rawArtistAlbums
-          .whereType<Map>()
-          .map((entry) => Map<String, dynamic>.from(entry))
-          .where(_hasResolvedSearchAlbumArtist)
-          .toList(growable: false),
       relatedAlbums: rawRelatedAlbums
           .whereType<Map>()
           .map((entry) => Map<String, dynamic>.from(entry))
@@ -192,8 +172,6 @@ class SearchPageState {
     List<Map<String, dynamic>>? albums,
     List<Map<String, dynamic>>? similarArtists,
     List<Map<String, dynamic>>? similarTracks,
-    List<Map<String, dynamic>>? artistTracks,
-    List<Map<String, dynamic>>? artistAlbums,
     List<Map<String, dynamic>>? relatedAlbums,
     List<Map<String, dynamic>>? playlists,
     Map<String, dynamic>? pagination,
@@ -217,8 +195,6 @@ class SearchPageState {
       albums: albums ?? this.albums,
       similarArtists: similarArtists ?? this.similarArtists,
       similarTracks: similarTracks ?? this.similarTracks,
-      artistTracks: artistTracks ?? this.artistTracks,
-      artistAlbums: artistAlbums ?? this.artistAlbums,
       relatedAlbums: relatedAlbums ?? this.relatedAlbums,
       playlists: playlists ?? this.playlists,
       pagination: pagination ?? this.pagination,
@@ -369,8 +345,6 @@ String _searchVisibleStateFingerprint(SearchPageState value) {
     listFingerprint(value.artists),
     listFingerprint(value.albums),
     listFingerprint(value.similarArtists),
-    listFingerprint(value.artistTracks),
-    listFingerprint(value.artistAlbums),
     listFingerprint(value.relatedAlbums),
     listFingerprint(value.playlists),
   ].join('###');
@@ -590,6 +564,7 @@ class SearchPageNotifier extends StateNotifier<SearchPageState> {
         timeout: _searchTimeout,
         deferSideSurfaces: false,
         resultType: normalizedSurface,
+        cursor: offset > 0 ? (pageMap['cursor']?.toString() ?? '') : '',
         offset: offset,
         revision: revisionWait
             ? ((state.diagnostics['search_snapshot_revision'] as num?)
@@ -603,6 +578,18 @@ class SearchPageNotifier extends StateNotifier<SearchPageState> {
           submittedRequestVersion != _requestVersion) {
         return;
       }
+      if (offset > 0 && result.payload?['pagination_expired'] == true) {
+        state = state.copyWith(
+          loadingSurfaces: {...state.loadingSurfaces}..remove(normalizedSurface),
+        );
+        await loadMore(
+          normalizedSurface,
+          expectedQuery: submittedQuery,
+          expectedRequestVersion: submittedRequestVersion,
+          refreshVisiblePage: true,
+        );
+        return;
+      }
       final next = SearchPageState.fromJson(result.payload!);
       if (next.diagnostics['revision_wait_timed_out'] == true) {
         return;
@@ -610,7 +597,7 @@ class SearchPageNotifier extends StateNotifier<SearchPageState> {
       // A polling revision that carries no visible improvement must not
       // trigger a rebuild or animation. The loading flag is cleared in the
       // finally block below, while the established snapshot remains intact.
-      if (_searchVisibleStateFingerprint(next) ==
+      if (revisionWait && _searchVisibleStateFingerprint(next) ==
           _searchVisibleStateFingerprint(state)) {
         return;
       }
@@ -768,30 +755,6 @@ class SearchPageNotifier extends StateNotifier<SearchPageState> {
                 ? next.similarArtists
                 : appendArtists(state.similarArtists, next.similarArtists)
             : state.similarArtists,
-        artistTracks: normalizedSurface == 'artists'
-            ? targetWasCorrected
-                ? next.artistTracks
-                : appendUnique(
-                    state.artistTracks,
-                    next.artistTracks,
-                    (item) => extractTrackId(item) ?? '',
-                    animationSurface: 'tracks',
-                  )
-            : state.artistTracks,
-        artistAlbums: normalizedSurface == 'artists'
-            ? targetWasCorrected
-                ? next.artistAlbums
-                : appendUnique(
-                    state.artistAlbums,
-                    next.artistAlbums,
-                    (item) => (item['canonical_album_identity'] ??
-                            item['id'] ??
-                            '${item['title']}|${item['artist']}')
-                        .toString()
-                        .toLowerCase(),
-                    animationSurface: 'albums',
-                  )
-            : state.artistAlbums,
         relatedAlbums:
             normalizedSurface == 'artists' || normalizedSurface == 'albums'
                 ? targetWasCorrected
@@ -830,19 +793,9 @@ class SearchPageNotifier extends StateNotifier<SearchPageState> {
             (state.diagnostics['search_snapshot_revision'] as num?)?.toInt() ??
                 0;
         if (visibleChanged) {
-          final primaryTrackIds = state.tracks
-              .map(extractTrackId)
-              .whereType<String>()
-              .where((id) => id.isNotEmpty)
-              .toSet();
-          final visibleMoreCount = state.artistTracks
-              .where(
-                (track) => !primaryTrackIds.contains(extractTrackId(track)),
-              )
-              .length;
           debugProxyLog(
             'search',
-            'progressive refresh query="$submittedQuery" snapshot_revision=$snapshotRevision visible_related=${state.similarArtists.length} artist_tracks=${state.artistTracks.length} visible_more=$visibleMoreCount artist_albums=${state.artistAlbums.length} query_albums=${state.albums.length} playlists=${state.playlists.length}',
+            'progressive refresh query="$submittedQuery" snapshot_revision=$snapshotRevision visible_related=${state.similarArtists.length} query_albums=${state.albums.length} playlists=${state.playlists.length}',
           );
         }
       }

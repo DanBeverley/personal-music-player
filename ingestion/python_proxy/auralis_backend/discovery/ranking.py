@@ -1859,45 +1859,6 @@ def build_personal_mixes(
     }
 
 
-def build_popular_radio_cards(
-    pools: Dict[str, List[DiscoveryCandidate]],
-    taste: TasteProfile,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    del taste
-    row = ROW_RECIPES["popular_radio"]
-    cards = [
-        dict(candidate.item or {})
-        for candidate in pools.get("popular_radio_cards", []) or []
-        if candidate.item_type == "radio"
-    ][: row.max_items]
-    return cards, {
-        "source": "artist_radio_inventory",
-        "card_count": len(cards),
-        "direct_card_count": sum(
-            1 for card in cards if card.get("seed_affinity") == "direct"
-        ),
-        "related_card_count": sum(
-            1 for card in cards if card.get("seed_affinity") == "related"
-        ),
-        "exploratory_card_count": sum(
-            1 for card in cards if card.get("seed_affinity") == "exploratory"
-        ),
-        # Keep the legacy name for clients that still read it, but expose the
-        # real affinity lanes so a direct-only radio is visible in diagnostics.
-        "similar_card_count": sum(
-            1 for card in cards if card.get("seed_affinity") in {"related", "similar"}
-        ),
-        "selected_discovery_count": sum(
-            1 for card in cards if card.get("seed_affinity") in {"related", "exploratory", "similar"}
-        ),
-        "novel_identity_count": int(
-            max((int(card.get("radio_novel_identity_count") or 0) for card in cards), default=0)
-        ),
-        "fresh_rotation": bool(cards and any(bool(card.get("fresh_rotation")) for card in cards)),
-        "rotation_pending": any(bool(card.get("rotation_pending")) for card in cards),
-        "supply_generation_id": str(cards[0].get("radio_supply_generation_id") or "") if cards else "",
-        "radio_discovery_cursor_next": int(cards[0].get("radio_discovery_cursor_next") or 0) if cards else 0,
-    }
 def build_home_lanes(
     pools: Dict[str, List[DiscoveryCandidate]],
     taste: TasteProfile,
@@ -2053,6 +2014,8 @@ def _build_rows_from_pools(
     home_lanes, home_tab_diagnostics = build_home_lanes(pools, taste)
 
     for row_kind, row in ROW_RECIPES.items():
+        if row_kind == "popular_radio":
+            continue
         if row.kind == "made_for_you":
             items, mix_diagnostics = build_personal_mixes(pools, taste)
             if not items:
@@ -2111,26 +2074,6 @@ def _build_rows_from_pools(
                 continue
             rows.append(_row_payload(row, items))
             row_status[row_kind] = {"status": "emitted", "count": len(items)}
-            continue
-
-        if row.item_type == "radio":
-            items, radio_diagnostics = build_popular_radio_cards(pools, taste)
-            if len(items) < row.min_items:
-                row_status[row_kind] = {
-                    "status": "filtered_out",
-                    "reason": "below_min_items",
-                    "count": len(items),
-                    "diagnostics": radio_diagnostics,
-                }
-                continue
-            warnings = ["popular_radio_below_target"] if len(items) < row.min_items else []
-            rows.append(_row_payload(row, items, meta={"radio_diagnostics": radio_diagnostics, "quality_warnings": warnings}))
-            row_status[row_kind] = {
-                "status": "emitted",
-                "count": len(items),
-                "diagnostics": radio_diagnostics,
-                "warnings": warnings,
-            }
             continue
 
         if row.kind == "last_played":
@@ -2239,17 +2182,3 @@ def _row_payload(
         next_offset=min(recipe.page_size, len(visible)),
         has_more=has_more,
     )
-
-
-def _dedupe_track_dicts(items: Iterable[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
-    output: List[Dict[str, Any]] = []
-    seen = set()
-    for item in items or []:
-        signature = item_signature(item)
-        if not signature or signature in seen:
-            continue
-        seen.add(signature)
-        output.append(dict(item))
-        if len(output) >= limit:
-            break
-    return output

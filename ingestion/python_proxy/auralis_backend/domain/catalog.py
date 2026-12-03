@@ -466,6 +466,12 @@ def catalog_thumbnail_url(
     return ""
 
 
+def artist_credit(*values: Any) -> str:
+    """Synthetic missing credits cannot hide a supplied credit. Compilations stay valid."""
+    return next((text for value in values if (text := _text(value))
+                 and text.casefold() not in {"unknown artist", "[unknown artist]"}), "")
+
+
 def catalog_artwork_source_urls(
     item: Dict[str, Any],
     *,

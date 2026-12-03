@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../logic/artist_identity.dart';
 import '../../logic/audio_provider_queue.dart';
+import '../../logic/details_provider.dart';
 import '../../logic/suggest_provider.dart';
 import '../../logic/track_metadata.dart';
 import '../../navigation/player_navigation.dart';
@@ -468,7 +470,7 @@ List<Map<String, dynamic>> _matchingRecentTracks(
   return matches;
 }
 
-class NeatieSearchResultsSection extends StatefulWidget {
+class NeatieSearchResultsSection extends ConsumerStatefulWidget {
   const NeatieSearchResultsSection({
     super.key,
     required this.query,
@@ -485,8 +487,6 @@ class NeatieSearchResultsSection extends StatefulWidget {
     required this.albums,
     required this.recentlyPlayedTracks,
     required this.similarArtists,
-    required this.artistTracks,
-    required this.artistAlbums,
     required this.similarTracks,
     required this.playlists,
     required this.errorMessage,
@@ -512,8 +512,6 @@ class NeatieSearchResultsSection extends StatefulWidget {
   final List<Map<String, dynamic>> albums;
   final List<Map<String, dynamic>> recentlyPlayedTracks;
   final List<Map<String, dynamic>> similarArtists;
-  final List<Map<String, dynamic>> artistTracks;
-  final List<Map<String, dynamic>> artistAlbums;
   final List<Map<String, dynamic>> similarTracks;
   final List<Map<String, dynamic>> playlists;
   final String? errorMessage;
@@ -526,10 +524,10 @@ class NeatieSearchResultsSection extends StatefulWidget {
 
 
   @override
-  State<NeatieSearchResultsSection> createState() => _NeatieSearchResultsSectionState();
+  ConsumerState<NeatieSearchResultsSection> createState() => _NeatieSearchResultsSectionState();
 }
 
-class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection> {
+class _NeatieSearchResultsSectionState extends ConsumerState<NeatieSearchResultsSection> {
   NeatieSearchResultsSection? _initial;
   final Set<String> _seen = {};
   final List<({String kind, List<String> keys})> _continuations = [];
@@ -552,8 +550,6 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
   List<Map<String, dynamic>> get albums => _initialItems('album', widget.albums, _initial?.albums);
   List<Map<String, dynamic>> get recentlyPlayedTracks => _initialItems('track', widget.recentlyPlayedTracks, _initial?.recentlyPlayedTracks);
   List<Map<String, dynamic>> get similarArtists => _initialItems('artist', widget.similarArtists, _initial?.similarArtists);
-  List<Map<String, dynamic>> get artistTracks => _initialItems('track', widget.artistTracks, _initial?.artistTracks);
-  List<Map<String, dynamic>> get artistAlbums => _initialItems('album', widget.artistAlbums, _initial?.artistAlbums);
   List<Map<String, dynamic>> get similarTracks => _initialItems('track', widget.similarTracks, _initial?.similarTracks);
   List<Map<String, dynamic>> get playlists => _initialItems('playlist', widget.playlists, _initial?.playlists);
   Map<String, dynamic>? get topResult =>
@@ -586,14 +582,14 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
   }
 
   Map<String, List<Map<String, dynamic>>> _items(NeatieSearchResultsSection value) => {
-    'track': [...value.tracks, ...value.artistTracks, ...value.similarTracks,
+    'track': [...value.tracks, ...value.similarTracks,
       if (value.topResult?['entity_type'] == 'track' && value.topResult?['item'] is Map)
         Map<String, dynamic>.from(value.topResult!['item'] as Map)],
     'artist': [...value.artists, ...value.similarArtists,
       if (value.leadArtist != null) value.leadArtist!,
       if (value.topResult?['entity_type'] == 'artist' && value.topResult?['item'] is Map)
         Map<String, dynamic>.from(value.topResult!['item'] as Map)],
-    'album': [...value.albums, ...value.artistAlbums,
+    'album': [...value.albums,
       if (value.containingAlbum != null) value.containingAlbum!,
       if (value.topResult?['entity_type'] == 'album' && value.topResult?['item'] is Map)
         Map<String, dynamic>.from(value.topResult!['item'] as Map)],
@@ -665,23 +661,47 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
   Widget build(BuildContext context) {
     _captureArrivalOrder();
     final normalizedTab = selectedTab.toLowerCase();
-    final leadArtistName =
-        (leadArtist?['name'] ?? leadArtist?['artist'] ?? '').toString().trim();
-    final artistAlbumTitle = leadArtistName.isEmpty
-        ? 'Albums by this artist'
-        : 'Albums by $leadArtistName';
-    // Query albums and artist-discography albums have different contracts.
-    // Do not erase the query row merely because the same release also appears
-    // in the richer artist catalog.
-    final regularAlbums = albums;
-    final primaryTrackIds = tracks
-        .map(extractTrackId)
-        .whereType<String>()
-        .where((id) => id.isNotEmpty)
-        .toSet();
-    final additionalArtistTracks = artistTracks
-        .where((track) => !primaryTrackIds.contains(extractTrackId(track)))
-        .toList(growable: false);
+    final spotlightItem = topResult?['item'];
+    final spotlight = topResult?['entity_type'] == 'artist' && spotlightItem is Map
+        ? Map<String, dynamic>.from(spotlightItem)
+        : null;
+    final artistId = spotlight == null ? null : catalogArtistId(spotlight);
+    final profile = artistId == null
+        ? null
+        : ref.watch(artistOverviewProvider(artistId)).valueOrNull;
+    final spotlightName = (spotlight?['name'] ?? spotlight?['title'] ?? '').toString();
+    List<Map<String, dynamic>> profileRows(String key) {
+      final rows = profile?[key];
+      return rows is List
+          ? rows.whereType<Map>().map(Map<String, dynamic>.from).toList()
+          : const [];
+    }
+    final topIds = <String>{};
+    final topSongs = [
+      for (final track in profileRows('top_songs'))
+        if (extractTrackId(track) case final String id)
+          if (track['playable'] != false && topIds.add(id)) track,
+    ];
+    final artistAlbumIds = <String>{};
+    final displayAlbums = [
+      for (final album in [...profileRows('albums'), ...profileRows('singles'), ...albums])
+        if (artistAlbumIds.add(_searchAlbumIdentityKey(album))) album,
+    ];
+    final relatedArtistIds = <String>{
+      if (spotlight != null) _searchArtistIdentityKey(spotlight),
+      ...artists.map(_searchArtistIdentityKey),
+    };
+    final displayRelatedArtists = [
+      for (final artist in [...profileRows('related_artists'), ...similarArtists])
+        if (relatedArtistIds.add(_searchArtistIdentityKey(artist))) artist,
+    ];
+    Widget spotlightSongs() => _SearchTrackSection(
+          title: spotlightName.isEmpty ? 'Top songs' : 'Top songs by $spotlightName',
+          tracks: topSongs,
+          onPlay: onPlayTrack,
+          onPrime: onPrimeTrack,
+          onOpen: onOpenTrack,
+        );
     final sections = <Widget>[];
     if (normalizedTab == 'top') {
       final backendTopType =
@@ -736,14 +756,16 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
           ),
         );
       }
-      if (tracks.isNotEmpty) {
+      if (topSongs.isNotEmpty) sections.add(spotlightSongs());
+      if (tracks.any((track) => !topIds.contains(extractTrackId(track)))) {
         final topId = backendTopType == 'track'
             ? extractTrackId(backendTop ?? const {})
             : null;
         sections.add(_SearchTrackSection(
-          title: 'Songs',
+          title: spotlight == null ? 'Songs' : 'Song results',
           tracks: tracks
-              .where((track) => extractTrackId(track) != topId)
+              .where((track) => extractTrackId(track) != topId &&
+                  !topIds.contains(extractTrackId(track)))
               .toList(growable: false),
           appendedItemKeys: appendedItemKeys,
           onPlay: onPlayTrack,
@@ -759,28 +781,10 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
             horizontalShelf: true,
             onOpen: onOpenArtist));
       }
-      if (additionalArtistTracks.isNotEmpty) {
-        sections.add(_SearchTrackSection(
-          title: leadArtistName.isEmpty
-              ? 'More from this artist'
-              : 'More from $leadArtistName',
-          tracks: additionalArtistTracks,
-          onPlay: onPlayTrack,
-          onPrime: onPrimeTrack,
-          onOpen: onOpenTrack,
-        ));
-      }
-      if (artistAlbums.isNotEmpty) {
+      if (displayAlbums.isNotEmpty) {
         sections.add(_SearchAlbumSection(
-            title: artistAlbumTitle,
-            albums: artistAlbums,
-            appendedItemKeys: appendedItemKeys,
-            horizontalShelf: true,
-            onOpen: onOpenAlbum));
-      }
-      if (regularAlbums.isNotEmpty) {
-        sections.add(_SearchAlbumSection(
-            albums: regularAlbums,
+            title: spotlight == null ? 'Albums' : 'Albums & releases',
+            albums: displayAlbums,
             appendedItemKeys: appendedItemKeys,
             horizontalShelf: true,
             onOpen: onOpenAlbum));
@@ -792,10 +796,10 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
             horizontalShelf: true,
             onOpen: onOpenPlaylist));
       }
-      if (similarArtists.isNotEmpty) {
+      if (displayRelatedArtists.isNotEmpty) {
         sections.add(_SearchArtistSection(
-            title: 'Related artists',
-            artists: similarArtists,
+            title: spotlight == null ? 'Related artists' : 'Similar artists',
+            artists: displayRelatedArtists,
             appendedItemKeys: appendedItemKeys,
             horizontalShelf: true,
             animateSection: true,
@@ -825,10 +829,11 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
             onOpen: onOpenTrack));
       }
     } else if (normalizedTab == 'songs') {
-      if (tracks.isNotEmpty) {
+      if (topSongs.isNotEmpty) sections.add(spotlightSongs());
+      if (tracks.any((track) => !topIds.contains(extractTrackId(track)))) {
         sections.add(_SearchTrackSection(
-            title: 'Songs',
-            tracks: tracks,
+            title: spotlight == null ? 'Songs' : 'Song results',
+            tracks: tracks.where((track) => !topIds.contains(extractTrackId(track))).toList(),
             appendedItemKeys: appendedItemKeys,
             onPlay: onPlayTrack,
             onPrime: onPrimeTrack,
@@ -843,20 +848,20 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
             onOpen: onOpenTrack));
       }
     } else if (normalizedTab == 'albums') {
-      if (artistAlbums.isNotEmpty) {
+      if (displayAlbums.isNotEmpty) {
         sections.add(_SearchAlbumSection(
-            title: artistAlbumTitle,
-            albums: artistAlbums,
-            appendedItemKeys: appendedItemKeys,
-            onOpen: onOpenAlbum));
-      }
-      if (regularAlbums.isNotEmpty) {
-        sections.add(_SearchAlbumSection(
-            albums: regularAlbums,
+            albums: displayAlbums,
             appendedItemKeys: appendedItemKeys,
             onOpen: onOpenAlbum));
       }
     } else if (normalizedTab == 'artists') {
+      if (spotlight != null) {
+        sections.add(_TopArtistResult(
+          artist: spotlight,
+          onTap: () => onOpenArtist(spotlight),
+        ));
+      }
+      if (topSongs.isNotEmpty) sections.add(spotlightSongs());
       if (artists.isNotEmpty) {
         sections.add(_SearchArtistSection(
             title: 'Artists',
@@ -864,28 +869,17 @@ class _NeatieSearchResultsSectionState extends State<NeatieSearchResultsSection>
             appendedItemKeys: appendedItemKeys,
             onOpen: onOpenArtist));
       }
-      if (artistAlbums.isNotEmpty) {
+      if (spotlight != null && displayAlbums.isNotEmpty) {
         sections.add(_SearchAlbumSection(
-            title: artistAlbumTitle,
-            albums: artistAlbums,
+            title: 'Albums & releases',
+            albums: displayAlbums,
             appendedItemKeys: appendedItemKeys,
             onOpen: onOpenAlbum));
       }
-      if (artistTracks.isNotEmpty) {
-        sections.add(_SearchTrackSection(
-          title: leadArtistName.isEmpty
-              ? 'Artist works'
-              : 'Works by $leadArtistName',
-          tracks: artistTracks,
-          onPlay: onPlayTrack,
-          onPrime: onPrimeTrack,
-          onOpen: onOpenTrack,
-        ));
-      }
-      if (similarArtists.isNotEmpty) {
+      if (displayRelatedArtists.isNotEmpty) {
         sections.add(_SearchArtistSection(
-            title: 'Related artists',
-            artists: similarArtists,
+            title: spotlight == null ? 'Related artists' : 'Similar artists',
+            artists: displayRelatedArtists,
             appendedItemKeys: appendedItemKeys,
             animateSection: true,
             onOpen: onOpenArtist));

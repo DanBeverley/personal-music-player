@@ -181,8 +181,8 @@ class HomeFeedApi:
             # its first HTTP response. Existing jobs remain the only owner.
             if not self._repositories.jobs.has_active(
                 state.user_scope_id,
-                job_types=(HomeJobType.REFRESH_CANDIDATES, HomeJobType.REFRESH_RADIO,
-                           HomeJobType.COMPOSE_FEED), ignore_delayed_idle=True,
+                job_types=(HomeJobType.REFRESH_CANDIDATES, HomeJobType.COMPOSE_FEED),
+                ignore_delayed_idle=True,
             ):
                 self._scheduler.candidates(
                     request, reason="candidate_inventory_refresh",
@@ -247,7 +247,6 @@ class HomeFeedApi:
             state.user_scope_id,
             job_types=(
                 HomeJobType.REFRESH_CANDIDATES,
-                HomeJobType.REFRESH_RADIO,
                 HomeJobType.COMPOSE_FEED,
                 HomeJobType.RECONCILE_SUPPLY,
             ),

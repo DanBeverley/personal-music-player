@@ -75,6 +75,7 @@ jobs:
           dart format --output=none --set-exit-if-changed
           test/app_update_provider_test.dart test/audio_queue_runtime_test.dart
           test/catalog_detail_test.dart test/catalog_api_test.dart
+          test/search_results_layout_test.dart
           test/web_player_test.dart test/web_library_test.dart test/chart_region_test.dart
       - name: Analyze selected client code
         run: >-
@@ -86,6 +87,7 @@ jobs:
           flutter test --no-pub
           test/app_update_provider_test.dart test/audio_queue_runtime_test.dart
           test/catalog_detail_test.dart test/catalog_api_test.dart
+          test/search_results_layout_test.dart
           test/web_player_test.dart test/web_library_test.dart test/chart_region_test.dart
       - name: Build web release
         run: |

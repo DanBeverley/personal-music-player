@@ -1,8 +1,27 @@
 # Operations
 
+## Replacement host sizing and budget
+
+The AWS EC2 deployment is historical. The permanent public demo is offline while a replacement host is evaluated. The December 4 tests ran on isolated WSL2 ext4 using a sealed copy of the December 3 database. The **2 vCPU and 2 GB** cap covered the API, worker, gateway, media helper, training and backup. The operating system ran outside that cap. The workload served **3,400 saved-catalog Search requests at 7.0 ms p95** and **452 local audio ranges**, and all **15 scheduled first-feed jobs** finished. External providers were outside this offline test.
+
+The **22.58 GB** database and its temporary staging and archive files used **about 56.2 GB at peak**, before OS files, images, rollback bundles and older archives. The new archive was **11.0 GB**, verified in **22m 24s** with zero SQLite copy restarts. The restore took **16m 42s**. SQLite integrity and the archived file checksum matched, then the API and worker restarted and passed Search and local audio checks. For a recovery drill, restore into a separate runtime, check the receipt against the restored SQLite file before startup, and then start the matching release and exercise its health, Search and audio paths. Check available space for both the extraction and the recovered runtime before running the drill.
+
+Illustrative monthly budget using public list prices checked December 4, 2026. Amounts are in USD.
+
+| Item | Assumption | Monthly estimate |
+| --- | --- | ---: |
+| VM and boot disk | DigitalOcean Basic shared CPU example with 2 vCPUs, 4 GiB RAM, 80 GiB SSD and 4,000 GiB included transfer. | $24.00 |
+| Off-host archive storage | Three 11.0 GB archives in Cloudflare R2 Standard held for a full month. 33 GB-month at $0.015 per GB-month, before any account-wide free allowance. | $0.50 |
+| **Illustrative subtotal** | VM and archive storage. | **$24.50** |
+
+Allow separately for taxes, R2 operations, media storage, Supabase and other providers, and any transfer above the included allowance. This budget assumes backups are uploaded to a private off-host destination and old local archives are rotated after verification. Confirm actual disk headroom for images and rollback, and rerun the benchmark on the selected host. [DigitalOcean VM pricing](https://www.digitalocean.com/pricing/droplets) · [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/)
+
 ## Current release continuation record
 
-December 3 read-only production audit: SSH works. The host disk was 80.56 GB used of 82.09 GB with 1.51 GB available. The recommendation database occupies 22.28 GB, backup storage occupies 24.68 GB, and the release tree occupies 5.11 GB. The daily backup timer is active, but the last run failed. The journal reports insufficient staging space. The newest retained daily archive was dated November 17. Protect current references and rollback bundles. Prioritize space for a fresh off-host backup and verify a full restore before pruning. [Aggregate audit](<C:/Users/ADMIN/.codex/visualizations/2026/11/18/01a1ec42-0d16-7641-a711-69bc0fb9c7e9/neatie-cleanup-audit-scratch/portfolio-production-traffic-20261203.json>)
+
+
+
+December 3 read-only audit of the former AWS host. SSH worked at the time. The disk was 80.56 GB used of 82.09 GB with 1.51 GB available. The recommendation database occupied 22.28 GB, backup storage occupied 24.68 GB, and the release tree occupied 5.11 GB. The daily backup timer was active and the latest run had failed because staging space was insufficient. The newest retained daily archive was dated November 17.
 
 December 2 hosting review: OrangeVPS’s public checkout quoted Singapore at US$56.88 annually for BF26-3 (2 vCPUs, 6 GB RAM, 40 GB NVMe, 3 TB monthly transfer) and US$40.88 annually for BF26-2 (2 vCPUs, 4 GB RAM, 30 GB NVMe, 2 TB monthly transfer). Both quotes show no setup fee. These are nonrefundable promotional plans. The storefront showed stock across regions and the configurator offered Singapore. Actual provisioning and playback are pending. Three repeat TCP connections to the OrangeVPS Singapore test server had a median of 47 ms from the workstation, versus 250 ms to AWS Neatie. These timings measure the connection from one network. AWS HTTPS was reachable and SSH timed out. [OrangeVPS store](https://portal.orangevps.com/store/vps-budget) · [Promotion and terms](https://orangevps.com/blog/orangevps-black-friday-2026/)
 
@@ -158,9 +177,9 @@ Deployment stage: `/home/ubuntu/neatie-resume-home-release-20261009-r1/`; local 
 
 A verified application-level opt-out is `NEATIE_ASYNC_LISTENING_FEEDBACK=false` on the compatible API; keep the compatible worker to finish retained jobs. Existing events and inventory are preserved. Do not invoke older backend-image rollback scripts against a store containing the new job type without a reviewed, backed-up compatibility conversion or a compatible reader checkpoint. A frontend/browser rollback can be assessed separately; capture recreation still invalidates process-local resources. Existing compact-data recovery restrictions remain unchanged. Request diagnostics are best effort: a bounded 256-entry queue may drop records at overload/exit; latency_summary exposes counters. Listening events and follow-up jobs are committed durably before acknowledgment.
 
-Reconciled October 8, 2026. AWS is the serving host; Oracle is stopped. This file owns operational paths, checksums, backups, rollback and historical hosting constraints. [CURRENT_STATUS.md](CURRENT_STATUS.md) owns application verification; [NEXT_STEPS.md](NEXT_STEPS.md) owns pending O01–O06. Paths only: never record credential/cookie/key values.
+Reconciled October 8, 2026. AWS was the serving host at this checkpoint, and Oracle had been stopped. This file records operational paths, checksums, backups, rollback and historical hosting constraints. [CURRENT_STATUS.md](CURRENT_STATUS.md) records application verification. [NEXT_STEPS.md](NEXT_STEPS.md) tracks pending O01–O06.
 
-## Current serving host
+## Former AWS serving host
 
 | Field | Value |
 | --- | --- |

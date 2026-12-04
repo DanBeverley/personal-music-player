@@ -1,12 +1,12 @@
 # Neatie
 
-**[Open the live web app](https://neatie.duckdns.org)** · [Architecture](docs/handoff/ARCHITECTURE.md) · [Release status](docs/handoff/CURRENT_STATUS.md)
+**[Run Neatie locally](#run-locally)** · [Architecture](docs/handoff/ARCHITECTURE.md) · [Release status](docs/handoff/CURRENT_STATUS.md)
 
 [![CI status](https://github.com/DanBeverley/personal-music-player/actions/workflows/ci.yml/badge.svg)](https://github.com/DanBeverley/personal-music-player/actions/workflows/ci.yml)
 
 Neatie is a music discovery and listening app for **Android** and **desktop and mobile browsers**. Find a recording, explore an artist’s work, build a queue and keep a personal library. Both clients share the same catalogue, recommendation and playback backend. Android also supports downloads and device-local audio.
 
-The public demo runs on AWS. Guests can search and listen, and signed-in listeners can use personalized Home, likes, and cloud playlists. See [release status](docs/handoff/CURRENT_STATUS.md) for the serving build and [known issues](docs/handoff/KNOWN_ISSUES.md) for device-specific playback checks.
+Neatie previously ran on AWS EC2. The public demo is offline while a replacement host is evaluated. Guests can search and listen in the local build. Signed-in listeners can use personalized Home, likes, and cloud playlists with Supabase configured. See [release status](docs/handoff/CURRENT_STATUS.md) and [device-specific playback checks](docs/handoff/KNOWN_ISSUES.md).
 
 ## Features
 
@@ -107,22 +107,15 @@ sequenceDiagram
 | Slow or failed cold playback | Prepared the audio provider's player script ahead of time and verified a fallback route. In a paired AWS benchmark, median server time to first audio bytes on the primary route fell from **3.85 s to 1.08 s**. All 32 attempts across eight recordings produced decodable audio. |
 | Home mixes opened before they were complete | Finished mix preparation in the background. A browser replay opened a **32-track mix with zero additional recommendation requests**. |
 | Recommendation data consumed too much disk | Lossless compaction reduced the production SQLite file from **6.64 GB to 1.57 GB (76.4%)** during the October migration. Integrity checks, reopening referenced snapshots, and restarting the API and worker passed. |
+| Backup writes could stall recovery and stop the recommendation worker | Backed up a consistent SQLite snapshot and made the worker retry lock contention without relying on a database write to report it. In a controlled ext4 test with **2 vCPUs and 2 GB** for the workload, all **3,400 saved-catalog Search requests** succeeded at **7.0 ms p95** while training and backup ran. The **22.58 GB** database backed up with **zero copy restarts**, and a verified restore took **16m 42s**. [Benchmark and restore](docs/handoff/OPERATIONS.md#replacement-host-sizing-and-budget) |
 
-The playback and Home figures come from controlled benchmarks. The SQLite figure records the production migration.
+The playback, Home, and backup figures come from controlled benchmarks. The October compaction figure records the production migration.
 
-## Production operations and costs
+## Deployment and hosting
 
-Neatie runs on AWS EC2 with Docker Compose and Caddy. FastAPI serves web and Android clients, and a separate worker prepares recommendations. [GitHub Actions CI](https://github.com/DanBeverley/personal-music-player/actions/workflows/ci.yml) runs backend and Flutter checks and compiles the web build. The [Android release workflow](.github/workflows/android-release.yml) builds and publishes signed releases from tags. AWS deployments are operator-run and verified with health checks and build hashes. Release checkpoints support rollback, and the runtime backup tool uses SQLite's online backup API. [Deployment guide](docs/PRODUCTION_DEPLOYMENT.md)
+The previous AWS deployment used Docker Compose and Caddy, with separate FastAPI and recommendation worker services. Releases were operator-run, verified with health checks and build hashes, and kept rollback checkpoints. GitHub Actions runs backend and Flutter checks, compiles the web build, and produces signed Android releases from tags. [CI workflow](.github/workflows/ci.yml) · [Android release workflow](.github/workflows/android-release.yml) · [Deployment guide](docs/PRODUCTION_DEPLOYMENT.md)
 
-| Cost driver | Evidence |
-| --- | --- |
-| EC2 compute | **$87.38/month** at 730 hours, based on the October 2026 rate estimate. |
-| Internet transfer | The December seven-day gateway sample projects to about **0.54 GB/month** of logged response traffic at the same rate. Cached audio delivered directly from R2 bypasses those gateway logs. |
-| Disk and public IP | The October estimate was **$7.68/month** for 80 GB gp3 storage and **$3.65/month** for one public IPv4 address. Current charges depend on the account bill. Database growth and backup staging are tracked separately from the October compaction. |
-| R2 storage and operations | Current stored bytes, reads, and writes pending measurement. Direct cached playback can reduce audio bytes relayed by EC2. |
-| Paid providers | Actual model and scheduled collection usage pending reconciliation. |
-
-The October estimate for compute, provisioned disk, and one public IPv4 totals **$98.71/month** before credits, tax, and usage charges. The traffic figure estimates logged bytes from one December week. [Historical hosting estimate](docs/handoff/OPERATIONS.md) · [AWS pricing](https://aws.amazon.com/ec2/pricing/on-demand/) · [R2 pricing](https://developers.cloudflare.com/r2/pricing/)
+An illustrative hosting budget is **about US$24.50/month** for a 2-vCPU VM with 4 GiB RAM and an 80 GiB SSD, plus storage for three off-host backups. The VM leaves room for the operating system beyond the tested application limit. Taxes, request fees, other services, and usage overages are additional. A replacement host is still to be selected. [Sizing and estimate](docs/handoff/OPERATIONS.md#replacement-host-sizing-and-budget)
 
 ## Run locally
 

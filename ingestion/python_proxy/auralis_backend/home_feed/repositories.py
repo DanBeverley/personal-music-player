@@ -26,6 +26,7 @@ from .contracts import (
     retry_delay_seconds,
 )
 from .bundles import is_complete_feed_bundle_payload
+from .artifact_storage import read_payload
 
 
 
@@ -47,6 +48,7 @@ from .repository_records import (
     _SnapshotRepository,
     CandidateSnapshotRepository,
     HomeExposureRepository,
+    HomeRotationRepository,
     RadioSnapshotRepository,
     FeedArtifactRepository,
     ConnectionFactory,
@@ -84,21 +86,21 @@ class HomeStateRepository(_Repository):
         self._bundle_checks = OrderedDict()
         self._bundle_check_lock = Lock()
 
-    def _bundle_is_accepted(self, raw: str) -> bool:
+    def _bundle_is_accepted(self, raw: str | bytes) -> bool:
         # Retain only a digest/result, never another resident artifact tree.
         # A changed payload must be fully validated even under the same ID.
-        if not isinstance(raw, str):
+        if not isinstance(raw, (str, bytes)):
             return False
-        digest = hashlib.sha256(raw.encode('utf-8')).digest()
+        digest = hashlib.sha256(raw.encode("utf-8") if isinstance(raw, str) else raw).digest()
         with self._bundle_check_lock:
             if digest in self._bundle_checks:
                 self._bundle_checks.move_to_end(digest)
                 return self._bundle_checks[digest]
         try:
-            payload = json.loads(raw)
+            payload = read_payload(raw)
             accepted = (isinstance(payload, Mapping) and is_complete_feed_bundle_payload(payload)
                         and _feed_payload_accepted(payload))
-        except (TypeError, json.JSONDecodeError):
+        except (TypeError, ValueError):
             accepted = False
         with self._bundle_check_lock:
             self._bundle_checks[digest] = accepted
@@ -133,8 +135,8 @@ class HomeStateRepository(_Repository):
             raise InvalidArtifactReference("artifact exceeded the ready promotion TTL")
         if require_complete_bundle:
             try:
-                payload = json.loads(row["payload_json"] or "{}")
-            except (TypeError, json.JSONDecodeError) as exc:
+                payload = read_payload(row["payload_json"] or "{}")
+            except (TypeError, ValueError) as exc:
                 raise InvalidArtifactReference("artifact bundle payload is invalid") from exc
             if (
                 not isinstance(payload, Mapping)
@@ -460,6 +462,7 @@ class HomeRepositorySet:
         self.radio = RadioSnapshotRepository(connection_factory, ensure_schema=False)
         self.artifacts = FeedArtifactRepository(connection_factory, ensure_schema=False)
         self.exposures = HomeExposureRepository(connection_factory, ensure_schema=False)
+        self.rotation = HomeRotationRepository(connection_factory, ensure_schema=False)
         # Startup/schema reconciliation is intentionally non-destructive: it
         # preserves succeeded history while making the actionable queue sane.
         self.jobs.reconcile_queue()
@@ -486,6 +489,7 @@ class HomeRepositorySet:
             "home_feed_exposures",
             "home_radio_snapshots",
             "home_candidate_snapshots",
+            "home_rotation_library",
         )
         deleted: dict[str, int] = {}
         connection = self._connection_factory()

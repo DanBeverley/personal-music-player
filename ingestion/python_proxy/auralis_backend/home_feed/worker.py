@@ -26,8 +26,7 @@ from .contracts import (
     home_supply_profile_fingerprint,
     with_home_supply_profile,
 )
-from .radio_supply import ArtworkSupplyService, RadioSupplyService, _radio_expansion_needed
-from ..discovery.radio_inventory import artist_radio_inventory_from_payload
+from .radio_supply import ArtworkSupplyService
 from .repositories import HomeRepositorySet, LeaseLost
 from .scheduler import HomeJobScheduler
 
@@ -59,8 +58,11 @@ class HomeWorkerResult:
 HOME_WORKER_LANES: tuple[tuple[str, tuple[HomeJobType, ...]], ...] = (
     ("interactions", (HomeJobType.RECONCILE_INTERACTION,)),
     ("compose", (HomeJobType.COMPOSE_FEED,)),
-    ("candidates", (HomeJobType.RECONCILE_SUPPLY, HomeJobType.REFRESH_CANDIDATES)),
-    ("radio", (HomeJobType.REFRESH_RADIO,)),
+    ("candidates", (
+        HomeJobType.RECONCILE_SUPPLY,
+        HomeJobType.REFRESH_CANDIDATES,
+        HomeJobType.REFRESH_RADIO,  # Drain older leases without acquisition.
+    )),
     ("artwork", (HomeJobType.REPAIR_ARTWORK,)),
 )
 
@@ -79,7 +81,6 @@ class HomeFeedWorker:
         self._repositories = HomeRepositorySet.from_server(server)
         self._scheduler = HomeJobScheduler(server)
         self._candidate_supply = CandidateSupplyService(server, self._repositories)
-        self._radio_supply = RadioSupplyService(server, self._repositories)
         self._artwork_supply = ArtworkSupplyService(server)
         self._composer = HomeFeedComposer(self._repositories)
         self._worker_id = worker_id or (
@@ -90,7 +91,7 @@ class HomeFeedWorker:
             HomeJobType.RECONCILE_INTERACTION: self._reconcile_interaction,
             HomeJobType.RECONCILE_SUPPLY: self._reconcile_supply,
             HomeJobType.REFRESH_CANDIDATES: self._refresh_candidates,
-            HomeJobType.REFRESH_RADIO: self._refresh_radio,
+            HomeJobType.REFRESH_RADIO: self._finish_retired_radio_job,
             HomeJobType.REPAIR_ARTWORK: self._repair_artwork,
             HomeJobType.COMPOSE_FEED: self._compose_feed,
         }
@@ -112,8 +113,17 @@ class HomeFeedWorker:
                         "artifact_too_similar", "artifact_unchanged", "artifact_contract_rejected"}):
                 reason = handler_result.reason
                 details = ",".join(handler_result.failed_contracts or ())
+                trace = getattr(handler_result, "hypothesis_trace", None)
+                if trace is not None:
+                    trace = {**trace, "feed_outcome": reason, "decisions": [
+                        ({**entry, "decision": "selected"} if entry["decision"] == "published" else entry)
+                        for entry in trace["decisions"]
+                    ]}
                 self._repositories.jobs.fail(job.job_id, job.lease_token,
-                                             reason + (":" + details if details else ""))
+                                             reason + (":" + details if details else ""),
+                                             payload=({**job.payload, "home_hypothesis_attempt":
+                                                       trace}
+                                                      if trace is not None else None))
                 return HomeWorkerResult(claimed=True, job_id=job.job_id,
                                         job_type=job.job_type.value, outcome="blocked")
             self._repositories.jobs.complete(job.job_id, job.lease_token)
@@ -133,7 +143,7 @@ class HomeFeedWorker:
                     )
             elif (
                 job.job_type
-                in {HomeJobType.REFRESH_CANDIDATES, HomeJobType.REFRESH_RADIO}
+                is HomeJobType.REFRESH_CANDIDATES
                 and (
                     bool(getattr(handler_result, "expansion_needed", False))
                     or bool(getattr(handler_result, "retryable", False))
@@ -220,7 +230,7 @@ class HomeFeedWorker:
         )
         heartbeat.start()
         try:
-            if job.job_type in {HomeJobType.RECONCILE_SUPPLY, HomeJobType.REFRESH_CANDIDATES, HomeJobType.REFRESH_RADIO}:
+            if job.job_type in {HomeJobType.RECONCILE_SUPPLY, HomeJobType.REFRESH_CANDIDATES}:
                 # Snapshot expansion is memory-heavy. Renew waiting leases,
                 # serialize bulk refreshes. Compose, artwork and interactions
                 # retain their independent lanes and never wait on providers.
@@ -300,7 +310,8 @@ class HomeFeedWorker:
             if candidate is not None
             else None
         )
-        if candidate is None or candidate_inventory is None or not candidate_inventory.is_ready:
+        first_feed = state.active_version == 0 and not state.ready_artifact_ids
+        if candidate_inventory is None or not candidate_inventory.ready_for_home(first_feed=first_feed):
             active = self._repositories.jobs.has_active(
                 scope,
                 job_types=(HomeJobType.REFRESH_CANDIDATES,),
@@ -382,78 +393,13 @@ class HomeFeedWorker:
                 ),
                 coalesce_terminal=True,
             )
-        fresh_radio = self._repositories.radio.latest_fresh(
-            scope,
-            profile_fingerprint=profile,
-        )
-        if fresh_radio is None:
-            self._scheduler.radio(
-                request,
-                reason="radio_snapshot_refresh",
-                profile_fingerprint=profile,
-                candidate_snapshot_id=candidate.snapshot_id,
-                generation_hint=f"candidate:{candidate.snapshot_id}",
-            )
-        elif (
-            (radio_inventory := artist_radio_inventory_from_payload(
-                dict(fresh_radio.payload or {})
-            )) is not None
-            and _radio_expansion_needed(radio_inventory)
-            and not self._repositories.jobs.has_active(
-                scope,
-                job_types=(HomeJobType.REFRESH_RADIO,),
-                ignore_delayed_idle=True,
-            )
-        ):
-            radio_window = int(time.time() // (15 * 60))
-            self._scheduler.radio(
-                request,
-                reason="radio_reserve_replenish",
-                profile_fingerprint=profile,
-                candidate_snapshot_id=candidate.snapshot_id,
-                generation_hint=f"reserve:{fresh_radio.snapshot_id}:{radio_window}",
-                coalesce_terminal=True,
-            )
-        reusable_radio = (
-            fresh_radio
-            or self._repositories.radio.latest_usable(
-                scope,
-                profile_fingerprint=profile,
-            )
-            or self._repositories.radio.latest_usable(scope)
-        )
-        # Initial publication still waits for the first complete independent
-        # radio row. Once an accepted active feed exists, radio replacement is
-        # no longer allowed to block improvements in the other rows.
-        if reusable_radio is None and not state.active_artifact_id:
-            return
         if len(state.ready_artifact_ids) >= QUEUE_TARGET_DEPTH:
-            return
-        radio_snapshot_id = (
-            reusable_radio.snapshot_id if reusable_radio is not None else ""
-        )
-        allocation_epoch = (
-            state.active_version + len(state.ready_artifact_ids) + 1
-        )
-        materialized = self._repositories.artifacts.get_by_supply(
-            scope,
-            candidate.snapshot_id,
-            radio_snapshot_id,
-            allocation_epoch=allocation_epoch,
-        )
-        state_ids = {
-            state.active_artifact_id,
-            *state.ready_artifact_ids,
-        }
-        if materialized is not None and materialized.artifact_id in state_ids:
             return
         self._scheduler.compose(
             request,
             reason=reason,
             profile_fingerprint=profile,
             candidate_snapshot_id=candidate.snapshot_id,
-            radio_snapshot_id=radio_snapshot_id,
-            allocation_epoch=allocation_epoch,
         )
 
     def _refresh_candidates(self, job: HomeJobRecord) -> Any:
@@ -530,24 +476,6 @@ class HomeFeedWorker:
                     ),
                 )
             return outcome
-        radio = self._repositories.radio.latest_reference(
-            job.user_scope_id,
-            profile_fingerprint=taste.profile_key,
-        ) or self._repositories.radio.latest_reference(job.user_scope_id)
-        # Every ready immutable candidate revision is handed off once. Exact
-        # supply-pair coalescing makes this safe, while avoiding the previous
-        # stranded state where consolidation reported no provider progress.
-        self._scheduler.radio(
-            request,
-            reason="candidate_snapshot_ready",
-            profile_fingerprint=taste.profile_key,
-            candidate_snapshot_id=outcome.snapshot_id,
-            generation_hint=outcome.snapshot_id,
-        )
-        # General feed composition is independent of optional radio/album
-        # enrichment.  Compose as soon as the candidate snapshot is ready;
-        # the composer emits complete core rows and simply omits an optional
-        # row until its persisted supply is available.
         if len(
             self._repositories.state.reconcile(
                 job.user_scope_id
@@ -558,7 +486,6 @@ class HomeFeedWorker:
                 reason="candidate_snapshot_ready",
                 profile_fingerprint=taste.profile_key,
                 candidate_snapshot_id=outcome.snapshot_id,
-                radio_snapshot_id=(radio.snapshot_id if radio is not None else ""),
             )
         # Readiness publishes immediately, while this same bounded durable job
         # continues filling deficient reserve partitions. The final attempt
@@ -613,114 +540,10 @@ class HomeFeedWorker:
                 if scheduled >= HOME_ARTWORK_BATCH_LIMIT:
                     break
 
-    def _refresh_radio(self, job: HomeJobRecord) -> Any:
-        started = time.perf_counter()
-        request = self._request(job)
-        taste = with_home_supply_profile(
-            build_taste_profile(self._server, request)
-        )
-        candidate_snapshot_id = str(
-            (job.payload or {}).get("candidate_snapshot_id") or ""
-        )
-        candidate_record = (
-            self._repositories.candidates.reference(candidate_snapshot_id)
-            if candidate_snapshot_id
-            else None
-        )
-        if candidate_record is None:
-            candidate_record = self._repositories.candidates.latest_reference(
-                job.user_scope_id,
-                profile_fingerprint=home_supply_profile_fingerprint(
-                    job.user_scope_id
-                ),
-            )
-            candidate_snapshot_id = (
-                candidate_record.snapshot_id if candidate_record is not None else ""
-            )
-        if (
-            candidate_record is not None
-            and candidate_record.profile_fingerprint != taste.profile_key
-        ):
-            stable_candidate = self._repositories.candidates.latest_reference(
-                job.user_scope_id,
-                profile_fingerprint=taste.profile_key,
-            )
-            if stable_candidate is None:
-                self._scheduler.candidates(
-                    request,
-                    reason="candidate_inventory_refresh",
-                    profile_fingerprint=taste.profile_key,
-                    generation_hint="stable-profile-cutover",
-                )
-                return
-            candidate_record = stable_candidate
-            candidate_snapshot_id = stable_candidate.snapshot_id
-        outcome = self._radio_supply.refresh(
-            taste,
-            candidate_snapshot_id=candidate_snapshot_id,
-        )
-        print(
-            "[EBB:home-worker] "
-            f"type=radio scope={job.user_scope_id} ready={outcome.ready} "
-            f"reservoir={outcome.reservoir_count} discovery={outcome.discovery_count} "
-            f"scheduled={outcome.scheduled_requests} progress={outcome.made_progress} "
-            f"seeds={outcome.seed_candidates_offered} "
-            f"verified={outcome.source_verification_verified} "
-            f"new_cards={outcome.new_card_count} "
-            f"funnel={json.dumps(dict(outcome.funnel), separators=(',', ':'), sort_keys=True)} "
-            f"outcome={outcome.reason} "
-            f"elapsed_ms={int((time.perf_counter() - started) * 1000)}",
-            flush=True,
-        )
-        for record in tuple(outcome.artwork_records)[:HOME_ARTWORK_BATCH_LIMIT]:
-            self._scheduler.artwork(
-                request,
-                record,
-                profile_fingerprint=taste.profile_key,
-            )
-        if outcome.ready and candidate_snapshot_id:
-            existing_pair = self._repositories.artifacts.get_by_supply(
-                job.user_scope_id,
-                candidate_snapshot_id,
-                outcome.snapshot_id,
-            )
-            if not outcome.made_progress and existing_pair is not None:
-                if outcome.expansion_needed and job.attempts < job.max_attempts:
-                    raise RetryableHomeJob(
-                        "radio_reserve_replenish",
-                        delay_seconds=SUPPLY_IDLE_NO_PROGRESS_RECHECK_SECONDS,
-                    )
-                return outcome
-            if len(
-                self._repositories.state.reconcile(
-                    job.user_scope_id
-                ).ready_artifact_ids
-            ) < QUEUE_TARGET_DEPTH:
-                self._scheduler.compose(
-                    request,
-                    reason="radio_snapshot_ready",
-                    profile_fingerprint=taste.profile_key,
-                    candidate_snapshot_id=candidate_snapshot_id,
-                    radio_snapshot_id=outcome.snapshot_id,
-                )
-            if outcome.expansion_needed and job.attempts < job.max_attempts:
-                raise RetryableHomeJob(
-                    "radio_reserve_replenish",
-                    delay_seconds=(0.0 if outcome.made_progress else 300.0),
-                )
-            return outcome
-        if outcome.artwork_records:
-            return outcome
-        if job.attempts < job.max_attempts:
-            # Empty/blocked acquisition does not become useful five seconds
-            # later. Keep the same durable job, but back off its expensive
-            # inventory scan. New interactive demand can still expedite it.
-            delay = None if outcome.made_progress else min(
-                SUPPLY_IDLE_PROGRESS_RECHECK_SECONDS * (2 ** max(job.attempts - 1, 0)),
-                SUPPLY_IDLE_NO_PROGRESS_RECHECK_SECONDS,
-            )
-            raise RetryableHomeJob(outcome.reason, delay_seconds=delay)
-        return outcome
+    @staticmethod
+    def _finish_retired_radio_job(job: HomeJobRecord) -> None:
+        # Older workers may have left leases for the retired Home shelf.
+        return None
 
     def _schedule_idle_supply_replenishment(
         self,
@@ -749,38 +572,35 @@ class HomeFeedWorker:
         request.promote_ready_on_launch = False
         request.refresh_token = ""
         profile = home_supply_profile_fingerprint(job.user_scope_id)
-        if job.job_type is HomeJobType.REFRESH_CANDIDATES:
-            self._scheduler.candidates(
-                request,
-                reason="idle_reserve_enrichment",
-                profile_fingerprint=profile,
-                generation_hint=generation,
-                run_after=run_after,
-            )
-            return
-        candidate = self._repositories.candidates.latest_reference(
-            job.user_scope_id,
-            profile_fingerprint=profile,
-        )
-        if candidate is None:
-            return
-        self._scheduler.radio(
+        self._scheduler.candidates(
             request,
             reason="idle_reserve_enrichment",
             profile_fingerprint=profile,
-            candidate_snapshot_id=candidate.snapshot_id,
             generation_hint=generation,
             run_after=run_after,
         )
+
     def _repair_artwork(self, job: HomeJobRecord) -> None:
+        cover = (job.payload or {}).get("mix_image")
+        if isinstance(cover, dict):
+            from ..discovery.home_mix_artwork import prepare_mix_cover
+
+            # An old queued cover cannot consume a later hour's allowance.
+            if job.generation_key == f"mix-image:{int(time.time() // 3600)}":
+                result = prepare_mix_cover(self._server, cover)
+                print(f"[EBB:home-worker] mix_image={result}", flush=True)
+            return
+        editorial = (job.payload or {}).get("mix_editorial")
+        if isinstance(editorial, dict):
+            from ..discovery.home_collections import prepare_mix_editorial
+
+            prepare_mix_editorial(self._server, editorial)
+            return
         request = self._request(job)
-        taste = build_taste_profile(self._server, request)
         record = dict((job.payload or {}).get("artist") or {})
         outcome = self._artwork_supply.repair(record)
         if not outcome:
-            # Artwork cannot block radio acquisition. Keep its own durable,
-            # slow retry while the radio supplier immediately advances to the
-            # next seed.
+            # A missing portrait keeps its own durable retry.
             retry_after = getattr(outcome, "retry_after", None)
             delay = max(float(retry_after) - time.time(), 1.0) if retry_after else 15 * 60
             payload = dict(job.payload or {})
@@ -790,40 +610,16 @@ class HomeFeedWorker:
                 delay_seconds=delay, payload=payload,
                 preserve_attempt=bool(getattr(outcome, "deferred", False)),
             )
-        # Only a persisted artwork change may trigger radio reconciliation.
-        # Coalescing includes terminal jobs, so dozens of artist repairs in
-        # one batch cannot manufacture an endless chain of radio work.
         candidate = self._repositories.candidates.latest_reference(
             job.user_scope_id,
-            profile_fingerprint=home_supply_profile_fingerprint(
-                job.user_scope_id
-            ),
-        )
-        self._scheduler.radio(
-            request,
-            reason="radio_artwork_reconcile",
-            profile_fingerprint=(
-                candidate.profile_fingerprint
-                if candidate is not None
-                else taste.profile_key
-            ),
-            candidate_snapshot_id=(
-                candidate.snapshot_id if candidate is not None else ""
-            ),
-            generation_hint=f"artwork-batch:{int(time.time() // 600)}",
-            coalesce_terminal=True,
+            profile_fingerprint=home_supply_profile_fingerprint(job.user_scope_id),
         )
         if candidate is not None:
-            radio = self._repositories.radio.latest_reference(
-                job.user_scope_id,
-                profile_fingerprint=candidate.profile_fingerprint,
-            )
             self._scheduler.compose(
                 request,
                 reason="artist_artwork_reconcile",
                 profile_fingerprint=candidate.profile_fingerprint,
                 candidate_snapshot_id=candidate.snapshot_id,
-                radio_snapshot_id=radio.snapshot_id if radio is not None else "",
             )
 
     def _compose_feed(self, job: HomeJobRecord) -> Any:
@@ -837,9 +633,6 @@ class HomeFeedWorker:
         taste = build_taste_profile(self._server, request)
         requested_candidate_snapshot_id = str(
             (job.payload or {}).get("candidate_snapshot_id") or ""
-        )
-        requested_radio_snapshot_id = str(
-            (job.payload or {}).get("radio_snapshot_id") or ""
         )
         allocation_epoch = max(
             int((job.payload or {}).get("allocation_epoch") or 0),
@@ -877,26 +670,10 @@ class HomeFeedWorker:
         candidate_snapshot_id = (
             candidate_record.snapshot_id if candidate_record is not None else ""
         )
-        radio_record = (
-            self._repositories.radio.latest_reference(
-                job.user_scope_id,
-                profile_fingerprint=stable_profile,
-                require_fresh=True,
-            )
-            or self._repositories.radio.latest_reference(
-                job.user_scope_id,
-                profile_fingerprint=stable_profile,
-            )
-            or self._repositories.radio.reference(requested_radio_snapshot_id)
-        )
-        radio_snapshot_id = (
-            radio_record.snapshot_id if radio_record is not None else ""
-        )
         outcome = self._composer.compose(
             taste,
             reason=str((job.payload or {}).get("reason") or "background_prepare"),
             candidate_snapshot_id=candidate_snapshot_id,
-            radio_snapshot_id=radio_snapshot_id,
             allocation_epoch=allocation_epoch,
             server=self._server,
         )
@@ -932,28 +709,11 @@ class HomeFeedWorker:
             return outcome
         if outcome.reason == "artifact_contract_rejected":
             failures = tuple(outcome.failed_contracts or ())
-            needs_radio = any(
-                "popular_radio" in value or "radio_" in value
-                for value in failures
-            )
             needs_candidates = any(
                 row in value
                 for value in failures
-                for row in ("featured_new_albums", "recommended_albums")
+                for row in ("featured_new_albums", "recommended_albums", "made_for_you")
             )
-            if needs_radio and outcome.candidate_snapshot_id:
-                candidate = self._repositories.candidates.reference(
-                    outcome.candidate_snapshot_id
-                )
-                self._scheduler.radio(
-                    request,
-                    reason="required_radio_row_missing",
-                    profile_fingerprint=(
-                        candidate.profile_fingerprint if candidate is not None else ""
-                    ),
-                    candidate_snapshot_id=outcome.candidate_snapshot_id,
-                    generation_hint=f"required:{outcome.candidate_snapshot_id}",
-                )
             if needs_candidates:
                 candidate = self._repositories.candidates.reference(
                     outcome.candidate_snapshot_id
@@ -983,20 +743,7 @@ class HomeFeedWorker:
                     profile_fingerprint=stable_profile,
                 )
             )
-            latest_radio = self._repositories.radio.latest_reference(
-                job.user_scope_id,
-                profile_fingerprint=stable_profile,
-            )
-            if (
-                latest_candidate is not None
-                and (
-                    latest_candidate.snapshot_id != outcome.candidate_snapshot_id
-                    or (
-                        latest_radio.snapshot_id if latest_radio is not None else ""
-                    )
-                    != outcome.radio_snapshot_id
-                )
-            ):
+            if latest_candidate is not None and latest_candidate.snapshot_id != outcome.candidate_snapshot_id:
                 # Supply advanced while this slot was composing. Retry this
                 # same durable job once with the newer immutable inputs rather
                 # than enqueueing another compose generation.
@@ -1013,6 +760,20 @@ class HomeFeedWorker:
             return outcome
         if outcome.reason == "state_commit_conflict":
             raise RetryableHomeJob(outcome.reason)
+        if outcome.stored and outcome.editorial_seed:
+            seed = outcome.editorial_seed
+            image = "styles" in seed
+            generation = (f"mix-image:{int(time.time() // 3600)}" if image else
+                          f"mix-editorial:{seed['key']}:{int(time.time() // 86400)}")
+            try:
+                self._repositories.jobs.enqueue_coalesced(
+                    "shared-home-editorial", HomeJobType.REPAIR_ARTWORK,
+                    generation, payload={"mix_image" if image else "mix_editorial": seed},
+                    priority=12, max_attempts=1,
+                )
+            except Exception as exc:
+                # A published feed stays successful if optional styling fails.
+                print(f"[EBB:home-worker] editorial_enqueue={type(exc).__name__}", flush=True)
         return outcome
 
     def _schedule_next_compose_slot(self, job: HomeJobRecord) -> None:
@@ -1040,20 +801,11 @@ class HomeFeedWorker:
         )
         if not candidate_snapshot_id:
             return
-        radio = self._repositories.radio.latest_reference(
-            job.user_scope_id,
-            profile_fingerprint=stable_profile,
-        )
         self._scheduler.compose(
             self._request(job),
             reason="ready_queue_next_allocation",
             profile_fingerprint=stable_profile,
             candidate_snapshot_id=candidate_snapshot_id,
-            radio_snapshot_id=(
-                radio.snapshot_id
-                if radio is not None
-                else str((job.payload or {}).get("radio_snapshot_id") or "").strip()
-            ),
             allocation_epoch=(
                 state.active_version + len(state.ready_artifact_ids) + 1
             ),

@@ -22,8 +22,12 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'ingestion' / 'python_proxy'))
 from auralis_backend.storage.inventory_codec import decode_inventory_payload
+from auralis_backend.home_feed.artifact_storage import read_payload
+from auralis_backend.home_feed.contracts import STALE_ACTIVE_FALLBACK_TTL_SECONDS
+from auralis_backend.home_feed.repository_records import _feed_payload_accepted
 
 DAY = 86400
+ATTACH_GRACE_SECONDS = 15 * 60
 MAX_BATCH_BYTES = 256 * 1024**2
 OWNERS = {'home_candidate_snapshots': 'snapshot_id',
           'home_radio_snapshots': 'snapshot_id', 'home_feed_artifacts': 'artifact_id',
@@ -65,8 +69,9 @@ class ReferenceCache:
     after the existing decoder has validated it; partial work survives a WAL
     conflict so the next fresh transaction need not expand it again.
     """
-    def __init__(self, path):
-        self.path, self.entries, self.used, self.complete = path, {}, {}, False
+    def __init__(self, path, deadline):
+        self.path, self.deadline = path, deadline
+        self.entries, self.used, self.complete = {}, {}, False
         try:
             if path.stat().st_size <= 16 * 1024 * 1024:
                 with gzip.open(path, 'rb') as stream:
@@ -77,6 +82,8 @@ class ReferenceCache:
         except (OSError, ValueError, EOFError): pass
 
     def references(self, raw, kind):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError('retention_budget_exceeded')
         key = kind + ':' + hashlib.sha256(raw.encode('utf-8')).hexdigest()
         entry = self.entries.get(key)
         if (not isinstance(entry, dict) or not isinstance(entry.get('refs'), list)
@@ -119,6 +126,7 @@ def plan(db, now, reference_cache=None):
     if not required <= tables:
         raise ValueError('missing_retention_owner')
     records, keep = {}, set()
+    tracks_previous = 'home_feed_previous' in tables
     for table, key in list(OWNERS.items())[:3]:
         stamp = 'created_at' if table == 'home_feed_artifacts' else 'generated_at'
         records[table] = list(db.execute(f'SELECT {key} AS id,user_scope_id,profile_fingerprint,{stamp} AS stamp,expires_at,'
@@ -126,6 +134,12 @@ def plan(db, now, reference_cache=None):
             + f' {_byte_size("payload_json")} AS bytes FROM {table} ORDER BY {stamp} DESC,{key} DESC'))
         groups = defaultdict(int)
         for row in records[table]:
+            if table == 'home_feed_artifacts' and tracks_previous:
+                # Insertion and assignment are separate transactions. Give a
+                # new, still unattached compose result time to be assigned.
+                if row['stamp'] > now - ATTACH_GRACE_SECONDS:
+                    keep.add(row['id'])
+                continue
             group = (row['user_scope_id'], row['profile_fingerprint'])
             # Preserve every input the existing bounded recovery scans can use.
             limit = 3 if table == 'home_feed_artifacts' else 12
@@ -144,6 +158,33 @@ def plan(db, now, reference_cache=None):
         if any(ref and ref not in snapshot_identities for ref in refs):
             raise ValueError('existing_state_reference_missing')
         keep.update(ref for ref in refs if ref)
+    if tracks_previous:
+        previous = dict(db.execute("""
+            SELECT p.user_scope_id, p.artifact_id
+            FROM home_feed_previous AS p
+            JOIN home_feed_artifacts AS a
+              ON a.artifact_id = p.artifact_id AND a.user_scope_id = p.user_scope_id
+        """))
+        keep.update(previous.values())
+        # Before this release first observes a promotion, retain one old
+        # fallback per account that may still use the legacy fallback reader.
+        bootstrapping = set(previous)
+        checked = defaultdict(int)
+        for row in records['home_feed_artifacts']:
+            scope = row['user_scope_id']
+            if (scope in bootstrapping or checked[scope] >= 8 or row['stamp'] > now
+                    or not now - STALE_ACTIVE_FALLBACK_TTL_SECONDS < row['expires_at'] <= now):
+                continue
+            checked[scope] += 1
+            payload, = db.execute("SELECT payload_json FROM home_feed_artifacts WHERE artifact_id = ?",
+                                  (row['id'],)).fetchone()
+            try:
+                accepted = _feed_payload_accepted(read_payload(payload))
+            except (TypeError, ValueError):
+                accepted = False
+            if accepted:
+                keep.add(row['id'])
+                bootstrapping.add(scope)
     jobs = list(db.execute('SELECT job_id,status,updated_at,payload_json FROM home_feed_jobs'))
     for row in jobs:
         if row['status'] not in {'succeeded', 'cancelled', 'failed'}:
@@ -196,12 +237,13 @@ def plan(db, now, reference_cache=None):
 
 
 def maintain(path, *, apply=False, now=None, online=False, max_rows=500, budget_seconds=60,
-             max_payload_bytes=MAX_BATCH_BYTES):
+             max_payload_bytes=MAX_BATCH_BYTES, home_caches_only=False):
     uri = Path(path).resolve().as_uri() + ('?mode=rw' if apply else '?mode=ro')
     db = sqlite3.connect(uri, uri=True, timeout=0.25 if online else 5)
-    cache = ReferenceCache(Path(path).with_name('retention-reference-cache.json.gz')) if apply else None
+    deadline = time.monotonic() + budget_seconds
+    cache = (ReferenceCache(Path(path).with_name('retention-reference-cache.json.gz'), deadline)
+             if apply else None)
     try:
-        deadline = time.monotonic() + budget_seconds
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
         db.execute('PRAGMA temp_store=MEMORY')
         if apply:
@@ -218,6 +260,11 @@ def maintain(path, *, apply=False, now=None, online=False, max_rows=500, budget_
         # Never detach the plan from its transaction or retry its stale deletions.
         db.execute('BEGIN IMMEDIATE' if apply and not online else 'BEGIN')
         deletions, summary = plan(db, time.time() if now is None else now, cache) if cache else plan(db, time.time() if now is None else now)
+        owners = ('home_feed_artifacts', 'home_candidate_snapshots', 'home_radio_snapshots')
+        if home_caches_only:
+            summary = {table: summary[table] for table in owners}
+        else:
+            owners += ('recommendation_model_versions', 'home_feed_jobs')
         if apply:
             print(json.dumps({'retention_phase':'planned','seconds':round(time.monotonic()-(deadline-budget_seconds),2)}),file=sys.stderr,flush=True)
         if cache is not None: cache.complete = True
@@ -225,11 +272,12 @@ def maintain(path, *, apply=False, now=None, online=False, max_rows=500, budget_
             raise TimeoutError('retention_budget_exceeded')
         if apply:
             remaining_bytes = max_payload_bytes
+            remaining_rows = max_rows
             # Delete dependants before immutable inputs; retain all other tables.
-            for table in ('home_feed_artifacts','home_candidate_snapshots','home_radio_snapshots','recommendation_model_versions','home_feed_jobs'):
+            for table in owners:
                 chosen = []
                 payload = 'artifact_json' if table == 'recommendation_model_versions' else 'payload_json'
-                for identity in deletions[table][:max_rows]:
+                for identity in deletions[table][:remaining_rows]:
                     row = db.execute(f'SELECT {_byte_size(payload)} FROM {table} WHERE {OWNERS[table]}=?', (identity,)).fetchone()
                     size = int(row[0] or 0) if row else 0
                     if size > max_payload_bytes:
@@ -248,6 +296,7 @@ def maintain(path, *, apply=False, now=None, online=False, max_rows=500, budget_
                 print(json.dumps({'retention_phase':'delete','table':table,'rows':len(chosen)}),file=sys.stderr,flush=True)
                 db.executemany(f'DELETE FROM {table} WHERE {OWNERS[table]}=?{guard}', ((i,) for i in chosen))
                 summary[table]['removed'] = db.total_changes - before
+                remaining_rows -= len(chosen)
             if time.monotonic() >= deadline:
                 raise TimeoutError('retention_budget_exceeded')
             db.commit()
@@ -275,6 +324,8 @@ def main():
     parser.add_argument('--max-rows', type=int, default=500)
     parser.add_argument('--budget-seconds', type=int, default=60)
     parser.add_argument('--max-payload-bytes', type=int, default=MAX_BATCH_BYTES)
+    parser.add_argument('--home-caches-only', action='store_true',
+                        help='Retire older feeds and unused candidate/radio snapshots')
     parser.add_argument('--verified-backup', type=Path)
     args = parser.parse_args()
     if args.apply:
@@ -301,7 +352,7 @@ def main():
         os.setuid(owner.st_uid)
     print(json.dumps({'applied': args.apply, 'tables': maintain(args.db, apply=args.apply,
         online=args.online, max_rows=args.max_rows, budget_seconds=args.budget_seconds,
-        max_payload_bytes=args.max_payload_bytes)}, sort_keys=True), flush=True)
+        max_payload_bytes=args.max_payload_bytes, home_caches_only=args.home_caches_only)}, sort_keys=True), flush=True)
 
 
 if __name__ == '__main__':

@@ -39,6 +39,19 @@ TRACK_POOL_QUOTAS: Dict[str, int] = {
     "collaborative": 80,
 }
 
+# These seed supply. The composer decides which themes earn a visible row.
+HOME_THEME_SEEDS = (
+    ("lane_chill", "lo-fi"),
+    ("lane_focus", "ambient"),
+    ("lane_focus", "study"),
+    ("lane_workout", "workout"),
+    ("lane_soundtrack", "soundtrack"),
+    ("lane_electronic", "electronic"),
+)
+ADAPTIVE_HOME_ROW_KINDS = tuple(f"adaptive_discovery_{slot}" for slot in range(1, 4))
+HOME_CHART_ROW_MIN_TRACKS = {"trending": 3, "popular": 6}
+OPTIONAL_DISCOVERY_ROW_KINDS = frozenset(("trending", "popular", *ADAPTIVE_HOME_ROW_KINDS))
+
 # Retained, canonical supply for several rotations and long row-detail pages.
 # It is not a raw provider-result count or a visible-row publication gate.
 DISCOVERY_UNIVERSE_TARGET = 640
@@ -115,9 +128,9 @@ ROW_RECIPES: Dict[str, RowRecipe] = {
         kind="made_for_you",
         title="Made for you",
         item_type="mix",
-        launch_required=True,
-        min_items=5,
-        target_items=8,
+        launch_required=False,
+        min_items=1,
+        target_items=4,
         max_items=12,
         page_size=12,
         can_page=False,
@@ -127,7 +140,7 @@ ROW_RECIPES: Dict[str, RowRecipe] = {
     ),
     "because_you_played": RowRecipe(
         kind="because_you_played",
-        title="Because you played",
+        title="More Like Your Plays",
         item_type="track",
         launch_required=True,
         min_items=12,
@@ -177,10 +190,10 @@ ROW_RECIPES: Dict[str, RowRecipe] = {
         title="Recommended artists",
         item_type="artist",
         launch_required=False,
-        min_items=10,
-        target_items=10,
+        min_items=1,
+        target_items=16,
         max_items=48,
-        page_size=10,
+        page_size=12,
         can_page=True,
         candidate_sources=("profile_spine", "artist_graph", "similarity", "collaborative"),
         ranking_intent="artist_discovery",

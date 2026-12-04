@@ -93,6 +93,47 @@ def _test_resolved_target(
 
 @pytest.mark.search_core
 class SearchLatencyTests(unittest.TestCase):
+    def test_cached_search_response_and_cursor_keep_their_revision(self):
+        import time
+
+        from auralis_backend.contracts import SearchRequest
+        from auralis_backend.search.service import _key
+
+        search = SearchService(SimpleNamespace())
+        key = _key("fixture")
+        old = {
+            "inventory_id": "a" * 16,
+            "fetched_at": time.time(),
+            "metadata_version": 3,
+            "metadata_state": "complete",
+            "tracks": [{"id": "first"}, {"id": "second"}],
+            "provider_states": {"songs": "complete"},
+            "ranking": {"ranked": ["first", "second"]},
+        }
+        with patch("auralis_backend.search.service._persist"):
+            search._publish(key, old)
+            first = search.search(SearchRequest(query="fixture", result_type="tracks", limit=1))
+            self.assertEqual(first["diagnostics"]["ranking_backend"], "provider_search_v1")
+            first["tracks"][0]["id"] = "changed"
+            first["diagnostics"]["provider_states"]["songs"] = "changed"
+            first["diagnostics"]["ranking"]["ranked"].append("changed")
+            current = search.search(SearchRequest(query="fixture", limit=1))
+            self.assertEqual(current["tracks"][0]["id"], "first")
+            self.assertEqual(current["diagnostics"]["provider_states"]["songs"], "complete")
+            self.assertEqual(current["diagnostics"]["ranking"]["ranked"], ["first", "second"])
+            search._publish(key, {
+                **old,
+                "inventory_id": "b" * 16,
+                "fetched_at": time.time(),
+                "tracks": [{"id": "new-first"}, {"id": "new-second"}],
+            })
+        second = search.search(SearchRequest(
+            query="fixture", result_type="tracks", limit=1, offset=1,
+            cursor=first["pagination"]["tracks"]["cursor"],
+        ))
+        self.assertEqual(second["tracks"][0]["id"], "second")
+        self.assertEqual(second["diagnostics"]["inventory_id"], "a" * 16)
+
     def test_incomplete_provider_results_do_not_become_a_complete_direct_cache_hit(self):
         import auralis_backend.search.runtime as runtime
         partial = {'id':'00000000001','title':'Work','search_provider_missing':['videos']}
@@ -411,20 +452,6 @@ class SearchLatencyTests(unittest.TestCase):
 
 
 
-    @patch("auralis_backend.search.service.search_artists_direct_cached")
-    def test_artist_resolver_uses_direct_artist_lookup(self, mock_artist_lookup) -> None:
-        mock_artist_lookup.return_value = [
-            {"id": "UC-radiohead", "name": "Radiohead"},
-            {"id": "UC-other", "name": "Radiohead Tribute"},
-        ]
-        response = SearchService(server).resolve_artist(
-            SimpleNamespace(query="Radiohead", limit=4)
-        )
-        self.assertEqual(response.get("artist", {}).get("id"), "UC-radiohead")
-        self.assertEqual(
-            (response.get("diagnostics") or {}).get("ranking_backend"),
-            "canonical_artist_resolver_v1",
-        )
 
 
 

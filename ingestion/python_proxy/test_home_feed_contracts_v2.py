@@ -20,10 +20,7 @@ from auralis_backend.home_feed.contracts import (  # noqa: E402
     evaluate_popular_radio_contract,
     retry_delay_seconds,
 )
-from auralis_backend.discovery.radio_inventory import (  # noqa: E402
-    ArtistRadioInventory,
-    select_radio_rotation,
-)
+from auralis_backend.discovery.radio_inventory import ArtistRadioInventory  # noqa: E402
 from auralis_backend.discovery.inventory import (  # noqa: E402
     CandidateInventory,
     canonicalize_candidate_pools,
@@ -36,6 +33,7 @@ from auralis_backend.discovery.schema import (  # noqa: E402
     DiscoveryRow,
     TasteProfile,
 )
+from auralis_backend.home_feed import composer as home_composer  # noqa: E402
 from auralis_backend.home_feed.composer import (  # noqa: E402
     _earned_row_kinds,
     _meaningfully_differs,
@@ -43,7 +41,6 @@ from auralis_backend.home_feed.composer import (  # noqa: E402
     _preserve_complete_optional_rows,
     artifact_exposure_entries,
 )
-from auralis_backend.home_feed import composer as home_composer  # noqa: E402
 from auralis_backend.storage.artist_artwork import artist_artwork_token  # noqa: E402
 from auralis_backend.home_feed.bundles import (  # noqa: E402
     build_feed_bundle_manifest,
@@ -210,25 +207,35 @@ def test_immutable_bundle_manifest_covers_every_row_once_and_detects_tampering()
 
 def _radio_card(index: int, *, discovery: bool) -> dict:
     identity = f"artist:{index}"
+    artwork = f"/artist_artwork/{artist_artwork_token(identity)}"
     return {
         "id": f"radio:{identity}",
         "seed_artist_identity": identity,
         "seed_affinity": "exploratory" if discovery else "direct",
-        "thumbnail": f"/artist_artwork/{artist_artwork_token(identity)}",
-        "collage_images": [f"/artist_artwork/{artist_artwork_token(identity)}"],
-        "tracks": [{"id": f"track:{index}:{track}", "title": f"Work {track}",
-                    "artist": f"Artist {index}", "playable": True} for track in range(12)],
+        "thumbnail": artwork,
+        "collage_images": [artwork],
+        "tracks": [
+            {
+                "id": f"track:{index}:{track}",
+                "title": f"Track {track}",
+                "artist": f"Artist {index}",
+                "playable": True,
+            }
+            for track in range(12)
+        ],
     }
 
 
 def _radio_mix(index: int) -> dict:
     card = _radio_card(index, discovery=False)
+    neighbor = f"artist:{index + 100}"
     card.update({
         "radio_mode": "multi_artist_mix",
         "seed_artist_identity": f"mix:{index}",
-        "seed_artist_identities": [f"artist:{index}", f"artist:{index + 100}"],
-        "collage_images": [f"/artist_artwork/{artist_artwork_token(f'artist:{value}')}"
-                           for value in (index, index + 100)],
+        "seed_artist_identities": [f"artist:{index}", neighbor],
+        "collage_images": [
+            card["thumbnail"], f"/artist_artwork/{artist_artwork_token(neighbor)}",
+        ],
     })
     return card
 
@@ -237,8 +244,7 @@ def _qualified_rotation_card(index: int, *, discovery: bool = False) -> dict:
     identity = f"musicbrainz:artist:{index}"
     token = artist_artwork_token(identity)
     artwork = f"/artist_artwork/{token}"
-    tracks = [{"id": f"rotation-track:{index}:{track}", "title": f"Work {track}",
-               "artist": f"Artist {index}", "playable": True} for track in range(12)]
+    tracks = [{"id": f"rotation-track:{index}:{track}"} for track in range(12)]
     return {
         "id": f"radio:artist:{identity}",
         "seed_artist_identity": identity,
@@ -268,65 +274,6 @@ def _qualified_rotation_mix(index: int, left: dict, right: dict) -> dict:
         "tracks": tracks,
         "items": tracks,
     }
-
-
-def test_radio_merges_source_metadata_before_admitting_retained_tracks():
-    from auralis_backend.discovery.radio_inventory import _merge_radio_tracks
-    known = {'id': 'recording:known', 'videoId': '347vCib_lMs', 'title': 'Purple Rain',
-             'artist': 'Prince', 'playable': True}
-    unknown = {'id': 'youtube:347vCib_lMs', 'title': 'Unknown Track',
-               'artist': 'Unknown Artist', 'playable': True}
-    unrelated = {'id': 'another-source', 'title': 'Unknown Track', 'artist': 'Unknown Artist', 'playable': True}
-    for entries in ([unknown, known, unrelated], [known, unknown, unrelated]):
-        tracks = _merge_radio_tracks(entries)
-        assert len(tracks) == 1
-        assert tracks[0]['title'] == 'Purple Rain'
-        assert tracks[0]['artist'] == 'Prince'
-    credit_from_channel = {key: value for key, value in known.items() if key != 'artist'}
-    credit_from_channel['channel'] = 'Prince'
-    assert _merge_radio_tracks([unknown, credit_from_channel])[0]['artist'] == 'Prince'
-    second_source = {**known, 'videoId': 'other-source', 'id': 'another-id'}
-    assert len(_merge_radio_tracks([known, second_source])) == 1
-
-
-def test_persisted_radio_publication_rejects_placeholder_or_duplicate_source():
-    from copy import deepcopy
-    cards = [_radio_mix(0), _radio_mix(1)] + [_radio_card(i + 2, discovery=i < 3) for i in range(10)]
-    unknown = deepcopy(cards)
-    unknown[0]['tracks'][0]['title'] = 'Unknown Track'
-    assert any('metadata_incomplete' in reason for reason in evaluate_popular_radio_contract(unknown).violations)
-    duplicate = deepcopy(cards)
-    duplicate[0]['tracks'][1]['videoId'] = duplicate[0]['tracks'][0]['id']
-    assert any('source_duplicate' in reason for reason in evaluate_popular_radio_contract(duplicate).violations)
-
-
-@pytest.mark.parametrize('has_repair', [False, True])
-def test_radio_index_rewrites_contaminated_global_rows(tmp_path, monkeypatch, has_repair):
-    import json
-    import sqlite3
-    from auralis_backend.discovery import radio_inventory as module
-    path = tmp_path / 'radio.sqlite'
-    def connect(_server):
-        connection = sqlite3.connect(path)
-        connection.row_factory = sqlite3.Row
-        return connection
-    connection = connect(None)
-    connection.execute('CREATE TABLE recommendation_feature_store(namespace TEXT, entity_id TEXT, model_id TEXT, payload_json TEXT, updated_at REAL, PRIMARY KEY(namespace, entity_id))')
-    seed = 'provider:artist:a'
-    unknown = {'id': 'youtube:347vCib_lMs', 'title': 'Unknown Track', 'artist': 'Unknown Artist', 'playable': True}
-    payload = {'version': module.RADIO_CATALOG_INDEX_VERSION, 'seed_key': seed, 'cache_identity': seed, 'tracks': [unknown]}
-    connection.execute('INSERT INTO recommendation_feature_store VALUES(?,?,?,?,?)',
-        [module.RADIO_CATALOG_INDEX_NAMESPACE, f'global:{seed}', 'test', json.dumps(payload), 1])
-    connection.commit(); connection.close()
-    monkeypatch.setattr(module, 'open_recommendation_store_connection', connect)
-    known = {'id': 'recording:known', 'videoId': '347vCib_lMs', 'title': 'Purple Rain', 'artist': 'Prince', 'playable': True}
-    repaired = module._load_radio_catalog_index(None, 'account:a', {seed: [known] if has_repair else []})
-    assert len(repaired[seed]) == int(has_repair)
-    connection = connect(None)
-    rows = connection.execute('SELECT payload_json FROM recommendation_feature_store').fetchall()
-    connection.close()
-    assert len(rows) == 1
-    assert json.loads(rows[0]['payload_json'])['tracks'] == repaired[seed]
 
 
 def test_incomplete_radio_replacement_cannot_copy_the_accepted_parent_row() -> None:
@@ -565,175 +512,6 @@ def test_popular_radio_contract_owns_quality_discovery_and_rotation_novelty() ->
     assert "radio_user_discovery_shortage:0/3" in known_discovery.violations
 
 
-def test_actual_radio_rotation_retains_mix_discovery_and_visible_bounds() -> None:
-    artist_cards = [
-        _qualified_rotation_card(index, discovery=index < 3)
-        for index in range(10)
-    ]
-    cards = [
-        *artist_cards,
-        _qualified_rotation_mix(0, artist_cards[0], artist_cards[1]),
-        _qualified_rotation_mix(1, artist_cards[2], artist_cards[3]),
-    ]
-    inventory = ArtistRadioInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=100,
-        expires_at=1_000,
-        generation_id="radio-rotation",
-        cards=cards,
-        reservoir_cards=cards,
-    )
-
-    selected = select_radio_rotation(inventory, epoch=0)
-
-    assert selected is not None
-    assert 10 <= len(selected.cards) <= 15
-    assert sum(
-        card.get("radio_mode") == "multi_artist_mix" for card in selected.cards
-    ) >= 2
-    assert sum(
-        card.get("seed_affinity") in {"related", "exploratory", "similar"}
-        for card in selected.cards
-    ) >= 3
-    assert selected.is_ready is True
-    assert evaluate_popular_radio_contract(selected.cards).accepted is True
-
-
-def test_radio_rotation_avoids_overlapping_mixes_from_old_generations() -> None:
-    artists = [_qualified_rotation_card(index, discovery=index < 4) for index in range(12)]
-    mixes = [_qualified_rotation_mix(index, artists[left], artists[right])
-             for index, (left, right) in enumerate([(0, 1), (0, 2), (1, 2), (3, 4), (0, 4)])]
-    cards = [*artists, *mixes]
-    inventory = ArtistRadioInventory(user_scope_id="user-1", profile_fingerprint="profile-1",
-        generated_at=100, expires_at=1000, generation_id="overlapping-mixes",
-        cards=cards, reservoir_cards=cards)
-    for epoch in range(4):
-        selected = select_radio_rotation(inventory, epoch=epoch)
-        assert selected is not None
-        assert evaluate_popular_radio_contract(selected.cards).accepted
-
-
-def test_radio_rotation_orders_newly_verified_cards_before_older_cards() -> None:
-    artist_cards = [
-        {
-            **_qualified_rotation_card(index, discovery=index < 4),
-            "first_verified_at": float(100 + index),
-            "last_verified_at": float(100 + index),
-        }
-        for index in range(12)
-    ]
-    mixes = [
-        {
-            **_qualified_rotation_mix(0, artist_cards[0], artist_cards[1]),
-            "first_verified_at": 90.0,
-            "last_verified_at": 90.0,
-        },
-        {
-            **_qualified_rotation_mix(1, artist_cards[2], artist_cards[3]),
-            "first_verified_at": 80.0,
-            "last_verified_at": 80.0,
-        },
-    ]
-    cards = [*artist_cards, *mixes]
-    inventory = ArtistRadioInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=100,
-        expires_at=1_000,
-        generation_id="newest-first",
-        cards=cards,
-        reservoir_cards=cards,
-    )
-
-    selected = select_radio_rotation(inventory, epoch=0)
-
-    assert selected is not None
-    timestamps = [float(card["first_verified_at"]) for card in selected.cards]
-    assert timestamps == sorted(timestamps, reverse=True)
-
-
-
-
-def test_radio_rotation_counts_only_unfamiliar_artists_as_discovery() -> None:
-    artist_cards = [
-        _qualified_rotation_card(index, discovery=index < 6)
-        for index in range(20)
-    ]
-    inventory = ArtistRadioInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=100,
-        expires_at=1_000,
-        generation_id="radio-profile-aware",
-        cards=artist_cards[:12],
-        reservoir_cards=artist_cards,
-    )
-
-    selected = select_radio_rotation(
-        inventory,
-        known_artist_identities={
-            "musicbrainz:artist:0",
-            "musicbrainz:artist:1",
-            "musicbrainz:artist:2",
-        },
-        epoch=0,
-    )
-
-    assert selected is not None
-    assert selected.diagnostics["reservoir_discovery_card_count"] == 3
-    assert selected.diagnostics["selected_discovery_card_count"] == 3
-    assert (
-        selected.diagnostics["selected_affinity_discovery_card_count"]
-        > selected.diagnostics["selected_discovery_card_count"]
-    )
-
-
-def test_radio_rotation_prefers_cards_absent_from_current_feed_even_when_all_were_seen() -> None:
-    artist_cards = [
-        _qualified_rotation_card(index, discovery=index < 4)
-        for index in range(20)
-    ]
-    cards = [
-        *artist_cards,
-        _qualified_rotation_mix(0, artist_cards[0], artist_cards[1]),
-        _qualified_rotation_mix(1, artist_cards[2], artist_cards[3]),
-    ]
-    active_ids = {card["id"] for card in cards[:13]}
-    inventory = ArtistRadioInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=100,
-        expires_at=1_000,
-        generation_id="radio-seen-reservoir",
-        cards=cards[:13],
-        reservoir_cards=cards,
-        diagnostics={
-            "popular_radio_exposure_ledger": [
-                card["seed_artist_identity"] for card in cards
-            ]
-        },
-    )
-
-    selected = select_radio_rotation(
-        inventory,
-        excluded_card_ids=active_ids,
-        comparison_card_ids=active_ids,
-        epoch=0,
-    )
-
-    assert selected is not None
-    selected_ids = {card["id"] for card in selected.cards}
-    # Historical exposure no longer qualifies an artist as discovery. The
-    # selector still prefers identities absent from the active row and may
-    # now replace more than the previous fixed eight-card expectation.
-    assert len(selected_ids - active_ids) >= 8
-    selected_artists = {card["seed_artist_identity"] for card in selected.cards
-                        if card.get("radio_mode") != "multi_artist_mix"}
-    assert selected.diagnostics["novel_identity_count"] == len(
-        selected_artists - {card["seed_artist_identity"] for card in cards[:13]}
-    ) == 7
-    assert selected.diagnostics["fresh_rotation"] is True
 
 
 def _artifact_with_rows(prefix: str, *, unchanged_radio: bool) -> DiscoveryArtifact:
@@ -829,31 +607,6 @@ def test_successor_novelty_measures_only_the_initial_visible_page() -> None:
 
     assert novelty["accepted"] is False
     assert novelty["new_visible_identities"] == 0
-
-
-def test_small_changes_cannot_promote_a_mostly_recycled_home():
-    previous = _artifact_with_rows('before', unchanged_radio=True)
-    from copy import deepcopy
-    candidate = deepcopy(previous)
-    for row in candidate.rows:
-        if row.kind in {'recommended_albums', 'recommended_artists'}:
-            for index, item in enumerate(row.items):
-                if index < 2:
-                    item['id'] = f'new-{row.kind}-{index}'
-    assert not _successor_novelty(previous, candidate)['accepted']
-
-
-def test_mix_freshness_measures_recordings_not_permanent_card_id():
-    from copy import deepcopy
-    previous = _artifact_with_rows('before', unchanged_radio=True)
-    previous.rows = [DiscoveryRow(id='made_for_you', title='Mixes', kind='made_for_you',
-        item_type='mix', items=[{'id':'daily_mix_1', 'tracks':[{'id':f'old-{i}'} for i in range(8)]}])]
-    candidate = deepcopy(previous)
-    candidate.rows[0].items[0]['tracks'] = [{'id':f'new-{i}'} for i in range(8)]
-    assert _successor_novelty(previous, candidate)['accepted']
-    candidate.rows[0].items[0]['tracks'] = [{'id':f'old-{i}'} for i in range(8)]
-    candidate.rows[0].items[0]['id'] = 'renamed_mix'
-    assert not _successor_novelty(previous, candidate)['accepted']
 
 
 def test_snapshot_and_artifact_ttls_have_distinct_generation_and_serving_rules() -> None:

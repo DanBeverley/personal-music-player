@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import '../logic/track_metadata.dart';
 import 'design_system.dart';
 import 'web_player.dart';
@@ -11,11 +12,13 @@ class LyricsPanel extends StatefulWidget {
       required this.player,
       this.onClose,
       this.onAsk,
+      this.onAskLine,
       this.active = true,
       this.minimalHeader = false});
   final WebPlayer player;
   final VoidCallback? onClose;
   final VoidCallback? onAsk;
+  final ValueChanged<String?>? onAskLine;
   final bool active;
   final bool minimalHeader;
   @override
@@ -23,10 +26,12 @@ class LyricsPanel extends StatefulWidget {
 }
 
 class _LyricsPanelState extends State<LyricsPanel> {
+  final _lyricsScroll = ScrollController();
   Map<String, dynamic> data = {};
   String selected = '';
   int generation = 0, active = -1;
   bool loading = false, failed = false, follow = true;
+  bool _scrollScheduled = false;
   List<GlobalKey> lineKeys = [];
   List<Map<String, dynamic>> get lines => (data['lines'] as List? ?? [])
       .whereType<Map>()
@@ -70,22 +75,31 @@ class _LyricsPanelState extends State<LyricsPanel> {
   }
 
   void _scroll() {
-    if (!widget.active || !follow || active < 0 || active >= lineKeys.length)
-      return;
+    if (_scrollScheduled ||
+        !widget.active ||
+        !follow ||
+        active < 0 ||
+        active >= lineKeys.length) return;
+    _scrollScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollScheduled = false;
       if (!mounted ||
           !widget.active ||
           !follow ||
           active < 0 ||
           active >= lineKeys.length) return;
       final context = lineKeys[active].currentContext;
-      if (context != null)
-        Scrollable.ensureVisible(context,
-            alignment: .4,
+      final line = context?.findRenderObject();
+      if (context != null && line != null && line.attached &&
+          _lyricsScroll.hasClients) {
+        // Following a line must only move the lyrics, even inside Now Playing.
+        unawaited(_lyricsScroll.position.ensureVisible(line,
+            alignment: .5,
             duration: MediaQuery.disableAnimationsOf(context)
                 ? Duration.zero
                 : const Duration(milliseconds: 400),
-            curve: Curves.easeInOutCubic);
+            curve: Curves.easeInOutCubic));
+      }
     });
   }
 
@@ -137,7 +151,7 @@ class _LyricsPanelState extends State<LyricsPanel> {
       widget.player.addListener(_changed);
       widget.player.progress.addListener(_changed);
     }
-    if (widget.active) {
+    if (widget.active && (!old.active || old.player != widget.player)) {
       _changed();
       _scroll();
     }
@@ -148,23 +162,88 @@ class _LyricsPanelState extends State<LyricsPanel> {
     generation++;
     widget.player.removeListener(_changed);
     widget.player.progress.removeListener(_changed);
+    _lyricsScroll.dispose();
     super.dispose();
+  }
+
+  Widget _line(Map<String, dynamic> line, int index, Duration motion) {
+    final highlighted = synced && active == index;
+    final start = line['start_time_ms'];
+    final canSeek = synced && start is num && start >= 0;
+    return Padding(
+      key: lineKeys[index],
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: AnimatedContainer(
+        duration: motion,
+        curve: Curves.easeOutCubic,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(8),
+          color: NeatieDesign.accent.withValues(alpha: highlighted ? .10 : 0),
+        ),
+        child: TextButton(
+          style: TextButton.styleFrom(
+            alignment: Alignment.centerLeft,
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          ),
+          onPressed: canSeek
+              ? () => widget.player.seek(start.toDouble() / 1000)
+              : null,
+          child: AnimatedSlide(
+            offset: highlighted && motion != Duration.zero
+                ? const Offset(.022, 0)
+                : Offset.zero,
+            duration: motion,
+            curve: Curves.easeOutCubic,
+            child: AnimatedDefaultTextStyle(
+              duration: motion,
+              curve: Curves.easeOutCubic,
+              style: const TextStyle(
+                      fontFamily: 'NeatieSans',
+                      fontSize: 23,
+                      height: 1.4,
+                      fontWeight: FontWeight.w600)
+                  .copyWith(
+                color: !synced
+                    ? NeatieDesign.ink
+                    : highlighted
+                        ? NeatieDesign.accent
+                        : NeatieDesign.muted,
+              ),
+              child: Text('${line['text']}'),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final motion = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 290);
     final currentLines = lines;
     final hasLyrics = data['has_lyrics'] == true && currentLines.isNotEmpty;
+    final ask = widget.onAskLine == null
+        ? widget.onAsk
+        : () {
+            final line = active >= 0 && active < currentLines.length
+                ? currentLines[active]['text']?.toString()
+                : null;
+            widget.onAskLine!(line);
+          };
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       if (widget.minimalHeader)
         Align(
             alignment: Alignment.centerRight,
             child: Row(mainAxisSize: MainAxisSize.min, children: [
-              if (widget.onAsk != null)
+              if (ask != null)
                 IconButton(
                     tooltip: 'Ask about the lyrics',
                     iconSize: 18,
-                    onPressed: widget.onAsk,
+                    onPressed: ask,
                     icon: const Icon(Icons.auto_awesome_outlined)),
               TooltipVisibility(
                   visible: widget.active,
@@ -198,6 +277,12 @@ class _LyricsPanelState extends State<LyricsPanel> {
                   tooltip: 'Retry lyrics',
                   onPressed: loading ? null : () => _load(refresh: true),
                   icon: const Icon(Icons.refresh)),
+              if (ask != null)
+                IconButton(
+                  tooltip: 'Behind the lyrics',
+                  onPressed: ask,
+                  icon: const Icon(Icons.forum_outlined),
+                ),
               IconButton(
                   tooltip: 'Close lyrics',
                   onPressed: widget.onClose ?? () => Navigator.pop(context),
@@ -231,37 +316,22 @@ class _LyricsPanelState extends State<LyricsPanel> {
                                       : 'No lyrics found for this recording.',
                               textAlign: TextAlign.center)))
                   : NotificationListener<UserScrollNotification>(
-                      onNotification: (_) {
-                        if (follow) setState(() => follow = false);
+                      onNotification: (notification) {
+                        if (follow &&
+                            notification.direction != ScrollDirection.idle) {
+                          setState(() => follow = false);
+                        }
                         return false;
                       },
                       child: SingleChildScrollView(
+                          controller: _lyricsScroll,
+                          primary: false,
                           padding: const EdgeInsets.fromLTRB(24, 16, 24, 40),
                           child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 for (var i = 0; i < currentLines.length; i++)
-                                  Padding(
-                                      key: lineKeys[i],
-                                      padding: const EdgeInsets.symmetric(
-                                          vertical: 7),
-                                      child: TextButton(
-                                          style: TextButton.styleFrom(
-                                              alignment: Alignment.centerLeft,
-                                              padding: const EdgeInsets.symmetric(
-                                                  horizontal: 12, vertical: 8)),
-                                          onPressed:
-                                              synced && currentLines[i]['start_time_ms'] is num && (currentLines[i]['start_time_ms'] as num) >= 0
-                                                  ? () => widget.player.seek(
-                                                      (currentLines[i]['start_time_ms'] as num).toDouble() /
-                                                          1000)
-                                                  : null,
-                                          child: AnimatedDefaultTextStyle(
-                                              duration: MediaQuery.disableAnimationsOf(context)
-                                                  ? Duration.zero
-                                                  : const Duration(milliseconds: 250),
-                                              style: TextStyle(fontFamily: 'NeatieSans', fontSize: 24, height: 1.45, fontWeight: active == i ? FontWeight.w700 : FontWeight.w500, color: !synced || active == i ? NeatieDesign.ink : NeatieDesign.muted),
-                                              child: Text('${currentLines[i]['text']}')))),
+                                  _line(currentLines[i], i, motion),
                               ])))),
     ]);
   }

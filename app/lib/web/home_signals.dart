@@ -1,4 +1,34 @@
 import '../logic/track_metadata.dart';
+import 'guest_home_state.dart';
+
+List<Map<String, dynamic>> rediscoverTracks({
+  required Iterable<Map<String, dynamic>> history,
+  required Iterable<Map<String, dynamic>> likes,
+  required DateTime now,
+}) {
+  final liked = likes.map(GuestHomeState.recordingIdentity).toSet();
+  final newest = <String, Map<String, dynamic>>{};
+  num lastPlayed(Map<String, dynamic> track) =>
+      (track['last_played_at'] as num?) ?? 0;
+  for (final track in history) {
+    if (extractTrackId(track) == null || track['playable'] == false) continue;
+    final id = GuestHomeState.recordingIdentity(track);
+    final previous = newest[id];
+    if (previous == null || lastPlayed(track) > lastPlayed(previous)) {
+      newest[id] = track;
+    }
+  }
+  final cutoff = now.subtract(const Duration(days: 30)).millisecondsSinceEpoch / 1000;
+  return newest.values.where((track) =>
+      lastPlayed(track) > 0 && lastPlayed(track) <= cutoff &&
+      (liked.contains(GuestHomeState.recordingIdentity(track)) ||
+          (track['play_count'] as num? ?? 0) >= 2)).toList()
+    ..sort((a, b) {
+      final byPlays = (b['play_count'] as num? ?? 0)
+          .compareTo(a['play_count'] as num? ?? 0);
+      return byPlays != 0 ? byPlays : lastPlayed(b).compareTo(lastPlayed(a));
+    });
+}
 
 /// Builds bounded Home evidence from the active account's library and the
 /// current track only after playback has advanced beyond its start.
@@ -22,6 +52,7 @@ Map<String, dynamic> buildWebHomeSignals({
   final libraryTrackIds = <String>{};
   final artistHints = <String>{};
   final playlistNames = <String>[];
+  final likedSnapshots = <Map<String, dynamic>>[];
 
   void addLibraryTrack(Map<String, dynamic> track) {
     final id = extractTrackId(track);
@@ -31,6 +62,9 @@ Map<String, dynamic> buildWebHomeSignals({
 
   for (final track in likedTracks) {
     addLibraryTrack(track);
+    if (likedSnapshots.length < 8 && extractTrackId(track) != null) {
+      likedSnapshots.add({...normalizeTrack(track), 'is_favorite': true});
+    }
   }
   for (final playlist in playlists) {
     final name = playlist['name']?.toString().trim() ?? '';
@@ -76,6 +110,7 @@ Map<String, dynamic> buildWebHomeSignals({
     },
     if (libraryTrackIds.isNotEmpty)
       'library_track_ids': libraryTrackIds.take(28).toList(growable: false),
+    if (likedSnapshots.isNotEmpty) 'anchor_track_snapshots': likedSnapshots,
     if (artistHints.isNotEmpty)
       'artist_hints': artistHints.take(6).toList(growable: false),
     if (playlistNames.isNotEmpty) 'playlist_names': playlistNames,

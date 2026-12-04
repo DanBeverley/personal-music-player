@@ -1,3 +1,4 @@
+import '../logic/artist_identity.dart';
 import '../logic/search_semantics.dart';
 import '../logic/track_metadata.dart';
 import '../logic/charts_provider.dart' show ChartQuery, ChartsSnapshot;
@@ -53,19 +54,27 @@ class CatalogApi {
             !const {'running', 'queued', 'preparing'}.contains(value.refreshStatus),
         refresh: refresh);
 
-  Future<ChartsSnapshot> charts(ChartQuery query) async =>
+  Future<ChartsSnapshot> charts(ChartQuery query,
+          {bool includeHistory = false}) async =>
       ChartsSnapshot.fromJson(await api.get(
           api.endpoint('/charts').replace(queryParameters: {
             'country': query.country,
             'range': query.range,
             'source': query.source,
             'limit': '60',
+            'include_history': '$includeHistory',
+            if (includeHistory) 'history_tracks': '5',
+            if (includeHistory) 'history_editions': '8',
           }).toString(),
           timeout: const Duration(seconds: 12)));
 
   Future<NewReleasesSnapshot> newReleases() async =>
       NewReleasesSnapshot.fromJson(await api.get('/new_releases?limit=120',
           timeout: const Duration(seconds: 12)));
+
+  Future<Map<String, dynamic>> homePublicCollections() =>
+      api.get('/charts?home_collections=true&country=ALL',
+          timeout: const Duration(seconds: 6));
 
   Future<Map<String, dynamic>> search(
     String query, {
@@ -100,6 +109,22 @@ class CatalogApi {
         cancel: cancel);
     return _withNormalizedTrackLists(payload);
   }
+
+  Future<Map<String, dynamic>> communityPlaylists(List<String> artists,
+      {int homeVersion = 0}) =>
+      api.post('/search', {
+        'result_type': 'community_playlists',
+        'anchor_artist_hints': artists,
+        if (homeVersion > 0) 'known_home_version': homeVersion,
+      }, timeout: const Duration(seconds: 5));
+
+  Future<Map<String, dynamic>> communityPlaylist(String id, {int offset = 0}) async =>
+      _withNormalizedTrackLists(await api.post('/search', {
+        'result_type': 'community_playlist',
+        'query': id,
+        'context_surface': 'community_detail',
+        'offset': offset,
+      }, timeout: const Duration(seconds: 10)));
 
   Future<List<Map<String, dynamic>>> suggest(String query,
       {List<String> recentQueries = const [],
@@ -171,7 +196,7 @@ class CatalogApi {
 
   Future<Map<String, dynamic>> artist(String id) =>
       _snapshot('artist:$id',
-          () => _get('/artist/${Uri.encodeComponent(id)}?view=overview'),
+          () => _get(artistOverviewPath(id)),
           (value) => (value['name'] as String?)?.isNotEmpty == true);
 
   Future<List<Map<String, dynamic>>> artistWorks(
@@ -191,6 +216,7 @@ class CatalogApi {
     'top_track_ids',
     'recent_track_snapshots',
     'top_track_snapshots',
+    'anchor_track_snapshots',
     'last_played_tracks',
     'recent_queries',
     'taste_queries',
@@ -210,6 +236,7 @@ class CatalogApi {
     String launchToken = '',
     String refreshToken = '',
     int? refreshFromVersion,
+    ({String id, int version})? knownHome,
     Map<String, dynamic> signals = const {},
   }) async {
     final payload = await api.post('/recommend', {
@@ -218,6 +245,10 @@ class CatalogApi {
       'query': '',
       'user_scope_id': api.homeRequestScopeId,
       'force_refresh': refresh,
+      if (knownHome != null) ...{
+        'known_home_artifact_id': knownHome.id,
+        'known_home_version': knownHome.version,
+      },
       if (prepare) 'prepare_next_session': true,
       if (launchToken.isNotEmpty && !refresh && !prepare) ...{
         'promote_ready_on_launch': true,
@@ -243,6 +274,7 @@ class CatalogApi {
           entry.key: const {
             'recent_track_snapshots',
             'top_track_snapshots',
+            'anchor_track_snapshots',
             'last_played_tracks'
           }.contains(entry.key)
               ? MusicApi.tracks(entry.value)
@@ -285,6 +317,44 @@ class CatalogApi {
     }
   }
 
+  Future<void> recordRotationOpen(String artifactId, String mixId) async {
+    if (artifactId.isEmpty || mixId.isEmpty) return;
+    await api.post('/recommend', {
+      'user_scope_id': api.homeRequestScopeId,
+      'known_home_artifact_id': artifactId,
+      'rotation_mix_impression_id': mixId,
+    });
+  }
+
+  static String recommendationArtist(Map<String, dynamic> track) {
+    final credits = track['artists'];
+    final primary = credits is List && credits.isNotEmpty ? credits.first : null;
+    final name = '${(primary is Map ? primary['name'] : primary) ?? track['artist'] ?? track['channel'] ?? ''}'.trim();
+    return {'unknown artist', 'various artists'}.contains(name.toLowerCase())
+        ? ''
+        : name;
+  }
+
+  Future<void> excludeRecommendation(Map<String, dynamic> track,
+      {required bool artist}) async {
+    final id = extractTrackId(track);
+    final name = recommendationArtist(track);
+    if (id == null || (artist && name.isEmpty)) {
+      throw StateError('Recommendation identity is missing.');
+    }
+    final result = await api.post('/interaction_event', {
+      'user_scope_id': api.userScopeId,
+      'track_id': id,
+      'artist_name': artist ? name : track['artist'] ?? track['channel'],
+      'event_type': artist ? 'exclude_artist' : 'exclude_track',
+      'source': 'web_recommendations',
+      'metadata': {'title': track['title']},
+    });
+    if (result['stored'] != true) {
+      throw StateError('Recommendation exclusion was not acknowledged.');
+    }
+  }
+
   static Map<String, dynamic> _playMetadata(Map<String, dynamic> track) => {
         for (final key in const [
           'id',
@@ -294,6 +364,9 @@ class CatalogApi {
           'channel',
           'album',
           'album_id',
+          'artist_id',
+          'provider_artist_id',
+          'artist_browse_id',
           'thumbnail',
           'duration',
           'videoId',
@@ -303,6 +376,7 @@ class CatalogApi {
           'canonical_entity_id',
           'play_count',
           'last_played_at',
+          'is_favorite',
           'playable',
           'source_verified'
         ])

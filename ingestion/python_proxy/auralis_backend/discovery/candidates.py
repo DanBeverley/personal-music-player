@@ -7,8 +7,10 @@ import re
 import time
 
 from ..domain.catalog import (
+    canonical_title_artist_identity,
     catalog_source_authority,
     is_unofficial_catalog_item,
+    normalize_artist_name,
     normalized_album_payload,
     normalized_track_payload,
 )
@@ -63,6 +65,20 @@ def normalize_text(value: Any) -> str:
     return " ".join(str(value or "").strip().lower().split())
 
 
+def music_genre_label(value: Any) -> str:
+    """Normalize a music tag, excluding provider result categories."""
+    if not isinstance(value, str):
+        return ""
+    label = normalize_text(value.replace("_", " "))
+    if not 2 <= len(label) <= 32 or not label[0].isalpha():
+        return ""
+    if label in {"unknown", "other", "music", "song", "songs", "track", "tracks",
+                 "album", "albums", "artist", "artists", "video", "videos",
+                 "playlist", "playlists", "single", "singles", "ep", "eps"}:
+        return ""
+    return label
+
+
 def _contains_token_phrase(text: str, phrase: Any) -> bool:
     normalized_text = normalize_text(text)
     normalized_phrase = normalize_text(phrase)
@@ -101,6 +117,33 @@ def artist_name(item: Dict[str, Any] | None) -> str:
             if value:
                 return value
     return ""
+
+
+def recommendation_exclusion_keys(item: Dict[str, Any], item_type: str) -> Dict[str, set[str]]:
+    credits = {normalize_artist_name(artist_name(item))}
+    if item_type == "artist":
+        credits.add(normalize_artist_name(item.get("name") or item.get("title")))
+    artists = item.get("artists")
+    for credit in artists if isinstance(artists, (list, tuple)) else ():
+        if isinstance(credit, dict):
+            credit = credit.get("name") or credit.get("title")
+        credits.add(normalize_artist_name(credit))
+    result = {"exclude_artist": credits - {""}}
+    if item_type == "track":
+        identity = canonical_title_artist_identity(item)
+        result["exclude_track"] = {normalize_text(track_id(item))}
+        if "|" in identity:
+            result["exclude_track"].add(identity)
+        result["exclude_track"].discard("")
+    return result
+
+
+def is_recommendation_excluded(item: Dict[str, Any], exclusions: Dict[str, Any],
+                               item_type: str = "track") -> bool:
+    if not (exclusions.get("exclude_track") or exclusions.get("exclude_artist")):
+        return False
+    return any(keys.intersection(exclusions.get(kind) or {})
+               for kind, keys in recommendation_exclusion_keys(item, item_type).items())
 
 
 def album_name(item: Dict[str, Any] | None) -> str:
@@ -960,7 +1003,6 @@ def build_candidate_pools(
             "collaborative",
             "popularity",
             "ytmusic_home",
-            "radio_artist_catalog",
         )
     }
     try:
@@ -1014,7 +1056,6 @@ def build_candidate_pools(
     popularity = provider_results.get("popularity", [])
     ytmusic_home = provider_results.get("ytmusic_home", [])
     collaborative = provider_results["collaborative"]
-    radio_artist_catalog = provider_results["radio_artist_catalog"]
 
     all_track_candidates = (
         history
@@ -1050,7 +1091,6 @@ def build_candidate_pools(
         "ytmusic_home": ytmusic_home,
         "popularity": popularity,
         "collaborative": collaborative,
-        "radio_artist_catalog": radio_artist_catalog,
         **lane_pools,
         **album_segments,
     }

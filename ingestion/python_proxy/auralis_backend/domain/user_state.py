@@ -259,6 +259,11 @@ def _snapshot_from_event_payload(
         "isrc",
         "release_year",
         "year",
+        "artist_id",
+        "artist_browse_id",
+        "provider_artist_id",
+        "musicbrainz_artist_id",
+        "canonical_artist_id",
     ):
         value = payload.get(key)
         if value not in (None, ""):

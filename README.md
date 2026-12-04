@@ -6,7 +6,7 @@
 
 Neatie is a music discovery and listening app for **Android** and **desktop and mobile browsers**. Find a recording, explore an artist’s work, build a queue and keep a personal library. Both clients share the same catalogue, recommendation and playback backend. Android also supports downloads and device-local audio.
 
-The web preview currently serves build `2026-11-06-artist-home`. Guests can search and listen. Sign in to use personalized Home, cloud likes and playlists. Background playback and cross-device playlist edits are still being validated on real devices. [Known issues](docs/handoff/KNOWN_ISSUES.md) · [Roadmap](docs/handoff/NEXT_STEPS.md)
+The public demo runs on AWS. Guests can search and listen, and signed-in listeners can use personalized Home, likes, and cloud playlists. See [release status](docs/handoff/CURRENT_STATUS.md) for the serving build and [known issues](docs/handoff/KNOWN_ISSUES.md) for device-specific playback checks.
 
 ## Features
 
@@ -38,6 +38,91 @@ The web preview currently serves build `2026-11-06-artist-home`. Guests can sear
 - **Catalogue and recommendations** live in [`ingestion/python_proxy/`](ingestion/python_proxy/). FastAPI serves provider-backed search, metadata, lyrics and playback. A recommendation worker prepares Home feeds from persisted candidate inventories.
 - **Media and account data** have separate storage. SQLite holds catalogue and recommendation state. Supabase handles authentication and cloud library data. Local storage or Cloudflare R2 caches audio. The playback service resolves sources with yt-dlp and supports byte-range delivery.
 - **Native audio and hosting** live in [`core_native/`](core_native/) and [`deploy/production/`](deploy/production/). The C++ audio library uses Dart FFI and CMake. Production runs Docker services behind Caddy on AWS. [Operations and rollback](docs/handoff/OPERATIONS.md)
+
+## How requests flow
+
+### Playback
+
+The player can prepare a cached audio URL before Play. A valid URL lets the browser request audio bytes directly from Cloudflare R2. Playback also has a server route for cache lookup and resolving uncached audio.
+
+```mermaid
+sequenceDiagram
+    participant Player
+    participant API as FastAPI via Caddy
+    participant R2 as Cloudflare R2
+    participant Provider as Audio provider
+
+    opt Prepare upcoming tracks
+        Player->>API: POST /prepare_session
+        API->>R2: Check for cached audio
+        R2-->>API: Cache lookup result
+        API-->>Player: Prepared link when available
+    end
+    alt Player has a valid cached link
+        Player->>R2: GET audio byte range
+        R2-->>Player: Audio bytes
+    else Server resolves playback
+        Player->>API: GET /playback/stream/{id}
+        alt Cached audio is available
+            API-->>Player: Redirect to R2
+            Player->>R2: GET audio byte range
+            R2-->>Player: Audio bytes
+        else Audio is uncached
+            API->>Provider: Resolve audio using prepared player script
+            Provider-->>API: Playable source
+            API-->>Player: Stream audio bytes
+        end
+    end
+```
+
+### Home recommendations
+
+When a prepared Home edition exists, FastAPI can serve it while the worker prepares a future edition. SQLite holds both the saved editions and the durable jobs.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant API as FastAPI
+    participant DB as SQLite
+    participant Worker as Recommendation worker
+    participant Providers as Catalog providers
+
+    App->>API: POST /recommend
+    API->>DB: Read active or ready Home edition
+    DB-->>API: Prepared rows and mixes
+    API-->>App: Home feed
+    opt Reserve needs replenishing
+        API->>DB: Schedule a deduplicated job
+        Worker->>DB: Claim job with a renewable lease
+        Worker->>Providers: Fetch missing candidates within limits
+        Providers-->>Worker: Candidate tracks and metadata
+        Worker->>DB: Save verified supply and next ready edition
+    end
+```
+
+## Engineering results
+
+| Problem | Change and measured result |
+| --- | --- |
+| Slow or failed cold playback | Prepared the audio provider's player script ahead of time and verified a fallback route. In a paired AWS benchmark, median server time to first audio bytes on the primary route fell from **3.85 s to 1.08 s**. All 32 attempts across eight recordings produced decodable audio. |
+| Home mixes opened before they were complete | Finished mix preparation in the background. A browser replay opened a **32-track mix with zero additional recommendation requests**. |
+| Recommendation data consumed too much disk | Lossless compaction reduced the production SQLite file from **6.64 GB to 1.57 GB (76.4%)** during the October migration. Integrity checks, reopening referenced snapshots, and restarting the API and worker passed. |
+
+The playback and Home figures come from controlled benchmarks. The SQLite figure records the production migration.
+
+## Production operations and costs
+
+Neatie runs on AWS EC2 with Docker Compose and Caddy. FastAPI serves web and Android clients, and a separate worker prepares recommendations. [GitHub Actions CI](https://github.com/DanBeverley/personal-music-player/actions/workflows/ci.yml) runs backend and Flutter checks and compiles the web build. The [Android release workflow](.github/workflows/android-release.yml) builds and publishes signed releases from tags. AWS deployments are operator-run and verified with health checks and build hashes. Release checkpoints support rollback, and the runtime backup tool uses SQLite's online backup API. [Deployment guide](docs/PRODUCTION_DEPLOYMENT.md)
+
+| Cost driver | Evidence |
+| --- | --- |
+| EC2 compute | **$87.38/month** at 730 hours, based on the October 2026 rate estimate. |
+| Internet transfer | The December seven-day gateway sample projects to about **0.54 GB/month** of logged response traffic at the same rate. Cached audio delivered directly from R2 bypasses those gateway logs. |
+| Disk and public IP | The October estimate was **$7.68/month** for 80 GB gp3 storage and **$3.65/month** for one public IPv4 address. Current charges depend on the account bill. Database growth and backup staging are tracked separately from the October compaction. |
+| R2 storage and operations | Current stored bytes, reads, and writes pending measurement. Direct cached playback can reduce audio bytes relayed by EC2. |
+| Paid providers | Actual model and scheduled collection usage pending reconciliation. |
+
+The October estimate for compute, provisioned disk, and one public IPv4 totals **$98.71/month** before credits, tax, and usage charges. The traffic figure estimates logged bytes from one December week. [Historical hosting estimate](docs/handoff/OPERATIONS.md) · [AWS pricing](https://aws.amazon.com/ec2/pricing/on-demand/) · [R2 pricing](https://developers.cloudflare.com/r2/pricing/)
 
 ## Run locally
 

@@ -2059,8 +2059,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       albums: displayAlbums,
                       recentlyPlayedTracks: lastPlayedTracks,
                       similarArtists: searchPage.similarArtists,
-                      artistTracks: searchPage.artistTracks,
-                      artistAlbums: searchPage.artistAlbums,
                       similarTracks: similarTracks,
                       playlists: matchingPlaylists,
                       errorMessage: searchPage.errorMessage,

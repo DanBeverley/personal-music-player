@@ -1,7 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'catalog_api.dart';
 import 'dart:ui' as ui;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart' show TickerCanceled;
 import '../logic/track_metadata.dart';
 import 'artwork_image.dart';
 import 'design_system.dart';
@@ -24,16 +28,22 @@ class QueueScreen extends StatefulWidget {
     required this.player,
     required this.onLike,
     this.onAddToPlaylist,
+    this.onDownload,
+    this.onExcludeRecommendation,
     this.isLiked,
     this.likesListenable,
     this.active = true,
+    this.entry = 0,
   });
   final WebPlayer player;
   final Future<void> Function(Map<String, dynamic>) onLike;
   final Future<void> Function(Map<String, dynamic>)? onAddToPlaylist;
+  final Future<void> Function(Map<String, dynamic>)? onDownload;
+  final void Function(Map<String, dynamic>, bool)? onExcludeRecommendation;
   final bool Function(Map<String, dynamic>)? isLiked;
   final Listenable? likesListenable;
   final bool active;
+  final int entry;
   @override
   State<QueueScreen> createState() => _QueueScreenState();
 }
@@ -41,6 +51,7 @@ class QueueScreen extends StatefulWidget {
 class _QueueScreenState extends State<QueueScreen> {
   final _scroll = ScrollController();
   int? _dragRevision;
+  bool _positioning = false;
   String _queueState = '';
   String get _stamp =>
       '${widget.player.queueRevision}:${widget.player.queue.length}:${widget.player.index}:${widget.player.title}:${widget.player.loadingRelated}:${widget.player.relatedError}:${widget.player.storageError}';
@@ -56,6 +67,7 @@ class _QueueScreenState extends State<QueueScreen> {
     widget.likesListenable?.addListener(_viewChanged);
     _queueState = _stamp;
     widget.player.addListener(_playerChanged);
+    if (widget.active) _focusCurrent();
   }
 
   void _viewChanged() {
@@ -74,6 +86,27 @@ class _QueueScreenState extends State<QueueScreen> {
       widget.player.addListener(_playerChanged);
     }
     _queueState = _stamp;
+    if (widget.active &&
+        (old.entry != widget.entry || old.player != widget.player)) {
+      _focusCurrent();
+    }
+  }
+
+  double _rowHeight(BuildContext context) {
+    final text = MediaQuery.textScalerOf(context).scale(16);
+    return 72 + math.max(0.0, (text - 16) * 2.4);
+  }
+
+  void _focusCurrent() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.active || !_scroll.hasClients ||
+          widget.player.queue.isEmpty) return;
+      final position = _scroll.position;
+      final offset = widget.player.index * _rowHeight(context);
+      _positioning = true;
+      _scroll.jumpTo(offset.clamp(0.0, position.maxScrollExtent));
+      _positioning = false;
+    });
   }
 
   @override
@@ -91,87 +124,87 @@ class _QueueScreenState extends State<QueueScreen> {
       );
   }
 
+  bool _browseTail(ScrollNotification notification) {
+    final advance = switch (notification) {
+      ScrollUpdateNotification(:final scrollDelta) => scrollDelta ?? 0,
+      OverscrollNotification(:final overscroll) => overscroll,
+      _ => 0.0,
+    };
+    if (widget.active && !_positioning &&
+        notification.depth == 0 &&
+        _dragRevision == null &&
+        advance > 0 &&
+        notification.metrics.extentAfter < 240) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.active) widget.player.browseQueueTail();
+      });
+    }
+    return false;
+  }
+
   @override
   Widget build(BuildContext context) {
     final player = widget.player, revision = player.queueRevision;
     return ScrollConfiguration(
         behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-        child: CustomScrollView(
-          controller: _scroll,
-          slivers: [
-            if (player.queue.isEmpty)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: const Text(
-                    'Choose a song to start a related-song queue.',
+        child: NotificationListener<ScrollNotification>(
+            onNotification: _browseTail,
+            child: CustomScrollView(
+              controller: _scroll,
+              slivers: [
+                if (player.queue.isEmpty)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: const Text(
+                        'Choose a song to start a related-song queue.',
+                      ),
+                    ),
+                  )
+                else
+                  SliverPadding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    sliver: SliverReorderableList(
+                      proxyDecorator: (child, _, __) => Material(
+                        elevation: 4,
+                        child: child,
+                      ),
+                      itemCount: player.queue.length,
+                      itemExtent: _rowHeight(context),
+                      onReorderStart: (_) =>
+                          _dragRevision = player.queueRevision,
+                      onReorder: (from, drop) {
+                        final to = drop > from ? drop - 1 : drop;
+                        if (from != to)
+                          _edited(
+                            player.moveQueueItem(
+                              from,
+                              to,
+                              revision: _dragRevision ?? revision,
+                            ),
+                          );
+                        _dragRevision = null;
+                      },
+                      itemBuilder: (context, at) => QueueEdgeCard(
+                          key: ObjectKey(player.queue[at]),
+                          scroll: _scroll,
+                          child: _tile(at, revision, drag: true)),
+                    ),
                   ),
-                ),
-              )
-            else
-              SliverPadding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                sliver: SliverReorderableList(
-                  proxyDecorator: (child, _, __) => Material(
-                    elevation: 4,
-                    child: child,
-                  ),
-                  itemCount: player.queue.length,
-                  onReorderStart: (_) => _dragRevision = player.queueRevision,
-                  onReorder: (from, drop) {
-                    final to = drop > from ? drop - 1 : drop;
-                    if (from != to)
-                      _edited(
-                        player.moveQueueItem(
-                          from,
-                          to,
-                          revision: _dragRevision ?? revision,
+                SliverToBoxAdapter(
+                  child: Column(
+                    children: [
+                      _QueueSupplyStatus(player: player),
+                      if (player.storageError != null)
+                        Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Text(player.storageError!),
                         ),
-                      );
-                    _dragRevision = null;
-                  },
-                  itemBuilder: (context, at) => QueueEdgeCard(
-                      key: ObjectKey(player.queue[at]),
-                      scroll: _scroll,
-                      child: _tile(at, revision, drag: true)),
+                    ],
+                  ),
                 ),
-              ),
-            SliverToBoxAdapter(
-              child: Column(
-                children: [
-                  if (player.relatedError != null)
-                    Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Text(player.relatedError!),
-                    ),
-                  if (player.queue.isNotEmpty)
-                    Tooltip(
-                        message: 'Find more songs related to this queue',
-                        child: TextButton.icon(
-                          onPressed: player.loadingRelated
-                              ? null
-                              : () => unawaited(player.replenish()),
-                          icon: player.loadingRelated
-                              ? const NeatieLoading(
-                                  label: 'Finding songs', size: 16)
-                              : const Icon(Icons.auto_awesome_outlined,
-                                  size: 16),
-                          label: Text(
-                            player.loadingRelated
-                                ? 'Finding songs'
-                                : 'Discover more',
-                          ),
-                        )),
-                  if (player.storageError != null)
-                    Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Text(player.storageError!),
-                    ),
-                ],
-              ),
-            ),
-          ],
-        ));
+              ],
+            )));
   }
 
   Widget _tile(int at, int revision, {required bool drag}) {
@@ -225,6 +258,14 @@ class _QueueScreenState extends State<QueueScreen> {
                           unawaited(widget.onAddToPlaylist!(track));
                           return;
                         }
+                        if (action == 'download') {
+                          unawaited(widget.onDownload!(track));
+                          return;
+                        }
+                        if (action == 'hide-song' || action == 'hide-artist') {
+                          widget.onExcludeRecommendation!(track, action == 'hide-artist');
+                          return;
+                        }
                         _edited(switch (action) {
                           'next' => player.playNext(track,
                               fromIndex: at, revision: revision),
@@ -240,6 +281,11 @@ class _QueueScreenState extends State<QueueScreen> {
                               const PopupMenuItem(
                                   value: 'playlist',
                                   child: Text('Add to playlist')),
+                            if (widget.onDownload != null && track['offline_local'] != true)
+                              PopupMenuItem(
+                                  value: 'download',
+                                  child: Text(track['offline_download_allowed'] == true
+                                      ? 'Download song' : 'Save for offline…')),
                             PopupMenuItem(
                                 value: 'next',
                                 enabled: !active,
@@ -257,17 +303,62 @@ class _QueueScreenState extends State<QueueScreen> {
                                 value: 'remove',
                                 enabled: !active,
                                 child: const Text('Remove from queue')),
+                            if (widget.onExcludeRecommendation != null &&
+                                extractTrackId(track) != null) ...[
+                              const PopupMenuItem(
+                                  value: 'hide-song',
+                                  child: Text('Hide song from recommendations')),
+                              if (CatalogApi.recommendationArtist(track) case final artist
+                                  when artist.isNotEmpty)
+                                PopupMenuItem(
+                                    value: 'hide-artist',
+                                    child: Text(
+                                        'Hide $artist from recommendations')),
+                            ],
                           ]),
                   if (drag)
                     active
-                        ? const SizedBox(width: 24)
-                        : ReorderableDragStartListener(
-                            index: at,
-                            child: const Tooltip(
-                                message: 'Drag to reorder',
-                                child: Icon(Icons.drag_handle))),
+                        ? const SizedBox(width: 44)
+                        : _QueueDragHandle(index: at),
                 ]))));
   }
+}
+
+class _QueueDragHandle extends StatelessWidget {
+  const _QueueDragHandle({required this.index});
+  final int index;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+      message: 'Drag to reorder',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.grab,
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: (event) {
+            if (event.kind == PointerDeviceKind.mouse &&
+                event.buttons != kPrimaryButton) return;
+            final list = SliverReorderableList.maybeOf(context);
+            if (list == null) return;
+            final recognizer = event.kind == PointerDeviceKind.touch
+                ? DelayedMultiDragGestureRecognizer(
+                    delay: const Duration(milliseconds: 160), debugOwner: this)
+                : ImmediateMultiDragGestureRecognizer(debugOwner: this);
+            recognizer.gestureSettings =
+                MediaQuery.maybeGestureSettingsOf(context);
+            list.startItemDragReorder(
+                index: index, event: event, recognizer: recognizer);
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {},
+            child: const SizedBox.square(
+              dimension: 44,
+              child: Center(child: Icon(Icons.drag_handle, size: 22)),
+            ),
+          ),
+        ),
+      ));
 }
 
 /// A deliberate left swipe uses the same revision-checked queue edit as menus.
@@ -420,8 +511,12 @@ class _QueueEdgeRender extends RenderProxyBox {
     _paintCenter = center;
     _paintOffset = _scroll.hasClients ? _scroll.offset : 0;
     _viewportHeight = height;
-    final distance = center < height / 2 ? center : height - center;
-    final amount = (1 - distance / 56).clamp(0.0, 1.0);
+    final nearTop = center < height / 2;
+    final position = _scroll.hasClients ? _scroll.position : null;
+    final clipped = position != null && position.hasContentDimensions &&
+        (nearTop ? position.extentBefore > 0 : position.extentAfter > 0);
+    final distance = nearTop ? center : height - center;
+    final amount = clipped ? (1 - distance / 56).clamp(0.0, 1.0) : 0.0;
     _filtered = amount > 0;
     if (amount == 0) return super.paint(context, offset);
     context.pushOpacity(offset, (255 * (1 - amount * .6)).round(),
@@ -436,290 +531,369 @@ class _QueueEdgeRender extends RenderProxyBox {
   }
 }
 
-/// One freely scrolling cover presentation for the full and expanded queues.
+/// Browses upcoming sleeves without changing the currently playing track.
 class QueueCoverBrowser extends StatefulWidget {
-  const QueueCoverBrowser(
-      {super.key,
-      required this.player,
-      this.startAtCurrent = false,
-      this.frontCoverCenter});
+  const QueueCoverBrowser({super.key, required this.player});
   final WebPlayer player;
-  final bool startAtCurrent;
-  final double? frontCoverCenter;
+
   @override
   State<QueueCoverBrowser> createState() => _QueueCoverBrowserState();
 }
 
 class _QueueCoverBrowserState extends State<QueueCoverBrowser>
     with SingleTickerProviderStateMixin {
-  final _sleeves = <int, Widget>{};
-  double _sleeveSize = 0;
-  late int selected;
-  static const step = 80.0;
-  late ScrollController controller;
-  late List<Map<String, dynamic>> _queue;
+  late int _selected = _upcoming;
+  late final AnimationController _slide;
+  Map<String, dynamic>? _selectedTrack;
+  int? _revision, _playingIndex;
   String? _playingId;
-  double? _pendingOffset;
-  double get _center => widget.player.queue.length * 50.0;
-  late (int, int) stamp;
-  late final _arrival = AnimationController(
-      vsync: this, value: 1, duration: const Duration(milliseconds: 320));
-  int get initial => widget.player.queue.isEmpty
+  int _gesture = 0;
+  bool _loading = false;
+  String? _relatedError;
+
+  WebPlayer get _player => widget.player;
+
+  int get _upcoming => _player.queue.isEmpty
       ? 0
-      : (widget.player.index + (widget.startAtCurrent ? 0 : 1)) %
-          widget.player.queue.length;
+      : (_player.index + 1).clamp(0, _player.queue.length - 1);
+
   @override
   void initState() {
     super.initState();
-    selected = initial;
-    _queue = List.of(widget.player.queue);
-    _playingId = extractTrackId(widget.player.current);
-    controller =
-        ScrollController(initialScrollOffset: (_center + selected) * step);
-    controller.addListener(_scrolled);
-    stamp = (widget.player.queueRevision, widget.player.index);
-    widget.player.addListener(_changed);
+    _slide = AnimationController.unbounded(vsync: this);
+    _sync();
+    _player.addListener(_changed);
   }
 
-  void _changed() {
-    final next = (widget.player.queueRevision, widget.player.index);
-    if (stamp == next) return;
-    _sleeves.clear();
-    final previous =
-        _queue.isNotEmpty ? _queue[selected.clamp(0, _queue.length - 1)] : null;
-    final playingId = extractTrackId(widget.player.current);
-    final fraction = controller.hasClients
-        ? controller.offset / step - (controller.offset / step).round()
-        : 0.0;
-    final retained =
-        widget.player.queue.indexWhere((item) => identical(item, previous));
-    final fallback = previous == null
+  @override
+  void didUpdateWidget(covariant QueueCoverBrowser oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.player != _player) {
+      oldWidget.player.removeListener(_changed);
+      _selectedTrack = null;
+      _sync();
+      _player.addListener(_changed);
+    }
+  }
+
+  void _sync() {
+    final queue = _player.queue;
+    final previous = _selectedTrack;
+    final retained = queue.indexOf(previous ?? const {});
+    final id = extractTrackId(previous);
+    final fallback = id == null
         ? -1
-        : widget.player.queue.indexWhere(
-            (item) => extractTrackId(item) == extractTrackId(previous));
-    final changedTrack = playingId != _playingId;
-    final sameCount = _queue.length == widget.player.queue.length;
-    final removedFront = previous != null && retained < 0 && fallback < 0;
-    selected = changedTrack
-        ? initial
+        : queue.indexWhere((item) => extractTrackId(item) == id);
+    final playingId = extractTrackId(_player.current);
+    _selected = previous == null ||
+            _playingIndex != _player.index ||
+            _playingId != playingId
+        ? _upcoming
         : retained >= 0
             ? retained
             : fallback >= 0
                 ? fallback
-                : selected.clamp(
-                    0, (widget.player.queue.length - 1).clamp(0, 1 << 30));
+                : _selected.clamp(0, queue.isEmpty ? 0 : queue.length - 1);
+    _selectedTrack = queue.isEmpty ? null : queue[_selected];
+    _revision = _player.queueRevision;
+    _playingIndex = _player.index;
     _playingId = playingId;
-    _queue = List.of(widget.player.queue);
-    stamp = next;
-    if (removedFront && !MediaQuery.disableAnimationsOf(context))
-      _arrival.forward(from: 0);
-    if (changedTrack &&
-        sameCount &&
-        controller.hasClients &&
-        !MediaQuery.disableAnimationsOf(context)) {
-      final position = controller.offset / step;
-      var distance = (selected - position) % _queue.length;
-      if (distance > _queue.length / 2) distance -= _queue.length;
-      final target = controller.offset + distance * step;
-      selected = position.round() % _queue.length;
-      setState(() {});
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && controller.hasClients && stamp == next)
-          unawaited(controller.animateTo(target,
-              duration: const Duration(milliseconds: 360),
-              curve: Curves.easeInOutCubic));
-      });
-      return;
-    }
-    final target = (_center + selected + (changedTrack ? 0 : fraction)) * step;
-    _pendingOffset = target;
-    if (mounted) setState(() {});
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && controller.hasClients && _pendingOffset == target) {
-        controller.jumpTo(target);
-        setState(() => _pendingOffset = null);
-      }
+    _loading = _player.loadingRelated;
+    _relatedError = _player.relatedError;
+  }
+
+  void _changed() {
+    if (_revision == _player.queueRevision &&
+        _playingIndex == _player.index &&
+        _playingId == extractTrackId(_player.current) &&
+        _loading == _player.loadingRelated &&
+        _relatedError == _player.relatedError) return;
+    setState(() {
+      _sync();
+      _gesture++;
+      _slide.value = 0;
     });
   }
 
-  void _scrolled() {
-    if (widget.player.queue.isEmpty) return;
-    final count = widget.player.queue.length;
-    final at = (controller.offset / step).round() % count;
-    if (mounted && selected != at) setState(() => selected = at);
-    if (_pendingOffset == null &&
-        (controller.offset < count * step * 2 ||
-            controller.offset > count * step * 98)) {
-      final target = (_center + (controller.offset / step) % count) * step;
-      _pendingOffset = target;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && controller.hasClients && _pendingOffset == target) {
-          controller.jumpTo(target);
-          setState(() => _pendingOffset = null);
-        }
-      });
+  Future<void> _step(int direction) async {
+    final index = _selected + direction;
+    final canMove =
+        direction != 0 && index >= 0 && index < _player.queue.length;
+    final gesture = ++_gesture;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _slide.value = canMove ? -direction.toDouble() : 0;
+    } else {
+      try {
+        await _slide
+            .animateTo(canMove ? -direction.toDouble() : 0,
+                duration: const Duration(milliseconds: 240),
+                curve: Curves.easeOutCubic)
+            .orCancel;
+      } on TickerCanceled {
+        return;
+      }
+    }
+    if (!mounted || gesture != _gesture) return;
+    setState(() {
+      _slide.value = 0;
+      if (canMove) {
+        _selected = index;
+        _selectedTrack = _player.queue[index];
+      }
+    });
+    if (direction > 0 && _player.queue.length - _selected <= 3) {
+      _player.browseQueueTail();
     }
   }
 
-  @override
-  void didUpdateWidget(covariant QueueCoverBrowser old) {
-    super.didUpdateWidget(old);
-    if (old.player != widget.player) {
-      old.player.removeListener(_changed);
-      widget.player.addListener(_changed);
-      _changed();
+  void _play(int index, int revision) {
+    if (revision != _player.queueRevision || index >= _player.queue.length)
+      return;
+    if (index != _player.index) {
+      unawaited(_player.playIndex(index));
+    } else if (!_player.playing && !_player.busy) {
+      unawaited(_player.play());
     }
   }
 
   @override
   void dispose() {
-    widget.player.removeListener(_changed);
-    controller.dispose();
-    _arrival.dispose();
+    _player.removeListener(_changed);
+    _slide.dispose();
     super.dispose();
   }
 
-  void _select(int at, int revision) {
-    final player = widget.player;
-    if (revision != player.queueRevision || at < 0 || at >= player.queue.length)
-      return;
-    if (at != player.index)
-      unawaited(player.playIndex(at));
-    else if (!player.playing && !player.busy) unawaited(player.play());
+  Widget _artwork(Map<String, dynamic> track, double size) => ArtworkImage(
+      urls: _player.api.artworkUrls(track, 'track'), width: size, height: size);
+
+  Widget _coverStage(double width, double height, int revision) {
+    final queue = _player.queue;
+    final at = _selected;
+    final size = math.min(270.0, math.min(width * .59, height * .68));
+    final stride = size * .49;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onHorizontalDragStart: (_) {
+        _gesture++;
+        _slide.stop();
+      },
+      onHorizontalDragUpdate: (details) {
+        final lower = at + 1 < queue.length ? -1.0 : -.18;
+        final upper = at > 0 ? 1.0 : .18;
+        _slide.value = (_slide.value + (details.primaryDelta ?? 0) / stride)
+            .clamp(lower, upper);
+      },
+      onHorizontalDragEnd: (details) {
+        final velocity = details.primaryVelocity ?? 0;
+        final travel = velocity.abs() > 390 ? velocity : _slide.value;
+        unawaited(_step(travel.abs() < .22
+            ? 0
+            : travel > 0
+                ? -1
+                : 1));
+      },
+      onHorizontalDragCancel: () => unawaited(_step(0)),
+      child: Container(
+        width: width,
+        height: height,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: NeatieDesign.line),
+          gradient: const RadialGradient(
+            center: Alignment(-.08, -.1),
+            radius: .82,
+            colors: [Color(0xff363c32), NeatieDesign.surface],
+          ),
+        ),
+        child: AnimatedBuilder(
+          animation: _slide,
+          builder: (context, center) {
+            final covers = <({int position, double offset, Widget cover})>[
+              (position: at, offset: _slide.value, cover: center!),
+              for (final direction in const [-2, -1, 1, 2])
+                if (at + direction >= 0 && at + direction < queue.length)
+                  (
+                    position: at + direction,
+                    offset: direction + _slide.value,
+                    cover: IgnorePointer(
+                        child: ExcludeSemantics(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(7),
+                        child: _artwork(queue[at + direction], size),
+                      ),
+                    ))
+                  ),
+            ]..sort((a, b) => b.offset.abs().compareTo(a.offset.abs()));
+            return Stack(alignment: Alignment.center, children: [
+              for (final entry in covers)
+                if (entry.offset.abs() < 1.6)
+                  Transform.translate(
+                    key: ValueKey(entry.position),
+                    offset:
+                        Offset(stride * entry.offset, 10 * entry.offset.abs()),
+                    child: Transform.rotate(
+                      angle: entry.offset * math.pi / 15,
+                      child: Transform.scale(
+                        scale: 1 - .07 * entry.offset.abs(),
+                        child: Opacity(
+                          opacity: (1 - .27 * entry.offset.abs()) *
+                              ((1.6 - entry.offset.abs()) / .6).clamp(0.0, 1.0),
+                          child: entry.cover,
+                        ),
+                      ),
+                    ),
+                  ),
+            ]);
+          },
+          child: Dismissible(
+            key: ValueKey((revision, at)),
+            direction: at == _player.index
+                ? DismissDirection.none
+                : DismissDirection.up,
+            dismissThresholds: const {DismissDirection.up: .4},
+            resizeDuration: null,
+            movementDuration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : const Duration(milliseconds: 180),
+            confirmDismiss: (_) async {
+              _player.removeQueueItem(at, revision: revision);
+              // The model updates the selected sleeve and queue together.
+              return false;
+            },
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(7),
+                boxShadow: const [
+                  BoxShadow(
+                      color: Color(0xaa000000),
+                      blurRadius: 28,
+                      offset: Offset(0, 16))
+                ],
+              ),
+              child: _QueueSleeve(
+                urls: _player.api.artworkUrls(queue[at], 'track'),
+                size: size,
+                label: 'Play queued ${queue[at]['title'] ?? ''}',
+                onTap: () => _play(at, revision),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _details(Map<String, dynamic> track) {
+    final album = '${track['album'] ?? track['album_title'] ?? ''}'.trim();
+    final source = _player.title.trim();
+    final artist = '${track['artist'] ?? track['channel'] ?? ''}';
+    final context = album.isNotEmpty ? album : source;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(_selected == _player.index ? 'NOW PLAYING' : 'UP NEXT',
+            style: const TextStyle(
+                color: NeatieDesign.accent,
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.6)),
+        const SizedBox(height: 8),
+        Text('${track['title'] ?? ''}',
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: NeatieDesign.display(40)),
+        if (artist.isNotEmpty)
+          Text(artist,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style:
+                  const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+        if (context.isNotEmpty)
+          Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(context,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: NeatieDesign.muted, fontSize: 12))),
+        const SizedBox(height: 8),
+        Row(mainAxisSize: MainAxisSize.min, children: [
+          IconButton(
+              tooltip: 'Previous sleeve',
+              icon: const Icon(Icons.chevron_left_rounded, size: 18),
+              onPressed: _selected > 0 ? () => unawaited(_step(-1)) : null),
+          Text('${_selected + 1} of ${_player.queue.length}',
+              style: const TextStyle(fontSize: 12, color: NeatieDesign.muted)),
+          IconButton(
+              tooltip: 'Next sleeve',
+              icon: const Icon(Icons.chevron_right_rounded, size: 18),
+              onPressed: _selected + 1 < _player.queue.length
+                  ? () => unawaited(_step(1))
+                  : null),
+        ]),
+        _QueueSupplyStatus(player: _player),
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final player = widget.player;
-    if (player.queue.isEmpty)
-      return const Center(child: Text('Your queue is empty.'));
-    final reversed = Theme.of(context).platform == TargetPlatform.iOS ||
-        Theme.of(context).platform == TargetPlatform.android;
-    selected = selected.clamp(0, player.queue.length - 1);
-    final track = player.queue[selected], revision = player.queueRevision;
+    final track = _selectedTrack;
+    if (track == null) return const Center(child: Text('Your queue is empty.'));
+    final revision = _player.queueRevision;
     return LayoutBuilder(builder: (context, bounds) {
-      final size = (bounds.maxWidth - 40).clamp(100.0, 192.0);
-      if (size != _sleeveSize) {
-        _sleeves.clear();
-        _sleeveSize = size;
-      }
-      Widget sleeve(int at) => _sleeves.putIfAbsent(
-          at,
-          () => RepaintBoundary(
-              child: QueueRemoveGesture(
-                  key: ValueKey(at),
-                  player: player,
-                  index: at % player.queue.length,
-                  collapseSpace: false,
-                  revision: revision,
-                  child: _QueueSleeve(
-                      urls: player.api.artworkUrls(
-                          player.queue[at % player.queue.length], 'track'),
-                      size: size,
-                      label:
-                          'Play queued ${player.queue[at % player.queue.length]['title'] ?? ''}',
-                      onTap: () =>
-                          _select(at % player.queue.length, revision)))));
-      return Column(children: [
-        Expanded(child: LayoutBuilder(builder: (context, viewport) {
-          final frontTop = (widget.frontCoverCenter != null
-                  ? widget.frontCoverCenter! - size / 2
-                  : (viewport.maxHeight - size) * .65)
-              .clamp(
-                  0.0, (viewport.maxHeight - size).clamp(0.0, double.infinity));
-          final backHeight = frontTop.clamp(0.0, 125.0);
-          return Stack(children: [
-            Positioned(
-                left: (bounds.maxWidth - size) / 2,
-                top: frontTop - backHeight,
-                width: size,
-                height: size + backHeight,
-                child: ScrollConfiguration(
-                    behavior: ScrollConfiguration.of(context)
-                        .copyWith(scrollbars: false),
-                    child: ClipRect(
-                        child: SingleChildScrollView(
-                            key: const ValueKey('queue-cover-scroll'),
-                            controller: controller,
-                            reverse: reversed,
-                            physics: const BouncingScrollPhysics(
-                                parent: AlwaysScrollableScrollPhysics()),
-                            child: AnimatedBuilder(
-                                animation:
-                                    Listenable.merge([controller, _arrival]),
-                                builder: (context, _) {
-                                  final offset = _pendingOffset ??
-                                      (controller.hasClients
-                                          ? controller.offset
-                                          : (_center + selected) * step);
-                                  final position = offset / step;
-                                  final front = position.floor();
-                                  _sleeves.removeWhere(
-                                      (at, _) => at < front || at > front + 5);
-                                  return SizedBox(
-                                      height: size +
-                                          backHeight +
-                                          (player.queue.length * 101 - 1) *
-                                              step,
-                                      child: Stack(
-                                          clipBehavior: Clip.none,
-                                          children: [
-                                            // Back sleeves paint first, exposing a narrow strip above each.
-                                            for (var at = front + (player.queue.length - 1).clamp(0, 5);
-                                                at >= front;
-                                                at--)
-                                              Positioned(
-                                                  top: (reversed
-                                                          ? (player.queue.length * 101 - 1) *
-                                                                  step -
-                                                              offset
-                                                          : offset) +
-                                                      backHeight -
-                                                      (at < position
-                                                          ? (at - position) *
-                                                              size *
-                                                              1.5
-                                                          : (at - position + 1 - Curves.easeOutCubic.transform(_arrival.value)) *
-                                                              25),
-                                                  left: 0,
-                                                  width: size,
-                                                  height: size,
-                                                  child: Transform.scale(
-                                                      alignment:
-                                                          Alignment.topCenter,
-                                                      scale:
-                                                          (1 - ((at - position).abs() + 1 - Curves.easeOutCubic.transform(_arrival.value)) * .065)
-                                                              .clamp(.65, 1.0),
-                                                      child: Container(
-                                                          color: const Color(0xff111212),
-                                                          foregroundDecoration: BoxDecoration(color: Colors.black.withValues(alpha: ((at - position) * .12).clamp(0.0, .55))),
-                                                          child: sleeve(at))))
-                                          ]));
-                                })))))
-          ]);
-        })),
-        const SizedBox(height: 20),
-        Text('${track['title'] ?? ''}',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500)),
-        const SizedBox(height: 8),
-        Text('${track['artist'] ?? track['channel'] ?? ''}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12, color: NeatieDesign.muted)),
-        const SizedBox(height: 14),
-        Text('${selected + 1} / ${player.queue.length}',
-            style: const TextStyle(fontSize: 10, color: NeatieDesign.muted)),
-      ]);
+      final narrow = bounds.maxWidth < 495;
+      final width = narrow ? bounds.maxWidth : (bounds.maxWidth - 22) * .57;
+      final height = narrow
+          ? (width * .70).clamp(185.0, 245.0)
+          : (width * 1.05).clamp(320.0, 420.0);
+      final stage = _coverStage(width, height, revision);
+      final details = _details(track);
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: narrow
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [stage, const SizedBox(height: 16), details])
+            : Row(children: [
+                stage,
+                const SizedBox(width: 22),
+                Expanded(child: details)
+              ]),
+      );
     });
+  }
+}
+
+class _QueueSupplyStatus extends StatelessWidget {
+  const _QueueSupplyStatus({required this.player});
+  final WebPlayer player;
+
+  @override
+  Widget build(BuildContext context) {
+    if (player.loadingRelated) {
+      return const Padding(
+        padding: EdgeInsets.all(8),
+        child: NeatieLoading(label: 'Finding songs', size: 16, showLabel: true),
+      );
+    }
+    if (player.relatedError == null) return const SizedBox.shrink();
+    return Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
+      Text(player.relatedError!),
+      TextButton(
+        onPressed: () => unawaited(player.replenish(browsing: true)),
+        child: const Text('Retry'),
+      ),
+    ]);
   }
 }
 
 class _QueueSleeve extends StatefulWidget {
   const _QueueSleeve(
-      {required this.urls,
+      {super.key,
+      required this.urls,
       required this.size,
       required this.label,
       required this.onTap});

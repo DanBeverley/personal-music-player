@@ -222,12 +222,27 @@ def prune_verified_backups(destination: Path, keep_count: int = 3) -> list[str]:
     return removed
 
 
-def backup(source: Path, destination: Path, retention_count: int = 3, *, quiescent: bool = False) -> Path:
+def backup(
+    source: Path,
+    destination: Path,
+    retention_count: int = 3,
+    *,
+    quiescent: bool = False,
+    staging_dir: Path | None = None,
+) -> Path:
     source = source.resolve()
     destination = destination.resolve()
     if not source.is_dir():
         raise FileNotFoundError(f"Runtime directory does not exist: {source}")
+    if destination == source or source in destination.parents:
+        raise ValueError("backup destination must be outside the runtime")
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if shutil.disk_usage(destination).free < RESERVE_BYTES:
+        raise RuntimeError('backup_destination_capacity_insufficient')
+    if staging_dir is not None:
+        staging_dir = staging_dir.resolve(strict=True)
+        if not staging_dir.is_dir() or staging_dir == source or source in staging_dir.parents:
+            raise ValueError('backup staging directory must be outside the runtime')
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive = destination / f"neatie-runtime-{timestamp}.tar.gz"
     partial = archive.with_name('.' + archive.name + '.partial')
@@ -238,7 +253,9 @@ def backup(source: Path, destination: Path, retention_count: int = 3, *, quiesce
             if quiescent:
                 staging = stack.enter_context(_quiescent_runtime(source))
             else:
-                temporary = stack.enter_context(tempfile.TemporaryDirectory(prefix='neatie-backup-'))
+                temporary = stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix='neatie-backup-', dir=staging_dir)
+                )
                 required = sum(path.stat().st_size for path in source.rglob('*')
                                if path.is_file() and not _is_sqlite_sidecar(path))
                 if shutil.disk_usage(temporary).free < required + RESERVE_BYTES:
@@ -329,8 +346,11 @@ def main() -> int:
 
     backup_parser = subparsers.add_parser("backup")
     backup_parser.add_argument("--source", type=Path, required=True)
-    backup_parser.add_argument("--destination", type=Path, required=True)
+    backup_parser.add_argument("--destination", type=Path,
+                               default=os.environ.get("NEATIE_BACKUP_DESTINATION", "/var/backups/neatie"))
     backup_parser.add_argument("--retention-count", type=int, default=3)
+    backup_parser.add_argument("--staging-dir", type=Path,
+                               default=os.environ.get("NEATIE_BACKUP_STAGING_DIR") or None)
     backup_parser.add_argument('--quiescent', action='store_true',
         help='Caller must stop runtime writers; stream locked checkpointed files without a staging copy')
 
@@ -343,7 +363,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.command == "backup":
         archive = backup(args.source, args.destination, args.retention_count,
-                         quiescent=args.quiescent)
+                         quiescent=args.quiescent, staging_dir=args.staging_dir)
         print(archive)
     else:
         rollback = restore(args.archive, args.destination, args.uid, args.gid)

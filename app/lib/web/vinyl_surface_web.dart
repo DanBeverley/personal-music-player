@@ -91,7 +91,9 @@ class _VinylSurfaceState extends State<_VinylSurface> {
     final disc = web.HTMLDivElement()..className = 'neatie-native-record';
     disc.style.cssText =
         'position:relative;width:100%;height:100%;border-radius:50%;animation:neatie-record-turn 28s linear infinite;'
-        'background:repeating-radial-gradient(circle at center,transparent 0px,transparent 2.15px,rgba(122,128,102,.086) 2.15px,rgba(122,128,102,.086) 2.7px),radial-gradient(circle,#ececda 0%,#d2d5bd 60%,#e5e6d2 100%);';
+        'box-shadow:inset 0 0 0 1px #414641;'
+        'background:repeating-radial-gradient(circle at center,transparent 0 2.5px,#79817a33 3px,transparent 4px),'
+        'conic-gradient(from -25deg,#101110,#363a39 28deg,#101211 78deg,#0e100f 176deg,#323733 203deg,#101211 248deg,#101110);';
     final label = web.HTMLDivElement();
     label.style.cssText =
         'position:absolute;left:39%;top:39%;width:22%;height:22%;overflow:hidden;border-radius:50%;background:#151714;';

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:web/web.dart' as web;
 import 'playback_port.dart';
 import 'playback_diagnostics.dart';
@@ -90,13 +91,17 @@ class BrowserAudio extends PlaybackPort {
     'pageWasDiscarded': _DiagnosticDocument(web.document).wasDiscarded,
   }, onArchive: (row) => _archive?.add(row));
   Timer? _watchdog;
+  Timer? _foregroundResumeCheck;
   DateTime? _loadedAt, _pausedAt, _lastProgressAt, _deadline;
+  DateTime? _resumeStartedAt;
   bool _everAdvanced = false, _resume = false, _renewSource = false;
+  bool _hiddenStartupSignalSent = false;
   bool _foreground = !web.document.hidden;
   int _attempt = 0, _pauseDurationMs = 0;
   String _diagnosticKey = '';
   _AudioSession? _audioSession;
   String _track = '';
+  double _windowOffset = 0, _windowLength = 0;
   String _session = '';
   String _traceId = '', _title = '', _artist = '';
   int _diagnosticEpoch = 0;
@@ -126,6 +131,7 @@ class BrowserAudio extends PlaybackPort {
   Stopwatch? _loadWatch;
   int? _loadStartMs, _metadataMs, _canPlayMs, _playingEventMs;
   int? _nativePlayCallMs, _playAcceptedMs, _firstProgressMs;
+  DateTime? _nativePlayWallAt;
   int _startupWaitCount = 0;
   int _sourceAssignments = 0, _sourceReloads = 0;
   double _performanceStart = 0;
@@ -145,6 +151,12 @@ class BrowserAudio extends PlaybackPort {
   PlaybackPhase get phase => _progress.phase;
   @override
   bool get needsNewSource => _renewSource;
+  @override
+  bool get isAndroid =>
+      web.window.navigator.userAgent.toLowerCase().contains('android');
+  @override
+  bool get hasPlayableBuffer =>
+      sourceMatches && (element.readyState >= 3 || _bufferedAhead > 0);
   @override
   String? get sourceFailureCode => _sourceFailureCode;
   @override
@@ -289,6 +301,7 @@ class BrowserAudio extends PlaybackPort {
       _hiddenTrace = _deliveryTraceStatus = '';
       pause();
       _track = _session = _expectedSource = '';
+      _windowOffset = _windowLength = 0;
       _loadedAt = _pausedAt = _lastProgressAt = _deadline = null;
       _everAdvanced = _resume = _renewSource = false;
       _pauseDurationMs = 0;
@@ -296,6 +309,7 @@ class BrowserAudio extends PlaybackPort {
       _loadWatch = null;
       _loadStartMs = _metadataMs = _canPlayMs = _playingEventMs = null;
       _nativePlayCallMs = _playAcceptedMs = _firstProgressMs = null;
+      _nativePlayWallAt = null;
       _startupWaitCount = 0;
       _sourceAssignments = _sourceReloads = 0;
       _expectedDuration = 0;
@@ -354,6 +368,9 @@ class BrowserAudio extends PlaybackPort {
       return;
     }
     final direct = _directIdentity;
+    final source = Uri.tryParse(_expectedSource);
+    final versioned =
+        source?.queryParameters.containsKey('cache_version') == true;
     _reports.record({
       'at': DateTime.now().toUtc().toIso8601String(),
       'event': event,
@@ -364,13 +381,19 @@ class BrowserAudio extends PlaybackPort {
       'traceId': _traceId,
       'title': _title,
       'artist': _artist,
-      'sourceId': Uri.tryParse(_expectedSource)?.queryParameters['source_id'],
-      'cacheVariant':
-          Uri.tryParse(_expectedSource)?.queryParameters['cache_variant'],
-      'cacheVersion':
-          Uri.tryParse(_expectedSource)?.queryParameters['cache_version'],
+      'sourceId': source?.queryParameters['source_id'],
+      'cacheVariant': source?.queryParameters['cache_variant'],
+      'cacheVersion': source?.queryParameters['cache_version'],
       ...direct,
-      if (direct.isNotEmpty) 'mediaRoute': 'r2_direct',
+      if (direct.isNotEmpty)
+        'mediaRoute': 'r2_direct'
+      else if (source?.scheme == 'blob')
+        'mediaRoute': 'device_download'
+      else if (source?.path.startsWith('/playback/stream/') == true)
+        'mediaRoute': versioned &&
+                source?.queryParameters['direct_cached'] != '1'
+            ? 'versioned_relay'
+            : 'stream',
       'time': position,
       'networkOnline': web.window.navigator.onLine,
       'documentFocused': web.document.hasFocus(),
@@ -385,7 +408,10 @@ class BrowserAudio extends PlaybackPort {
         'position-restored',
         'position-restore-pending',
         'recovery-progress',
-        'playback-startup'
+        'playback-startup',
+        'locked-relay-retry',
+        'hidden-startup-no-buffer',
+        'hidden-startup-buffered-no-progress',
       }.contains(event)) ...{
         'bufferedAheadSeconds': _bufferedAhead,
         'seekableRanges': _rangeSummary(element.seekable),
@@ -941,12 +967,12 @@ class BrowserAudio extends PlaybackPort {
     _action('pause', (_) => onPause?.call());
     _action('nexttrack', (_) => onNext?.call());
     _action('previoustrack', (_) => onPrevious?.call());
-    _action(
-        'seekto', (details) => (onSeek ?? seek)(details.seekTime ?? position));
+    _action('seekto', (details) =>
+        _seekFromMediaSession(details.seekTime ?? position - _windowOffset));
     _action('seekbackward',
-        (details) => (onSeek ?? seek)(position - (details.seekOffset ?? 10)));
+        (details) => _seekFromMediaSession(position - _windowOffset - (details.seekOffset ?? 10)));
     _action('seekforward',
-        (details) => (onSeek ?? seek)(position + (details.seekOffset ?? 10)));
+        (details) => _seekFromMediaSession(position - _windowOffset + (details.seekOffset ?? 10)));
   }
 
   void _action(String action, void Function(_MediaAction) callback) {
@@ -984,13 +1010,23 @@ class BrowserAudio extends PlaybackPort {
       final session = web.window.navigator.mediaSession;
       final state = _progress.mediaSessionState(nativePaused: paused);
       if (session.playbackState != state) session.playbackState = state;
-      if (duration > 0)
+      final logicalDuration = _windowLength > 0 ? _windowLength : duration;
+      if (logicalDuration > 0)
         session.setPositionState(web.MediaPositionState(
-            duration: duration,
-            position: position.clamp(0, duration),
+            duration: logicalDuration,
+            position: (position - _windowOffset).clamp(0, logicalDuration),
             playbackRate:
                 element.playbackRate == 0 ? 1 : element.playbackRate));
     } catch (_) {/* Some browsers omit position reporting. */}
+  }
+
+  void _seekFromMediaSession(double seconds) {
+    final handler = onSeek;
+    if (handler != null) {
+      handler(seconds);
+    } else {
+      seek(seconds + _windowOffset);
+    }
   }
 
   void _restoreSessionIfNeeded({bool force = false}) {
@@ -1076,12 +1112,30 @@ class BrowserAudio extends PlaybackPort {
   @override
   bool get supportsStagedHandoff => true;
 
+  static const _stageReadinessEvents = ['canplay', 'progress', 'canplaythrough'];
+
+  bool _hasHandoffRunway(web.HTMLAudioElement media) {
+    if (media.readyState < 3) return false;
+    final position = media.currentTime;
+    final remaining = media.duration - position;
+    final minimum = remaining.isFinite && remaining > 0 && remaining < 12
+        ? remaining : 12.0;
+    for (var i = 0; i < media.buffered.length; i++) {
+      if (media.buffered.start(i) <= position + .05 &&
+          media.buffered.end(i) - position >= minimum - .05) return true;
+    }
+    return false;
+  }
+
   void _clearStageListeners(_StagedAudio candidate) {
     candidate.timer?.cancel();
     if (candidate.metadata != null)
       candidate.element.removeEventListener('loadedmetadata', candidate.metadata!);
-    if (candidate.canPlay != null)
-      candidate.element.removeEventListener('canplay', candidate.canPlay!);
+    if (candidate.canPlay != null) {
+      for (final event in _stageReadinessEvents) {
+        candidate.element.removeEventListener(event, candidate.canPlay!);
+      }
+    }
     if (candidate.error != null)
       candidate.element.removeEventListener('error', candidate.error!);
     candidate.metadata = candidate.canPlay = candidate.error = null;
@@ -1114,7 +1168,8 @@ class BrowserAudio extends PlaybackPort {
   }
 
   @override
-  Future<void> stage(Uri uri, Map<String, dynamic> track, {String? mimeType}) {
+  Future<void> stage(Uri uri, Map<String, dynamic> track,
+      {String? mimeType, bool requireRunway = false}) {
     cancelStaged();
     final trace = web.window.crypto.randomUUID().replaceAll('-', '');
     if (uri.path.startsWith('/playback/stream/') &&
@@ -1141,7 +1196,12 @@ class BrowserAudio extends PlaybackPort {
         ready.complete();
       } else {
         record('stage-failed',
-            {'candidateTraceId': trace, 'cause': failure.cause});
+            {'candidateTraceId': trace, 'cause': failure.cause,
+              'requestedTrack': extractTrackId(track),
+              'candidateReady': audio.readyState,
+              'candidateNetwork': audio.networkState,
+              'candidateMetadataMs': candidate.metadataMs,
+              'candidateElapsedMs': candidate.watch.elapsedMilliseconds});
         ready.completeError(failure);
         if (identical(_staged, candidate)) cancelStaged();
       }
@@ -1150,11 +1210,17 @@ class BrowserAudio extends PlaybackPort {
     candidate.metadata = ((web.Event _) {
       candidate.metadataMs ??= candidate.watch.elapsedMilliseconds;
     }).toJS;
-    candidate.canPlay = ((web.Event _) => finish()).toJS;
+    candidate.canPlay = ((web.Event event) {
+      if (requireRunway ? _hasHandoffRunway(audio) : event.type == 'canplay') {
+        finish();
+      }
+    }).toJS;
     candidate.error = ((web.Event _) => finish(const PlaybackStartException(
         PlaybackStartFailure.failed, 'stage-media-error'))).toJS;
     audio.addEventListener('loadedmetadata', candidate.metadata!);
-    audio.addEventListener('canplay', candidate.canPlay!);
+    for (final event in _stageReadinessEvents) {
+      audio.addEventListener(event, candidate.canPlay!);
+    }
     audio.addEventListener('error', candidate.error!);
     candidate.timer = Timer(
         const Duration(seconds: 90),
@@ -1175,6 +1241,7 @@ class BrowserAudio extends PlaybackPort {
     _trimResourceAttempts();
     audio.load();
     record('stage-start', {'candidateTraceId': trace,
+      'requestedTrack': extractTrackId(track),
       'candidateMediaType': candidate.declaredMediaType});
     return ready.future;
   }
@@ -1191,22 +1258,14 @@ class BrowserAudio extends PlaybackPort {
           PlaybackStartFailure.failed, 'stage-media-error');
     }
     if (web.document.hidden &&
-        web.window.navigator.userAgent.toLowerCase().contains('android')) {
+        isAndroid) {
       final media = candidate.element;
-      bool hasRunway() {
-        final position = media.currentTime;
-        final remaining = media.duration - position;
-        final minimum = remaining.isFinite && remaining < 12 ? remaining : 12;
-        for (var i = 0; i < media.buffered.length; i++) {
-          if (media.buffered.start(i) <= position + .05 &&
-              media.buffered.end(i) - position >= minimum - .05) return true;
-        }
-        return false;
-      }
-      if (!hasRunway()) {
+      // Once A has ended, a thin secondary buffer must fall back immediately
+      // to A's authorized element. Waiting here would create audible silence.
+      if (!element.ended && !_hasHandoffRunway(media)) {
         final ready = Completer<void>();
         final check = ((web.Event _) {
-          if (!ready.isCompleted && hasRunway()) ready.complete();
+          if (!ready.isCompleted && _hasHandoffRunway(media)) ready.complete();
         }).toJS;
         media.addEventListener('progress', check);
         media.addEventListener('canplaythrough', check);
@@ -1227,7 +1286,13 @@ class BrowserAudio extends PlaybackPort {
         throw const PlaybackStartException(
             PlaybackStartFailure.failed, 'stage-media-error');
       }
-      if (web.document.hidden && !hasRunway()) {
+      if (web.document.hidden && !_hasHandoffRunway(media)) {
+        record('stage-runway-insufficient', {
+          'candidateReady': media.readyState,
+          'candidateNetwork': media.networkState,
+          'candidateBufferedRanges': _rangeSummary(media.buffered),
+          'incumbentEnded': element.ended,
+        });
         throw const PlaybackStartException(
             PlaybackStartFailure.interrupted, 'stage-thin-buffer');
       }
@@ -1321,12 +1386,15 @@ class BrowserAudio extends PlaybackPort {
     });
   }
 
+  @override
   bool get repeatOne => element.loop;
+  @override
   set repeatOne(bool enabled) => element.loop = enabled;
 
   @override
   void load(Uri uri, Map<String, dynamic> track, {String? mimeType}) {
     final adopting = _adopting;
+    _windowOffset = _windowLength = 0;
     if (adopting == null) {
       cancelStaged();
       _handoffEventsSuppressed = false;
@@ -1346,6 +1414,7 @@ class BrowserAudio extends PlaybackPort {
       );
     _attempt++;
     _watchdog?.cancel();
+    _foregroundResumeCheck?.cancel();
     _progress.stop(PlaybackPhase.idle);
     _loadedAt = DateTime.now();
     _lastProgressAt = null;
@@ -1355,6 +1424,7 @@ class BrowserAudio extends PlaybackPort {
     _performanceStart = adopting?.start ?? web.window.performance.now();
     _loadStartMs = _metadataMs = _canPlayMs = _playingEventMs = null;
     _nativePlayCallMs = _playAcceptedMs = _firstProgressMs = null;
+    _nativePlayWallAt = null;
     if (adopting != null) {
       _metadataMs = adopting.metadataMs;
       _canPlayMs = adopting.readyMs;
@@ -1441,6 +1511,14 @@ class BrowserAudio extends PlaybackPort {
       _resourceAttempts.remove(oldest);
       _recordedResourceStarts.remove(oldest);
     }
+  }
+
+  @override
+  void syncWindowTrack(Map<String, dynamic> track, double offset, double length) {
+    _track = extractTrackId(track) ?? '';
+    _windowOffset = offset;
+    _windowLength = length;
+    syncMetadata(track);
   }
 
   @override
@@ -1558,12 +1636,16 @@ class BrowserAudio extends PlaybackPort {
   Future<void> play() async {
     final attempt = ++_attempt;
     final trace = _traceId;
+    final now = DateTime.now();
+    _foregroundResumeCheck?.cancel();
+    _hiddenStartupSignalSent = false;
     _pauseDurationMs = _pausedAt == null
         ? 0
-        : DateTime.now().difference(_pausedAt!).inMilliseconds;
+        : now.difference(_pausedAt!).inMilliseconds;
     _resume = _everAdvanced;
+    _resumeStartedAt = _resume ? now : null;
     _progress.begin(position, confirmResume: _resume);
-    _deadline = DateTime.now().add(
+    _deadline = now.add(
         Duration(seconds: _resume ? (fullyBuffered ? 3 : 12) : 90));
     try {
       if (_audioSession?.type != 'playback') _audioSession?.type = 'playback';
@@ -1586,6 +1668,7 @@ class BrowserAudio extends PlaybackPort {
     final reloads = _sourceReloads;
     try {
       _nativePlayCallMs ??= _loadWatch?.elapsedMilliseconds;
+      _nativePlayWallAt ??= DateTime.now();
       final pending = element.play().toDart;
       _updateSession();
       _watchdog?.cancel();
@@ -1677,6 +1760,7 @@ class BrowserAudio extends PlaybackPort {
     if (!_progress.requested || !sourceMatches) return;
     _sampleProgress();
     final now = DateTime.now();
+    if (_checkRecoverySeek()) return;
     if (phase == PlaybackPhase.playing &&
         _lastProgressAt != null &&
         now.difference(_lastProgressAt!).inSeconds >= 4 &&
@@ -1688,30 +1772,64 @@ class BrowserAudio extends PlaybackPort {
     }
     // A running browser can recover a frozen, already buffered resume while
     // locked. Other deadlines wait until the foreground samples the element.
+    final hidden = !_foreground || web.document.hidden;
+    final sincePlay = _nativePlayWallAt == null ? 0 :
+        now.difference(_nativePlayWallAt!).inMilliseconds;
+    if (hidden &&
+        isAndroid &&
+        !_resume &&
+        !_everAdvanced &&
+        !_hiddenStartupSignalSent &&
+        sincePlay >= 8000 &&
+        !element.seeking &&
+        _audioSession?.state != 'interrupted') {
+      // Chrome can report playing before the native clock moves. Capture
+      // whether bytes are available while the document can still report.
+      _hiddenStartupSignalSent = true;
+      final signal = hasPlayableBuffer ? 'hidden-startup-buffered-no-progress'
+          : 'hidden-startup-no-buffer';
+      record(signal, {'startupMs': sincePlay});
+      if (!hasPlayableBuffer) _events.add(signal);
+    }
     final frozenResume = _progress.resumePending && !paused && fullyBuffered;
-    if ((!_foreground || web.document.hidden) && !frozenResume ||
+    if (hidden && !frozenResume ||
         _audioSession?.state == 'interrupted' ||
         element.seeking) return;
-    if (_deadline != null && now.isAfter(_deadline!)) {
-      // A lack of progress does not prove that the selected URL is invalid.
-      // The controller first reloads that resource, then bounds renewal.
-      _progress.interrupt();
-      _watchdog?.cancel();
-      final reason = _resume
-          ? 'resume-stalled'
-          : _everAdvanced
-              ? 'playback-stalled-timeout'
-              : 'startup-stalled';
-      _updateSession();
-      record(reason, {'failed': true});
-      _events.add(reason);
-    }
+    if (_deadline != null && !now.isBefore(_deadline!)) _reportStall();
+  }
+
+  void _reportStall() {
+    _progress.interrupt();
+    _watchdog?.cancel();
+    _foregroundResumeCheck?.cancel();
+    final reason = _resume
+        ? 'resume-stalled'
+        : _everAdvanced ? 'playback-stalled-timeout' : 'startup-stalled';
+    _updateSession();
+    record(reason, {'failed': true});
+    _events.add(reason);
+  }
+
+  bool _checkRecoverySeek() {
+    final watch = _recoveryWatch;
+    if (watch == null || watch.elapsed < const Duration(seconds: 8) ||
+        _pendingSeek == null || !_progress.requested || !sourceMatches ||
+        _audioSession?.state == 'interrupted') return false;
+    _recoveryWatch = null;
+    record('recovery-seek-stalled', {
+      'recoveryStageMs': watch.elapsedMilliseconds,
+      'requestedPosition': _pendingSeek,
+      'seekableRanges': _rangeSummary(element.seekable),
+    });
+    _events.add('recovery-seek-stalled');
+    return true;
   }
 
   @override
   void foreground() {
     _foreground = true;
     _observeExecution('foreground');
+    final returned = _hiddenAt != null;
     if (_hiddenAt != null) {
       record('visibility-return', {
         'hiddenForMs': DateTime.now().difference(_hiddenAt!).inMilliseconds,
@@ -1724,14 +1842,47 @@ class BrowserAudio extends PlaybackPort {
     _restoreSessionIfNeeded();
     if (!_progress.requested) return;
     _sampleProgress();
-    _deadline = DateTime.now().add(Duration(
-        seconds: _progress.resumePending && fullyBuffered
-            ? 3 : _everAdvanced ? 12 : 90));
+    final now = DateTime.now();
+    final started = _resumeStartedAt;
+    if (defaultTargetPlatform == TargetPlatform.iOS &&
+        started != null && _canCheckBufferedResume) {
+      if (returned) _checkBufferedResumeAfterReturn(now, started);
+    } else {
+      _deadline = now.add(Duration(seconds: _progress.resumePending && fullyBuffered
+          ? 3 : _everAdvanced ? 12 : 90));
+    }
     _updateSession();
     record('foreground-check');
   }
 
+  bool get _canCheckBufferedResume => _progress.resumePending &&
+      (phase == PlaybackPhase.starting || phase == PlaybackPhase.buffering) &&
+      !paused && fullyBuffered && element.readyState >= 3 &&
+      !element.seeking && _pendingSeek == null && _audioSession?.state != 'interrupted';
+
+  void _checkBufferedResumeAfterReturn(DateTime now, DateTime started) {
+    // Count time spent in the pending Play attempt, with a short grace period
+    // for native progress events to reach the page after it becomes visible.
+    const grace = Duration(milliseconds: 350);
+    final remaining = const Duration(milliseconds: 1200) - now.difference(started);
+    final delay = remaining > grace ? remaining : grace;
+    final earliest = now.add(grace);
+    if (_deadline?.isBefore(earliest) == true) _deadline = earliest;
+    final attempt = _attempt;
+    _foregroundResumeCheck?.cancel();
+    _foregroundResumeCheck = Timer(delay, () {
+      if (_disposed || attempt != _attempt || !_foreground || web.document.hidden ||
+          !_canCheckBufferedResume) return;
+      _sampleProgress();
+      if (!_canCheckBufferedResume ||
+          _lastProgressAt?.isBefore(started) == false) return;
+      record('foreground-resume-stalled', {'attemptMs': DateTime.now().difference(started).inMilliseconds});
+      _reportStall();
+    });
+  }
+
   void background() {
+    _foregroundResumeCheck?.cancel();
     unawaited(_archive?.flush() ?? Future.value());
     if (_foreground) {
       _hiddenAt = DateTime.now();
@@ -1796,6 +1947,7 @@ class BrowserAudio extends PlaybackPort {
         ? PlaybackPhase.failed
         : PlaybackPhase.paused);
     _watchdog?.cancel();
+    _foregroundResumeCheck?.cancel();
     element.pause();
     _observeExecution('explicit-pause');
     _updateSession();
@@ -1826,6 +1978,7 @@ class BrowserAudio extends PlaybackPort {
     _diagnosticEpoch++;
     _attempt++;
     _watchdog?.cancel();
+    _foregroundResumeCheck?.cancel();
     _audioSession?.onstatechange = null;
     for (final entry in _listeners.entries)
       element.removeEventListener(entry.key, entry.value);

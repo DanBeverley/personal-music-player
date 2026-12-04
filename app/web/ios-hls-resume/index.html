@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iPhone lock-screen streaming comparison</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+  body { max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+  audio { width: 100%; margin: 1rem 0; }
+  nav { display: flex; gap: 1rem; }
+  a[aria-current] { font-weight: bold; }
+  textarea { width: 100%; box-sizing: border-box; }
+</style>
+<h1>iPhone lock-screen streaming comparison</h1>
+<nav aria-label="Audio source">
+  <a href="?source=file" id="file">Audio file</a>
+  <a href="?source=hls" id="hls">Safari stream</a>
+</nav>
+<p id="status" role="status"></p>
+<audio controls preload="metadata"></audio>
+<p>Play the tone and lock the phone. Pause from the lock screen, wait 20 seconds,
+  then press Play and keep the phone locked for another 10 seconds.</p>
+<label for="notes">Did you hear the tone resume before unlocking?</label>
+<textarea id="notes" rows="2"></textarea>
+<button type="button" id="download">Download report</button>
+<script>
+  'use strict';
+  const audio = document.querySelector('audio');
+  const source = new URLSearchParams(location.search).get('source') === 'hls' ? 'hls' : 'file';
+  const supportsStream = Boolean(audio.canPlayType('application/vnd.apple.mpegurl'));
+  document.getElementById(source).setAttribute('aria-current', 'page');
+  document.getElementById('status').textContent = source === 'hls' && !supportsStream
+    ? 'This browser does not report built-in HLS support. Use Safari on the iPhone.'
+    : 'This test uses one 90-second tone.';
+  const events = [];
+  const started = Date.now();
+  let resumeFrom = null;
+  function record(event) {
+    if (events.length === 150) events.shift();
+    events.push({event, elapsedMs: Date.now() - started, visibility: document.visibilityState,
+      position: Number(audio.currentTime.toFixed(3)), ready: audio.readyState,
+      paused: audio.paused, error: audio.error?.code ?? null});
+  }
+  for (const event of ['loadedmetadata', 'play', 'playing', 'pause', 'waiting', 'error', 'ended']) {
+    audio.addEventListener(event, () => {
+      if (event === 'play') resumeFrom = audio.currentTime;
+      if (event === 'pause' || event === 'ended') resumeFrom = null;
+      record(event);
+    });
+  }
+  audio.addEventListener('timeupdate', () => {
+    if (!audio.paused && resumeFrom !== null && audio.currentTime - resumeFrom >= .1) {
+      record('playback-progress');
+      resumeFrom = null;
+    }
+  });
+  document.addEventListener('visibilitychange', () => record('visibilitychange'));
+  audio.src = source === 'hls' ? 'tone.m3u8' : 'tone.m4a';
+  document.getElementById('download').addEventListener('click', () => {
+    const report = {source, supportsStream, started: new Date(started).toISOString(),
+      notes: document.getElementById('notes').value, events};
+    const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], {type: 'application/json'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'neatie-ios-resume-' + source + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+</script>
+</html>

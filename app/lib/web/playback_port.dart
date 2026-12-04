@@ -101,8 +101,13 @@ abstract class PlaybackPort {
   bool get needsNewSource => false;
   String? get sourceFailureCode => null;
   bool get supportsStagedHandoff => false;
+  bool get isAndroid => false;
+  bool get repeatOne => false;
+  set repeatOne(bool enabled) {}
+  bool get hasPlayableBuffer => fullyBuffered;
 
-  Future<void> stage(Uri uri, Map<String, dynamic> track, {String? mimeType}) =>
+  Future<void> stage(Uri uri, Map<String, dynamic> track,
+          {String? mimeType, bool requireRunway = false}) =>
       Future.error(UnsupportedError('Staged handoff is unavailable'));
   Future<void> commitStaged() =>
       Future.error(UnsupportedError('Staged handoff is unavailable'));
@@ -116,6 +121,7 @@ abstract class PlaybackPort {
   /// Event filtering still uses sourceMatches to reject old-resource events.
   bool get sourceAssigned => sourceMatches;
   void syncMetadata(Map<String, dynamic> track);
+  void syncWindowTrack(Map<String, dynamic> track, double offset, double length) {}
   void load(Uri uri, Map<String, dynamic> track, {String? mimeType});
 
   /// Reload the selected resource without changing its playback session.

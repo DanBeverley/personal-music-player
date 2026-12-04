@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import groupby
 import json
 import re
 from threading import Lock, Thread
@@ -17,6 +18,8 @@ from ..discovery.structured_providers import (
     ListenBrainzClient,
 )
 from ..recommend.store_runtime import open_recommendation_store_connection
+from .home_collections import HomeChartCollections
+from .tiktok import TikTokCharts
 
 
 CHART_REFRESH_SECONDS = 30 * 60
@@ -167,22 +170,50 @@ class ChartsRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_chart_demand_recent
                     ON chart_demand(last_requested_at DESC);
+                CREATE TABLE IF NOT EXISTS tiktok_chart_refresh (
+                    country TEXT PRIMARY KEY,
+                    attempted_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS home_chart_progress (
+                    country TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY(country, provider)
+                );
                 """
             )
             connection.commit()
         finally:
             connection.close()
 
-    def latest(self, country: str, range_key: str) -> Dict[str, Any] | None:
+    def claim_tiktok_refresh(self, country: str, *, now: float, interval: int) -> bool:
+        connection = self._connect()
+        try:
+            with connection:
+                claim = connection.execute(
+                    """INSERT INTO tiktok_chart_refresh(country, attempted_at) VALUES (?, ?)
+                       ON CONFLICT(country) DO UPDATE SET attempted_at = excluded.attempted_at
+                       WHERE tiktok_chart_refresh.attempted_at <= ?""",
+                    (country, now, now - interval),
+                )
+                return claim.rowcount == 1
+        finally:
+            connection.close()
+
+    def latest(
+        self, country: str, range_key: str, *, before: float | None = None,
+    ) -> Dict[str, Any] | None:
         connection = self._connect()
         try:
             snapshot = connection.execute(
                 """
                 SELECT * FROM chart_snapshots
                 WHERE country = ? AND range_key = ?
+                AND (? IS NULL OR generated_at <= ?)
                 ORDER BY generated_at DESC LIMIT 1
                 """,
-                [country, range_key],
+                [country, range_key, before, before],
             ).fetchone()
             if snapshot is None:
                 return None
@@ -211,6 +242,44 @@ class ChartsRepository:
                     for row in rows
                 ],
             }
+        finally:
+            connection.close()
+
+    def home_progress(self, country=None):
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                """SELECT country, provider, revision, payload_json FROM home_chart_progress
+                   WHERE (? IS NULL OR country = ?)""", (country, country),
+            )
+            return {(row[0], row[1]): (row[2], json.loads(row[3])) for row in rows}
+        finally:
+            connection.close()
+
+    def save_home_progress(self, country, provider, revision, state):
+        connection = self._connect()
+        try:
+            with connection:
+                result = connection.execute(
+                    """INSERT INTO home_chart_progress(country, provider, revision, payload_json)
+                       VALUES (?, ?, 1, ?)
+                       ON CONFLICT(country, provider) DO UPDATE
+                       SET payload_json=excluded.payload_json, revision=home_chart_progress.revision+1
+                       WHERE home_chart_progress.revision=?""",
+                    (country, provider, json.dumps(state, ensure_ascii=False), revision),
+                )
+                return result.rowcount == 1
+        finally:
+            connection.close()
+
+    def regional_home_markets(self):
+        connection = self._connect()
+        try:
+            return {row[0] for row in connection.execute(
+                """SELECT DISTINCT country FROM chart_snapshots
+                   WHERE range_key IN ('home:apple','home:youtube') AND generated_at >= ?""",
+                (time.time() - 3 * 24 * 60 * 60,),
+            )}
         finally:
             connection.close()
 
@@ -407,41 +476,44 @@ class ChartsRepository:
             placeholders = ",".join("?" for _ in keys)
             rows = connection.execute(
                 f"""
-                SELECT snapshots.generated_at, entries.entity_key, entries.rank,
-                       entries.providers_json, entries.payload_json
-                FROM chart_entries AS entries
-                JOIN chart_snapshots AS snapshots
-                  ON snapshots.snapshot_id = entries.snapshot_id
-                WHERE snapshots.country = ? AND snapshots.range_key = ?
-                  AND entries.entity_key IN ({placeholders})
-                ORDER BY snapshots.generated_at DESC
+                WITH recent AS (
+                    SELECT snapshots.generated_at, entries.entity_key,
+                           entries.snapshot_id, entries.rank,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY entries.entity_key
+                               ORDER BY snapshots.generated_at DESC
+                           ) AS edition
+                    FROM chart_entries AS entries
+                    JOIN chart_snapshots AS snapshots
+                      ON snapshots.snapshot_id = entries.snapshot_id
+                    WHERE snapshots.country = ? AND snapshots.range_key = ?
+                      AND entries.entity_key IN ({placeholders})
+                      AND (? = 'all' OR EXISTS (
+                          SELECT 1 FROM json_each(entries.providers_json)
+                          WHERE value = ?
+                      ))
+                )
+                SELECT recent.generated_at, recent.entity_key, recent.rank,
+                       CASE WHEN ? != 'all' THEN
+                           json_extract(entries.payload_json, '$.provider_ranks.' || ?)
+                       END AS provider_rank
+                FROM recent
+                JOIN chart_entries AS entries
+                  ON entries.snapshot_id = recent.snapshot_id
+                 AND entries.entity_key = recent.entity_key
+                WHERE recent.edition <= ?
+                ORDER BY recent.generated_at DESC
                 """,
-                [country, range_key, *keys],
+                [country, range_key, *keys, source, source, source, source,
+                 max(1, min(limit, 20))],
             ).fetchall()
             output: Dict[str, List[Dict[str, Any]]] = {key: [] for key in keys}
             for row in rows:
-                providers = json.loads(row["providers_json"] or "[]")
-                if source != "all" and source not in providers:
-                    continue
                 values = output[row["entity_key"]]
-                if len(values) >= limit:
-                    continue
                 values.append(
                     {
                         "at": float(row["generated_at"]),
-                        "rank": (
-                            int(row["rank"])
-                            if source == "all"
-                            else _int(
-                                (
-                                    json.loads(row["payload_json"] or "{}").get(
-                                        "provider_ranks"
-                                    )
-                                    or {}
-                                ).get(source)
-                            )
-                            or int(row["rank"])
-                        ),
+                        "rank": _int(row["provider_rank"]) or int(row["rank"]),
                     }
                 )
             for values in output.values():
@@ -450,11 +522,193 @@ class ChartsRepository:
         finally:
             connection.close()
 
+    def chart_history(self, *, country: str, range_key: str, source: str,
+                      latest: float, limit: int, entry_limit: int = 60) -> list[dict[str, Any]]:
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                """WITH recent AS (
+                    SELECT snapshot_id, generated_at, provider_status_json
+                    FROM chart_snapshots
+                    WHERE country = ? AND range_key = ? AND generated_at <= ?
+                    ORDER BY generated_at DESC LIMIT 64
+                )
+                SELECT recent.*, e.entity_key, e.rank, e.providers_json, e.payload_json
+                FROM recent JOIN chart_entries e USING (snapshot_id)
+                ORDER BY recent.generated_at DESC, e.rank""",
+                (country, range_key, latest),
+            ).fetchall()
+        finally:
+            connection.close()
+        history = []
+        seen_editions = set()
+        current_sources = None
+        previous_ranking = None
+        for _, edition in groupby(rows, key=lambda row: row["snapshot_id"]):
+            entries = list(edition)
+            stamp = entries[0]
+            status = json.loads(stamp["provider_status_json"])
+            providers = tuple(sorted(
+                (name, str(facts.get("edition") or ""))
+                for name, facts in status.items()
+                if name in (_SUPPORTED_SOURCES | {"tiktok"}) - {"all"}
+                and (source == "all" or name == source)
+                and facts.get("verification_status") == "ok"
+                and facts.get("playable_count", 1) > 0
+            ))
+            names = tuple(name for name, _ in providers)
+            if current_sources is None:
+                current_sources = names
+            if not names or names != current_sources:
+                continue
+            tracks = {}
+            for row in entries:
+                if source != "all" and source not in json.loads(row["providers_json"]):
+                    continue
+                payload = json.loads(row["payload_json"])
+                rank = row["rank"] if source == "all" else (
+                    _int((payload.get("provider_ranks") or {}).get(source)) or row["rank"]
+                )
+                if rank > entry_limit:
+                    continue
+                tracks[row["entity_key"]] = {
+                    **{key: payload[key] for key in (
+                        "title", "artist", "thumbnail", "playable_source_id", "sound_url",
+                        "videos_in_sample", "original_sound", "video_creations",
+                    ) if key in payload},
+                    "entity_key": row["entity_key"],
+                    "rank": rank,
+                }
+            if not tracks:
+                continue
+            dated = all(date for _, date in providers)
+            if dated:
+                if providers in seen_editions:
+                    continue
+                seen_editions.add(providers)
+            ranking = tuple(sorted((key, item["rank"]) for key, item in tracks.items()))
+            if ranking == previous_ranking and not dated and source != "tiktok":
+                continue
+            previous_ranking = ranking
+            facts = status.get("tiktok", {}) if source == "tiktok" else {}
+            history.append((facts.get("observed_at") or stamp["generated_at"], tracks, facts))
+        history.reverse()
+        result = []
+        previous = {}
+        last_seen = {}
+        last_at = None
+        for at, tracks, facts in history:
+            ranked = []
+            first_appearances = returns = 0
+            for identity, entry in sorted(tracks.items(), key=lambda item: item[1]["rank"]):
+                prior = previous.get(identity)
+                last = last_seen.get(identity)
+                movement = "ranked"
+                if previous and prior is None:
+                    movement = "returned" if last else "first"
+                    first_appearances += int(not last)
+                    returns += int(bool(last))
+                ranked.append({
+                    **entry, "movement": movement,
+                    "previous_rank": prior["rank"] if prior else None,
+                    **({"last_rank": last[0], "last_at": last[1]} if movement == "returned" else {}),
+                })
+                last_seen[identity] = (entry["rank"], at)
+            dropped = [
+                {**entry, "previous_rank": entry["rank"], "movement": "dropped"}
+                for identity, entry in sorted(previous.items(), key=lambda item: item[1]["rank"])
+                if identity not in tracks
+            ]
+            counts = [entry.get("video_creations") for entry in tracks.values()]
+            result.append({
+                "at": at,
+                "ranked_count": len(tracks),
+                "new_entries": first_appearances + returns if previous else None,
+                "first_appearances": first_appearances if previous else None,
+                "returns": returns if previous else None,
+                "top_ten_retained": sum(
+                    1 for key, entry in tracks.items()
+                    if entry["rank"] <= 10 and key in previous and previous[key]["rank"] <= 10
+                ) if previous else None,
+                "video_creations": sum(counts) if counts and all(type(n) is int for n in counts) else None,
+                "previous_at": last_at if previous else None,
+                "sample_size": facts.get("sample_size"),
+                "entries": ranked,
+                "dropped": dropped,
+            })
+            previous = tracks
+            last_at = at
+        return result[-limit:]
 
 class ChartsService:
+    def home_track_supply(self, *, now: float) -> Dict[str, List[Dict[str, Any]]]:
+        """Read saved chart evidence without triggering a chart refresh."""
+        current = self._repository.latest("GLOBAL", "week")
+        if not current or now - current["generated_at"] > 2 * 24 * 60 * 60:
+            return {}
+
+        def verified_providers(edition):
+            return {
+                provider for provider, status in edition["provider_status"].items()
+                if isinstance(status, dict) and status.get("verification_status") == "ok"
+            }
+
+        providers = verified_providers(current)
+        if not providers:
+            return {}
+        def comparison(days):
+            earlier = self._repository.latest(
+                "GLOBAL", "week", before=current["generated_at"] - days * 24 * 60 * 60,
+            )
+            if not earlier or current["generated_at"] - earlier["generated_at"] > (days + 3) * 24 * 60 * 60:
+                return set(), {}
+            # Compare each provider with itself. Combined ranks move when a
+            # different provider joins or drops out of a saved edition.
+            shared = providers & verified_providers(earlier)
+            previous = {item["entity_key"]: item.get("provider_ranks") or {} for item in earlier["entries"]}
+            return shared, previous
+
+        daily = comparison(1)
+        weekly = comparison(7)
+
+        def rank_pairs(item, snapshot):
+            shared, previous = snapshot
+            current_ranks = item.get("provider_ranks") or {}
+            previous_ranks = previous.get(item["entity_key"], {})
+            return [(current_ranks[provider], previous_ranks[provider])
+                    for provider in shared if provider in current_ranks and provider in previous_ranks]
+
+        def gain(pairs):
+            return sum(old - rank for rank, old in pairs) / len(pairs) if pairs else 0
+
+        trending, popular = [], []
+        for item in current["entries"][:60]:
+            if item.get("playable") is not True:
+                continue
+            weekly_pairs = rank_pairs(item, weekly)
+            daily_gain = gain(rank_pairs(item, daily))
+            weekly_gain = gain(weekly_pairs)
+            track = {**item, "recommendation_chart_observed_at": current["generated_at"]}
+            # A sustained rise across the week still counts on a flat day.
+            # A recent decline cannot borrow last week's rise.
+            if daily_gain >= 5 or (daily_gain >= 0 and weekly_gain >= 5):
+                score = max(daily_gain, weekly_gain)
+                trending.append((score, {
+                    **track, "recommendation_chart_rank_gain": round(score),
+                }))
+            sustained = sum(81 - rank - old for rank, old in weekly_pairs if max(rank, old) <= 40)
+            if sustained:
+                popular.append((sustained, track))
+        return {
+            kind: [item for _, item in sorted(ranked, key=lambda value: -value[0])[:32]]
+            for kind, ranked in (("trending", trending), ("popular", popular)) if ranked
+        }
+
     def __init__(self, server: Any) -> None:
         self._server = server
         self._repository = ChartsRepository(server)
+        self.home_collections = HomeChartCollections(server, self._repository)
+        self.tiktok = TikTokCharts(server, self._repository)
         self._refresh_lock = Lock()
         self._refreshing: set[tuple[str, str]] = set()
         self._last_refresh_status: Dict[tuple[str, str], Dict[str, Any]] = {}
@@ -866,7 +1120,12 @@ class ChartsService:
         range_key: str = "week",
         source: str = "all",
         limit: int = 30,
+        include_history: bool = True,
+        history_tracks: int = 5,
+        history_editions: int = 8,
     ) -> Dict[str, Any]:
+        if source == "tiktok":
+            return self.tiktok.get(country.strip().upper(), include_history)
         country = _country_key(country)
         range_key = _range_key(range_key)
         source = _source_key(source)
@@ -926,9 +1185,10 @@ class ChartsService:
         history = self._repository.history(
             country=country,
             range_key=range_key,
-            entity_keys=[item.get("entity_key") for item in entries],
+            entity_keys=[item.get("entity_key") for item in entries[:max(1, min(history_tracks, 40))]],
             source=source,
-        )
+            limit=history_editions,
+        ) if include_history else {}
         for rank, item in enumerate(entries, start=1):
             previous_rank = previous.get(item["entity_key"])
             current_rank = (
@@ -954,6 +1214,11 @@ class ChartsService:
             "generated_at": snapshot["generated_at"],
             "provider_status": snapshot["provider_status"],
             "refreshing": refreshing,
+            "chart_history": self._repository.chart_history(
+                country=country, range_key=range_key, source=source,
+                latest=snapshot["generated_at"], limit=max(2, min(history_editions, 12)),
+                entry_limit=safe_limit,
+            ) if include_history else [],
             "total_count": len([
                 item
                 for item in snapshot["entries"]

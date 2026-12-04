@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, Set
 
 from .candidates import artist_name, normalize_text, track_id
@@ -22,6 +22,9 @@ TRUSTED_AUTHORITIES = {
 GLOBAL_REGION_KEYS = {"global", "world", "international"}
 
 DISCOVERY_ROWS = {
+    "adaptive_discovery",
+    "trending",
+    "popular",
     "recommended_artists",
     "todays_pick",
     "made_for_you",
@@ -57,6 +60,19 @@ PERSONAL_PATH_ROWS = {
     "quiet_picks",
     "home_lane",
     "personal_mix_slice",
+}
+
+_RECORDING_THEME_PROFILE_REJECTIONS = {
+    "audience_mismatch",
+    "language_mismatch",
+    "region_mismatch",
+    "unknown_language_without_bridge",
+    "unknown_region_without_bridge",
+    "explicit_language_without_profile_bridge",
+    "explicit_region_without_profile_bridge",
+    "low_confidence_metadata",
+    "weak_broad_source_evidence",
+    "exploratory_source_without_profile_bridge",
 }
 
 
@@ -581,8 +597,9 @@ class HomeAdmissionPolicy:
         taste_match: bool = False,
         strong_personal_match: bool = False,
         negative_suppressed: bool = False,
+        verified_recording_theme: bool = False,
     ) -> CompatibilityResult:
-        return _evaluate_candidate_profile_compatibility(
+        result = _evaluate_candidate_profile_compatibility(
             candidate,
             taste,
             row_kind=row_kind,
@@ -591,6 +608,14 @@ class HomeAdmissionPolicy:
             strong_personal_match=strong_personal_match,
             negative_suppressed=negative_suppressed,
         )
+        # A verified recording match supplies the discovery relationship for
+        # a listening-based theme. Identity, feedback and source rules still apply.
+        if (verified_recording_theme and row_kind == "adaptive_discovery"
+                and result.rejection_reason in _RECORDING_THEME_PROFILE_REJECTIONS):
+            return replace(
+                result, allowed=True, score=0.62, reason="verified_recording_theme", rejection_reason="",
+            )
+        return result
 
 
 HOME_ADMISSION_POLICY = HomeAdmissionPolicy()
@@ -605,6 +630,7 @@ def candidate_profile_compatibility(
     taste_match: bool = False,
     strong_personal_match: bool = False,
     negative_suppressed: bool = False,
+    verified_recording_theme: bool = False,
 ) -> CompatibilityResult:
     return HOME_ADMISSION_POLICY.evaluate(
         candidate,
@@ -614,4 +640,5 @@ def candidate_profile_compatibility(
         taste_match=taste_match,
         strong_personal_match=strong_personal_match,
         negative_suppressed=negative_suppressed,
+        verified_recording_theme=verified_recording_theme,
     )

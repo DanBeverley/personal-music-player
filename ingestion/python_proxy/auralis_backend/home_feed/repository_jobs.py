@@ -487,6 +487,16 @@ class HomeJobRepository(_Repository):
                   )
                   {type_clause}
                 ORDER BY candidate.priority DESC,
+                         CASE WHEN candidate.job_type = 'refresh_candidates'
+                                   AND json_valid(candidate.payload_json)
+                              THEN CASE WHEN (
+                                     json_array_length(candidate.payload_json, '$.request.last_played_tracks') > 0
+                                     OR json_array_length(candidate.payload_json, '$.request.recent_track_snapshots') > 0
+                                     OR json_array_length(candidate.payload_json, '$.request.top_track_snapshots') > 0
+                                     OR json_array_length(candidate.payload_json, '$.request.anchor_track_snapshots') > 0
+                                   )
+                                   THEN 0 ELSE 1 END
+                              ELSE 1 END,
                          candidate.run_after ASC,
                          candidate.created_at ASC
                 LIMIT 1
@@ -574,6 +584,7 @@ class HomeJobRepository(_Repository):
         error: str,
         *,
         now: float | None = None,
+        payload: Mapping[str, Any] | None = None,
     ) -> HomeJobRecord:
         return self._finish(
             job_id,
@@ -581,6 +592,7 @@ class HomeJobRepository(_Repository):
             status=HomeJobStatus.FAILED,
             error=error,
             now=now,
+            payload=payload,
         )
 
     def retry(
@@ -647,6 +659,7 @@ class HomeJobRepository(_Repository):
         status: HomeJobStatus,
         error: str,
         now: float | None,
+        payload: Mapping[str, Any] | None = None,
     ) -> HomeJobRecord:
         timestamp = time.time() if now is None else float(now)
         connection = self._connect()
@@ -655,13 +668,15 @@ class HomeJobRepository(_Repository):
                 """
                 UPDATE home_feed_jobs
                 SET status = ?, lease_token = '', lease_owner = '',
-                    lease_expires_at = 0, last_error = ?, updated_at = ?
+                    lease_expires_at = 0, last_error = ?, updated_at = ?,
+                    payload_json = COALESCE(?, payload_json)
                 WHERE job_id = ? AND status = ? AND lease_token = ?
                 """,
                 [
                     status.value,
                     str(error or "")[:1000],
                     timestamp,
+                    json.dumps(payload, separators=(",", ":")) if payload is not None else None,
                     job_id,
                     HomeJobStatus.RUNNING.value,
                     lease_token,

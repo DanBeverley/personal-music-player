@@ -541,6 +541,15 @@ def _infer_type_tags(text: str) -> List[str]:
     return _normalize_sequence(tags)
 
 
+def recording_genre_family(tag: str) -> str:
+    """Normalize a single observed tag without inferring genres from free text."""
+    value = tag.casefold().replace("_", " ")
+    for genre, subgenre, pattern in _GENRE_RULES:
+        if value in {genre.replace("_", " "), subgenre.replace("_", " ")} or pattern.fullmatch(value):
+            return genre
+    return ""
+
+
 def _infer_genre_bundle(text: str) -> Tuple[str, List[str], str]:
     scores: Counter[Tuple[str, str]] = Counter()
     for genre, subgenre, pattern in _GENRE_RULES:
@@ -1782,7 +1791,7 @@ def upsert_negative_feedback(
     feedback_type: str,
     feedback_key: str,
     strength: float,
-    ttl_seconds: float,
+    ttl_seconds: float | None,
     metadata: Dict[str, Any] | None = None,
 ) -> None:
     normalized_scope = str(user_scope_id or "").strip()
@@ -1791,7 +1800,8 @@ def upsert_negative_feedback(
     if not normalized_scope or not normalized_type or not normalized_key:
         return
     ensure_feature_schema(server)
-    expires_at = float(time.time()) + max(float(ttl_seconds or 0.0), 0.0)
+    expires_at = (0.0 if ttl_seconds is None
+                  else time.time() + max(float(ttl_seconds), 0.0))
     payload = dict(metadata or {})
     if not _store_pg_feedback(
         user_scope_id=normalized_scope,

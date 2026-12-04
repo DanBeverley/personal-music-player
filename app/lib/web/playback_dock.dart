@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'browser_audio.dart';
 import 'design_system.dart';
@@ -16,90 +17,17 @@ class PlaybackDock extends StatelessWidget {
     required this.liked,
     required this.onLike,
     required this.onRepeat,
-    this.onQueueLike,
+    required this.onOpen,
+    this.queueOpen = false,
     this.onAddToPlaylist,
-    this.isLiked,
-    this.likesListenable,
-    this.onExpandedChanged,
   });
   final WebPlayer player;
   final BrowserAudio audio;
   final bool wide, liked;
+  final bool queueOpen;
   final VoidCallback onLike, onRepeat;
-  final Future<void> Function(Map<String, dynamic>)? onQueueLike;
+  final OpenListeningRoom onOpen;
   final Future<void> Function(Map<String, dynamic>)? onAddToPlaylist;
-  final bool Function(Map<String, dynamic>)? isLiked;
-  final Listenable? likesListenable;
-  final ValueChanged<bool>? onExpandedChanged;
-
-  void _lyrics(BuildContext context) =>
-      unawaited(_expand(context, showLyrics: true));
-
-  String _time(double value) =>
-      '${value.toInt() ~/ 60}:${(value.toInt() % 60).toString().padLeft(2, '0')}';
-  Widget _play({double size = 44}) => IconButton.filled(
-      tooltip: player.canPause ? 'Pause' : 'Play',
-      onPressed: () =>
-          player.canPause ? player.pause() : unawaited(player.play()),
-      icon: Builder(
-          builder: (context) => AnimatedSwitcher(
-              duration: MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 180),
-              child: player.busy
-                  ? const NeatieLoading(
-                      key: ValueKey('loading'),
-                      label: 'Loading song',
-                      size: 22,
-                      color: NeatieDesign.background)
-                  : Icon(
-                      player.playing
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                      key: ValueKey(player.playing)))),
-      constraints: BoxConstraints.tightFor(width: size, height: size));
-  Widget _transport() =>
-      Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-        IconButton(
-            tooltip: 'Back 10 seconds',
-            onPressed: player.duration > 0
-                ? () => player
-                    .seek((player.position - 10).clamp(0, player.duration))
-                : null,
-            icon: const Icon(Icons.replay_10_rounded)),
-        IconButton(
-            tooltip: 'Previous',
-            onPressed:
-                player.index > 0 ? () => unawaited(player.previous()) : null,
-            icon: const Icon(Icons.skip_previous_rounded)),
-        _play(),
-        IconButton(
-            tooltip: 'Next',
-            onPressed: player.index + 1 < player.queue.length
-                ? () => unawaited(player.next())
-                : null,
-            icon: const Icon(Icons.skip_next_rounded)),
-        IconButton(
-            tooltip: 'Forward 10 seconds',
-            onPressed: player.duration > 0
-                ? () => player
-                    .seek((player.position + 10).clamp(0, player.duration))
-                : null,
-            icon: const Icon(Icons.forward_10_rounded)),
-      ]);
-  Widget _progress() => AnimatedBuilder(
-      animation: player.progress,
-      builder: (_, __) => Row(children: [
-            Text(_time(player.position),
-                style:
-                    const TextStyle(fontSize: 10, color: NeatieDesign.muted)),
-            Expanded(
-                child: PlaybackSeekSlider(player: player,
-                    semanticFormatterCallback: _time)),
-            Text(_time(player.duration),
-                style:
-                    const TextStyle(fontSize: 10, color: NeatieDesign.muted)),
-          ]));
   Widget _identity({double cover = 52}) => Row(children: [
         HomeArtwork(
             api: player.api,
@@ -136,219 +64,168 @@ class PlaybackDock extends StatelessWidget {
                               : NeatieDesign.muted)),
             ])),
       ]);
-  Future<void> _expand(BuildContext context, {bool showLyrics = false}) async {
-    final reduced = MediaQuery.disableAnimationsOf(context);
-    onExpandedChanged?.call(true);
-    try {
-      await showGeneralDialog<void>(
-        context: context,
-        barrierDismissible: true,
-        barrierLabel: 'Close player',
-        barrierColor: Colors.black.withValues(alpha: .78),
-        transitionDuration:
-            reduced ? Duration.zero : const Duration(milliseconds: 450),
-        transitionBuilder: (context, animation, _, child) => FadeTransition(
-            opacity: animation,
-            child: ScaleTransition(
-                alignment: Alignment.bottomCenter,
-                scale: Tween(begin: .985, end: 1.0).animate(CurvedAnimation(
-                    parent: animation, curve: Curves.easeOutCubic)),
-                child: SlideTransition(
-                    position:
-                        Tween(begin: const Offset(0, .035), end: Offset.zero)
-                            .animate(CurvedAnimation(
-                                parent: animation, curve: Curves.easeOutCubic)),
-                    child: child))),
-        pageBuilder: (sheet, _, __) => SafeArea(
-            child: Dialog(
-                backgroundColor: Colors.transparent,
-                elevation: 0,
-                insetPadding: EdgeInsets.symmetric(
-                    horizontal: MediaQuery.sizeOf(sheet).width < 600 ? 10 : 36,
-                    vertical: 12),
-                child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 1240),
-                    child: SizedBox(
-                        height: MediaQuery.sizeOf(sheet).height * .92,
-                        child: ListeningRoom(
-                          player: player,
-                          onAddToPlaylist: onAddToPlaylist,
-                          conversationStore: (scope) => BrowserSessionStore(
-                              '${player.api.base}::song-conversations-v1',
-                              scope: scope),
-                          onClose: () => Navigator.pop(sheet),
-                          initialLyrics: showLyrics,
-                          onRepeat: onRepeat,
-                          repeatOne: () => audio.repeatOne,
-                          onLike: onQueueLike ??
-                              (_) async {
-                                onLike();
-                              },
-                          isLiked: isLiked ?? (_) => liked,
-                          likesListenable: likesListenable,
-                        ))))),
-      );
-    } finally {
-      onExpandedChanged?.call(false);
+  Widget _trackButton() => Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: 'Expand player: ${player.current?['title'] ?? ''}',
+      value: player.error,
+      liveRegion: player.error != null,
+      onTap: () => onOpen(),
+      child: InkWell(
+        onTap: () => onOpen(),
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: _identity(cover: wide ? 46 : 38),
+        ),
+      ));
+
+  bool _supportsVolume(BuildContext context) =>
+      Theme.of(context).platform != TargetPlatform.iOS &&
+      Theme.of(context).platform != TargetPlatform.android;
+
+  Widget _separator() =>
+      const SizedBox(height: 25, width: 10, child: VerticalDivider(width: 10));
+
+  void _addCurrent() {
+    final current = player.current;
+    if (current != null && onAddToPlaylist != null) {
+      unawaited(onAddToPlaylist!(current));
     }
+  }
+
+  void _queue() =>
+      onOpen(pane: ListeningRoomPane.list);
+  void _lyrics() =>
+      onOpen(pane: ListeningRoomPane.lyrics);
+
+  Widget _action(String label, IconData icon, VoidCallback? onPressed,
+          {bool selected = false, bool mobile = false}) =>
+      SizedBox(
+        width: mobile ? 40 : 30,
+        height: mobile ? 44 : 36,
+        child: IconButton(
+          tooltip: label,
+          icon: Icon(icon, size: 18),
+          onPressed: onPressed,
+          padding: EdgeInsets.zero,
+          color: selected ? NeatieDesign.accent : NeatieDesign.muted,
+        ),
+      );
+
+  Widget _desktopActions(BuildContext context, {required bool compact}) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_supportsVolume(context)) ...[
+            _DesktopVolume(audio: audio, compact: compact),
+            _separator(),
+          ],
+          if (onAddToPlaylist != null)
+            _action('Add current song to playlist', Icons.playlist_add_rounded,
+                _addCurrent),
+          _action(liked ? 'Remove from likes' : 'Like current song',
+              liked ? Icons.favorite : Icons.favorite_border, onLike,
+              selected: liked),
+          _action(audio.repeatOne ? 'Turn off repeat' : 'Repeat this song',
+              Icons.repeat_one, onRepeat,
+              selected: audio.repeatOne),
+          _separator(),
+          _action('Lyrics', Icons.lyrics_outlined, _lyrics),
+          const SizedBox(width: 3),
+          QueuePageButton(
+              onPressed: _queue, iconOnly: compact, selected: queueOpen),
+        ],
+      );
+
+  Widget _desktop(BuildContext context, double width) {
+    final compact = width < 1018;
+    final actionSpace = compact ? 270.0 : 326.0;
+    final transportWidth = math.min(610.0, width - 2 * actionSpace - 20);
+    return Row(children: [
+      Expanded(child: _trackButton()),
+      const SizedBox(width: 10),
+      SizedBox(
+        width: transportWidth,
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          PlaybackTransport(player: player, compact: true),
+          const SizedBox(height: 4),
+          PlaybackProgressBar(player: player, compact: true),
+        ]),
+      ),
+      const SizedBox(width: 10),
+      Expanded(
+          child: Align(
+              alignment: Alignment.centerRight,
+              child: _desktopActions(context, compact: compact))),
+    ]);
   }
 
   @override
   Widget build(BuildContext context) {
     if (player.current == null) return const SizedBox.shrink();
-    return DecoratedBox(
-      decoration: const BoxDecoration(
-        color: NeatieDesign.surface,
-        border: Border(top: BorderSide(color: NeatieDesign.line)),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: wide ? 28 : 12,
-              vertical: wide ? 10 : 8,
-            ),
-            child: wide
-                ? Row(
-                    children: [
-                      Expanded(
-                        flex: 4,
-                        child: Semantics(
-                          button: true,
-                          excludeSemantics: true,
-                          onTap: () => _expand(context),
-                          label:
-                              'Expand player: ${player.current?['title'] ?? ''}',
-                          value: player.error,
-                          liveRegion: player.error != null,
-                          child: InkWell(
-                            onTap: () => _expand(context),
-                            borderRadius: BorderRadius.circular(12),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 6),
-                              child: _identity(),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 24),
-                      Expanded(
-                        flex: 5,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [_transport(), _progress()],
-                        ),
-                      ),
-                      const SizedBox(width: 24),
-                      Expanded(
-                        flex: 3,
-                        child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            alignment: Alignment.centerRight,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              mainAxisAlignment: MainAxisAlignment.end,
-                              children: [
-                                if (Theme.of(context).platform != TargetPlatform.iOS &&
-                                    Theme.of(context).platform != TargetPlatform.android)
-                                  _DesktopVolume(audio: audio),
-                                if (onAddToPlaylist != null)
-                                  IconButton(
-                                      tooltip: 'Add current song to playlist',
-                                      onPressed: () => unawaited(
-                                          onAddToPlaylist!(player.current!)),
-                                      icon: const Icon(
-                                          Icons.playlist_add_rounded)),
-                                IconButton(
-                                  tooltip: 'Like current song',
-                                  onPressed: onLike,
-                                  icon: Icon(
-                                    liked
-                                        ? Icons.favorite
-                                        : Icons.favorite_border,
-                                  ),
-                                ),
-                                IconButton(
-                                  tooltip: audio.repeatOne
-                                      ? 'Turn off repeat'
-                                      : 'Repeat this song',
-                                  onPressed: onRepeat,
-                                  color: audio.repeatOne
-                                      ? NeatieDesign.accent
-                                      : null,
-                                  icon: const Icon(Icons.repeat_one),
-                                ),
-                                IconButton(
-                                  tooltip: 'Lyrics',
-                                  onPressed: () => _lyrics(context),
-                                  icon: const Icon(Icons.lyrics_outlined),
-                                ),
-                                IconButton(
-                                  tooltip: 'Open queue',
-                                  onPressed: () => unawaited(_expand(context)),
-                                  icon: const Icon(Icons.queue_music),
-                                ),
-                              ],
-                            )),
-                      ),
-                    ],
-                  )
-                : Row(
-                    children: [
-                      Expanded(
-                        child: Semantics(
-                          button: true,
-                          onTap: () => _expand(context),
-                          excludeSemantics: true,
-                          label:
-                              'Expand player: ${player.current?['title'] ?? ''}',
-                          value: player.error,
-                          liveRegion: player.error != null,
-                          child: InkWell(
-                            onTap: () => _expand(context),
-                            borderRadius: BorderRadius.circular(12),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
-                              child: _identity(cover: 44),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      _play(size: 40),
-                      IconButton(
-                        tooltip: 'Next',
-                        onPressed: player.index + 1 < player.queue.length
-                            ? () => unawaited(player.next())
-                            : null,
-                        icon: const Icon(Icons.skip_next_rounded),
-                      ),
-                    ],
-                  ),
-          ),
-        ],
+    return Material(
+      color: NeatieDesign.surface,
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          border: Border(top: BorderSide(color: NeatieDesign.line)),
+        ),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+              horizontal: wide ? 16 : 8, vertical: wide ? 8 : 5),
+          child: LayoutBuilder(builder: (context, bounds) {
+            if (wide) return _desktop(context, bounds.maxWidth);
+            return Row(children: [
+              Expanded(child: _trackButton()),
+              PlaybackTransport(player: player, phoneDock: true),
+              _action(
+                  'Add current song to playlist',
+                  Icons.playlist_add_rounded,
+                  onAddToPlaylist == null ? null : _addCurrent,
+                  mobile: true),
+              _action(liked ? 'Remove from likes' : 'Like current song',
+                  liked ? Icons.favorite : Icons.favorite_border, onLike,
+                  selected: liked, mobile: true),
+            ]);
+          }),
+        ),
       ),
     );
   }
 }
 
 class _DesktopVolume extends StatefulWidget {
-  const _DesktopVolume({required this.audio});
+  const _DesktopVolume({required this.audio, this.compact = false});
   final BrowserAudio audio;
+  final bool compact;
   @override
   State<_DesktopVolume> createState() => _DesktopVolumeState();
 }
 
 class _DesktopVolumeState extends State<_DesktopVolume> {
+  double _previous = 1;
+
   @override
   Widget build(BuildContext context) {
     final volume = widget.audio.element.volume.clamp(0.0, 1.0);
     return Row(mainAxisSize: MainAxisSize.min, children: [
-      Icon(volume == 0 ? Icons.volume_off_outlined : Icons.volume_up_outlined,
-          size: 18),
       SizedBox(
-        width: 96,
+          width: 30,
+          height: 36,
+          child: IconButton(
+            tooltip: volume == 0 ? 'Unmute' : 'Mute',
+            padding: EdgeInsets.zero,
+            onPressed: () => setState(() {
+              if (volume > 0) _previous = volume;
+              widget.audio.element.volume = volume == 0 ? _previous : 0;
+            }),
+            icon: Icon(
+                volume == 0
+                    ? Icons.volume_off_outlined
+                    : Icons.volume_up_outlined,
+                size: 18),
+          )),
+      SizedBox(
+        width: widget.compact ? 51 : 62,
         child: MergeSemantics(
           child: Semantics(
             label: 'Volume',

@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:ui' as ui;
 import '../logic/track_metadata.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'artwork_image.dart';
 import 'music_api.dart';
 import 'design_system.dart';
 import 'browse_widgets.dart';
 import 'editorial_placeholder.dart';
+import 'mix_cover.dart';
 
 class GuestHome extends StatelessWidget {
   const GuestHome({super.key, required this.onSignIn, required this.onSearch});
@@ -87,7 +89,7 @@ class HomeLikesSection extends StatelessWidget {
                                     style: NeatieDesign.display(32)),
                                 const SizedBox(height: 6),
                                 Text(
-                                    '${tracks.length} songs, unmistakably yours.',
+                                    '${tracks.length} ${tracks.length == 1 ? 'song' : 'songs'}',
                                     style: const TextStyle(
                                         color: NeatieDesign.muted,
                                         fontSize: 12)),
@@ -172,6 +174,45 @@ class HomeArtwork extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final editorial = kind == 'mix' ? MixCoverDesign.fromItem(item) : null;
+    if (editorial != null) {
+      return EditorialMixCover(
+        design: editorial,
+        size: size,
+        fallback: _existingArtwork,
+      );
+    }
+    return _existingArtwork(context);
+  }
+
+  Widget _existingArtwork(BuildContext context) {
+    final generated = kind == 'mix' ? api.artworkUri(item['mix_cover_url']) : null;
+    final design = item['mix_cover'];
+    if (generated == null && kind == 'mix' && design is Map) {
+      final (shadow, highlight) = switch (design['palette']) {
+        'indigo' => (const Color(0xff252247), const Color(0xff9899ef)),
+        'ember' => (const Color(0xff482622), const Color(0xffe6a071)),
+        _ => (const Color(0xff1b3831), const Color(0xffa7c39b)),
+      };
+      return Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(10),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [shadow, Color.lerp(shadow, highlight, .3)!],
+          ),
+        ),
+        alignment: Alignment.center,
+        child: Icon(
+          design['pattern'] == 'waves' ? Icons.waves : Icons.album_outlined,
+          size: size * .58,
+          color: highlight,
+        ),
+      );
+    }
     final images = <String>{};
     final id = item['id'] ?? item['video_id'] ?? item['browse_id'];
     final cardKey = id == null ? null : '$kind:$id';
@@ -197,7 +238,7 @@ class HomeArtwork extends StatelessWidget {
       }
     }
     Widget cover;
-    if (collage && images.length >= 2) {
+    if (generated == null && collage && images.length >= 2) {
       final urls = images.take(4).toList();
       cover = Column(children: [
         for (var row = 0; row < (urls.length <= 2 ? 1 : 2); row++)
@@ -216,7 +257,11 @@ class HomeArtwork extends StatelessWidget {
       ]);
     } else {
       cover = ArtworkImage(
-          urls: [...images, ...api.artworkUrls(item, kind)],
+          urls: [
+            if (generated != null) generated.toString(),
+            ...images,
+            ...api.artworkUrls(item, kind),
+          ],
           diagnosticKey: diagnosticKey,
           cardKey: cardKey,
           width: size,
@@ -257,8 +302,7 @@ class HomePickCard extends StatelessWidget {
             api: api, item: track, kind: 'track', size: compact ? 72 : 96);
         final copy =
             Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text("Today's Pick",
-              style: NeatieDesign.eyebrow.copyWith(color: NeatieDesign.accent)),
+          Text("Today's Pick", style: Theme.of(context).textTheme.titleSmall),
           const SizedBox(height: 8),
           Text('${track['title'] ?? ''}',
               maxLines: 2,
@@ -274,50 +318,23 @@ class HomePickCard extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(color: NeatieDesign.muted, fontSize: 14)),
         ]);
-        final play = IconButton.filled(
-            tooltip: "Play Today's Pick",
-            onPressed: onPlay,
-            icon: const Icon(Icons.play_arrow_rounded));
+        final play = NeatiePlayButton(
+            label: "Play Today's Pick", onPressed: onPlay);
         return Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: EditorialSurface(
-                radius: 20,
-                child: DecoratedBox(
-                    decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [Color(0xff202723), Color(0xff171c1b)])),
-                    child: Padding(
-                        padding: EdgeInsets.all(compact ? 18 : 24),
-                        child: compact
-                            ? Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                    Row(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          cover,
-                                          const SizedBox(width: 18),
-                                          Expanded(child: copy)
-                                        ]),
-                                    const SizedBox(height: 14),
-                                    play,
-                                  ])
-                            : Row(children: [
-                                cover,
-                                const SizedBox(width: 22),
-                                Expanded(
-                                    child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                      copy,
-                                      const SizedBox(height: 12),
-                                      play
-                                    ]))
-                              ])))));
+                child: Padding(
+                    padding: EdgeInsets.all(compact ? 18 : 24),
+                    child: Row(children: [
+                      cover,
+                      SizedBox(width: compact ? 16 : 22),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [copy, const SizedBox(height: 10), play],
+                        ),
+                      ),
+                    ]))));
       });
 }
 
@@ -431,7 +448,7 @@ class _HomeAlbumHeroState extends State<HomeAlbumHero> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 520;
-        final size = compact ? 112.0 : 240.0;
+        final size = compact ? (constraints.maxWidth < 360 ? 72.0 : 98.0) : 148.0;
         final extraScale = (MediaQuery.textScalerOf(context).scale(16) / 16 - 1)
             .clamp(0.0, double.infinity);
         return Column(
@@ -502,11 +519,11 @@ class _HomeAlbumHeroState extends State<HomeAlbumHero> {
                         }
 
                         return ClipRRect(
-                          borderRadius: BorderRadius.circular(26),
+                          borderRadius: BorderRadius.circular(13),
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              const ColoredBox(color: Color(0xff1d2924)),
+                              const ColoredBox(color: NeatieDesign.raised),
                               IgnorePointer(
                                   child: RepaintBoundary(
                                       child: ImageFiltered(
@@ -526,9 +543,9 @@ class _HomeAlbumHeroState extends State<HomeAlbumHero> {
                                     begin: Alignment.centerLeft,
                                     end: Alignment.centerRight,
                                     colors: [
-                                      Color(0xe6111916),
-                                      Color(0xb3111715),
-                                      Color(0x85111916),
+                                      Color(0xf2161715),
+                                      Color(0xd9161715),
+                                      Color(0x70161715),
                                     ],
                                   ),
                                 ),
@@ -554,12 +571,14 @@ class _HomeAlbumHeroState extends State<HomeAlbumHero> {
                                           crossAxisAlignment:
                                               CrossAxisAlignment.start,
                                           children: [
+                                            const Text('FEATURED ALBUM', style: NeatieDesign.eyebrow),
+                                            const SizedBox(height: 8),
                                             Text(
                                               title,
                                               maxLines: compact ? 2 : 3,
                                               overflow: TextOverflow.ellipsis,
                                               style: NeatieDesign.display(
-                                                compact ? 24 : 42,
+                                                compact ? 28 : 55,
                                               ),
                                             ),
                                             const SizedBox(height: 6),
@@ -578,14 +597,11 @@ class _HomeAlbumHeroState extends State<HomeAlbumHero> {
                                               crossAxisAlignment:
                                                   CrossAxisAlignment.center,
                                               children: [
-                                                IconButton.filled(
-                                                  tooltip:
+                                                NeatiePlayButton(
+                                                  label:
                                                       'Play featured album',
                                                   onPressed: () =>
                                                       widget.onPlay(album),
-                                                  icon: const Icon(
-                                                    Icons.play_arrow,
-                                                  ),
                                                 ),
                                                 const SizedBox(width: 8),
                                                 Flexible(
@@ -684,7 +700,7 @@ class HomeArtistCard extends StatelessWidget {
               ]))));
 }
 
-class HomeCollectionCard extends StatelessWidget {
+class HomeCollectionCard extends StatefulWidget {
   const HomeCollectionCard({
     super.key,
     required this.api,
@@ -703,76 +719,550 @@ class HomeCollectionCard extends StatelessWidget {
   final VoidCallback? onOpen, onPlay;
   final double? width;
   final ValueChanged<Rect>? onArtworkOpen;
+
+  @override
+  State<HomeCollectionCard> createState() => _HomeCollectionCardState();
+}
+
+class _HomeCollectionCardState extends State<HomeCollectionCard> {
+  bool _hovering = false;
+  bool _focused = false;
+
+  Widget _cover() {
+    final width = widget.width;
+    final kind = widget.kind;
+    final artwork = ArtworkOpen(
+      onOpen: (rect) => widget.onArtworkOpen != null
+          ? widget.onArtworkOpen!(rect)
+          : widget.onOpen?.call(),
+      child: HomeArtwork(
+        api: widget.api, item: widget.item, kind: kind,
+        size: width == null ? (kind == 'radio' ? 160 : 144) : width - 38,
+      ),
+    );
+    return Center(
+      child: Stack(children: [
+        artwork,
+        if ((_hovering || _focused) && widget.onPlay != null)
+          Positioned(
+            right: 4,
+            bottom: 4,
+            child: NeatiePlayButton(
+              label: 'Play ${widget.title}',
+              onPressed: widget.onPlay,
+              onArtwork: true,
+            ),
+          ),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => SizedBox(
-        width: width ?? (kind == 'radio' ? 202 : 186),
+        width: widget.width ?? (widget.kind == 'radio' ? 202 : 186),
         child: Padding(
           padding: const EdgeInsets.only(right: 14, bottom: 4),
           child: EditorialSurface(
             outlined: false,
             color: Colors.transparent,
-            child: InkWell(
-              onTap: onOpen,
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Center(
-                      child: ArtworkOpen(
-                        onOpen: (rect) {
-                          if (onArtworkOpen != null)
-                            onArtworkOpen!(rect);
-                          else
-                            onOpen?.call();
-                        },
-                        child: HomeArtwork(
-                          api: api,
-                          item: item,
-                          kind: kind,
-                          collage: kind != 'mix' || width == null,
-                          size: width == null
-                              ? (kind == 'radio' ? 160 : 144)
-                              : width! - 38,
-                        ),
+            child: Focus(
+              canRequestFocus: false,
+              onFocusChange: (focused) => setState(() =>
+                  _focused = focused &&
+                      FocusManager.instance.highlightMode ==
+                          FocusHighlightMode.traditional),
+              child: InkWell(
+                onTap: widget.onOpen,
+                onHover: widget.onPlay == null
+                    ? null
+                    : (hovering) => setState(() => _hovering = hovering),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _cover(),
+                      const SizedBox(height: 10),
+                      Text(
+                        widget.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleSmall,
                       ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Play $title',
-                          onPressed: onPlay,
-                          icon: Icon(
-                            kind == 'radio'
-                                ? Icons.play_circle_outline
-                                : Icons.play_circle_fill,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
+                      const SizedBox(height: 4),
+                      Text(
+                        widget.subtitle,
+                        maxLines: widget.kind == 'mix' ? 2 : 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
           ),
         ),
       );
+}
+
+/// Merge the genre mixes into the visible Rotation shelf. Server row IDs and
+/// saved feed data stay available for their normal playback and cache paths.
+List<Map<String, dynamic>> groupRotationRows(List<Map<String, dynamic>> rows,
+    {List<Map<String, dynamic>> publicCards = const []}) {
+  bool isRotationTheme(Map<String, dynamic> row) =>
+      '${row['kind']}'.startsWith('adaptive_discovery_') &&
+      ((row['items'] is List && (row['items'] as List).length == 1) ||
+          const {'soundtrack', 'electronic'}
+              .contains('${row['title']}'.trim().toLowerCase()));
+
+  final themes = rows.where(isRotationTheme).toList();
+  final rotation = rows.where((row) => row['kind'] == 'made_for_you').firstOrNull;
+  if (themes.isEmpty && publicCards.isEmpty && rotation == null) return rows;
+  final cards = <String, Map>{};
+  for (final row in [if (rotation != null) rotation, ...themes]) {
+    if (row['items'] case final List items) {
+      for (final item in items.whereType<Map>()) {
+        final theme = item['mix_theme'] ??
+            (isRotationTheme(row) ? row['title'] : null);
+        final key = theme == null ? 'card:${item['id']}' : 'theme:$theme'.toLowerCase();
+        final previous = cards[key];
+        if (previous == null ||
+            (item['track_count'] as num? ?? 0) >
+                (previous['track_count'] as num? ?? 0)) {
+          cards[key] = item;
+        }
+      }
+    }
+  }
+  final anchor = rotation ?? themes.firstOrNull;
+  final shelf = <String, dynamic>{
+    ...?rotation,
+    'id': 'home-rotation',
+    'kind': 'made_for_you',
+    'item_type': 'mix',
+    'title': 'Your rotation',
+    'items': [...cards.values, ...publicCards],
+    'has_more': false,
+  };
+  return [
+    for (final row in rows)
+      if (identical(row, anchor))
+        shelf
+      else if (!isRotationTheme(row))
+        row,
+    if (anchor == null) shelf,
+  ];
+}
+
+class HomeChartShelf extends StatelessWidget {
+  const HomeChartShelf({
+    super.key,
+    required this.api,
+    required this.tracks,
+    required this.onPlay,
+    this.onOpen,
+  });
+
+  static const _wideBreakpoint = 860.0;
+  static double artworkSize(double width) => width >= _wideBreakpoint ? 108 : 76;
+  final MusicApi api;
+  final List<Map<String, dynamic>> tracks;
+  final ValueChanged<int> onPlay;
+  final VoidCallback? onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    const title = 'Trending';
+    final entries = tracks.take(3).toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 18, bottom: 14),
+          child: Row(children: [
+            Expanded(
+              child: Wrap(
+                spacing: 22,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(title, style: NeatieDesign.display(24)),
+                  Text('Moving up the charts',
+                      style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ),
+            ),
+            if (onOpen != null)
+              BrowseMoreButton(label: 'View all $title', onPressed: onOpen),
+          ]),
+        ),
+        LayoutBuilder(builder: (context, bounds) {
+          final horizontal = bounds.maxWidth >= _wideBreakpoint;
+          final coverSize = artworkSize(bounds.maxWidth);
+          final divider = SizedBox(width: horizontal ? 16 : 0, height: horizontal ? 0 : 8);
+          final children = [
+            for (var i = 0; i < entries.length; i++) ...[
+              if (i > 0) divider,
+              if (horizontal)
+                Expanded(child: _entry(context, entries[i], i, coverSize))
+              else
+                _entry(context, entries[i], i, coverSize),
+            ],
+          ];
+          return horizontal
+              ? IntrinsicHeight(child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: children))
+              : Column(crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: children);
+        }),
+      ],
+    );
+  }
+
+  Widget _entry(BuildContext context, Map<String, dynamic> track, int index,
+      double coverSize) {
+    final rank = (index + 1).toString().padLeft(2, '0');
+    final title = '${track['title'] ?? ''}';
+    final artist = '${track['artist'] ?? track['channel'] ?? ''}';
+    final gain = track['recommendation_chart_rank_gain'];
+    final content = InkWell(
+      onTap: () => onPlay(index),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: ArtworkImage(
+                  urls: api.artworkUrls(track, 'track'),
+                  width: coverSize,
+                  height: coverSize,
+                ),
+              ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('$rank. $title',
+                      maxLines: 2, overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium),
+                  if (artist.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(artist, maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall),
+                    ),
+                  if (gain is int && gain > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Align(
+                        alignment: AlignmentDirectional.centerEnd,
+                        child: Semantics(
+                          label: 'Up $gain chart positions on average',
+                          excludeSemantics: true,
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            const Icon(Icons.show_chart, size: 17, color: NeatieDesign.accent),
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                border: Border.all(color: NeatieDesign.line),
+                                borderRadius: BorderRadius.circular(7),
+                              ),
+                              child: Text('+$gain', style: const TextStyle(
+                                  fontSize: 12, color: NeatieDesign.accent)),
+                            ),
+                          ]),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    return Material(
+      color: NeatieDesign.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: NeatieDesign.line),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: content,
+    );
+  }
+}
+
+class QuickPlayShelf extends StatefulWidget {
+  const QuickPlayShelf({
+    super.key,
+    required this.api,
+    required this.tracks,
+    required this.onPlay,
+    required this.onMenu,
+    this.initialPage = 0,
+    this.onPageChanged,
+  });
+
+  final MusicApi api;
+  final List<Map<String, dynamic>> tracks;
+  final ValueChanged<Map<String, dynamic>> onPlay, onMenu;
+  final int initialPage;
+  final ValueChanged<int>? onPageChanged;
+
+  @override
+  State<QuickPlayShelf> createState() => _QuickPlayShelfState();
+}
+
+class _QuickPlayShelfState extends State<QuickPlayShelf> {
+  late final _controller = PageController(initialPage: _page, keepPage: false);
+  late int _page = widget.initialPage.clamp(0, _count > 0 ? _count - 1 : 0);
+  int get _count => widget.tracks.length ~/ 4;
+
+  void _move(int direction) {
+    final target = _page + direction;
+    if (!_controller.hasClients || target < 0 || target >= _count) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _controller.jumpToPage(target);
+    } else {
+      _controller.animateToPage(target, duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant QuickPlayShelf oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_count == 0 || _page < _count) return;
+    _page = _count - 1;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _controller.hasClients) _controller.jumpToPage(_page);
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_count == 0) return const SizedBox.shrink();
+    final fontScale = MediaQuery.textScalerOf(context).scale(16) / 16;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _move(-1),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () => _move(1),
+      },
+      child: Column(
+        children: [
+          SectionHeading(
+            title: 'Quick Play',
+            action: _count < 2 ? null : Row(mainAxisSize: MainAxisSize.min, children: [
+              IconButton.outlined(
+                tooltip: 'Previous Quick Play page',
+                onPressed: _page > 0 ? () => _move(-1) : null,
+                icon: const Icon(Icons.chevron_left),
+              ),
+              const SizedBox(width: 6),
+              IconButton.outlined(
+                tooltip: 'Next Quick Play page',
+                onPressed: _page + 1 < _count ? () => _move(1) : null,
+                icon: const Icon(Icons.chevron_right),
+              ),
+            ]),
+          ),
+          SizedBox(
+            height: 304 + 120 * (fontScale - 1).clamp(0, 4).toDouble(),
+            child: PageView.builder(
+              controller: _controller,
+              itemCount: _count,
+              onPageChanged: (page) {
+                if (page == _page) return;
+                setState(() => _page = page);
+                widget.onPageChanged?.call(page);
+              },
+              itemBuilder: (context, page) {
+                final tracks = widget.tracks.sublist(page * 4, page * 4 + 4);
+                return HomeTrackStrip(
+                  api: widget.api, tracks: tracks,
+                  onPlay: (index) => widget.onPlay(tracks[index]),
+                  onMenu: widget.onMenu,
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class ListeningMixShelf extends StatefulWidget {
+  const ListeningMixShelf({
+    super.key,
+    required this.api,
+    required this.title,
+    required this.tracks,
+    required this.onPlay,
+    required this.onMenu,
+    required this.caption,
+  });
+
+  final MusicApi api;
+  final String title;
+  final List<Map<String, dynamic>> tracks;
+  final ValueChanged<int> onPlay;
+  final ValueChanged<Map<String, dynamic>> onMenu;
+  final String? Function(Map<String, dynamic>) caption;
+
+  @override
+  State<ListeningMixShelf> createState() => _ListeningMixShelfState();
+}
+
+class _ListeningMixShelfState extends State<ListeningMixShelf> {
+  static const _pageSize = 8;
+  int _page = 0;
+  int _direction = 1;
+  int get _pageCount => (widget.tracks.length + _pageSize - 1) ~/ _pageSize;
+
+  @override
+  void didUpdateWidget(covariant ListeningMixShelf oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_page >= _pageCount) _page = _pageCount == 0 ? 0 : _pageCount - 1;
+  }
+
+  void _move(int direction) {
+    setState(() {
+      _direction = direction;
+      _page += direction;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_pageCount == 0) return const SizedBox.shrink();
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 240);
+    final first = _page * _pageSize;
+    final pageKey = ValueKey(_page);
+    return EditorialSurface(
+      child: Material(
+        type: MaterialType.transparency,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(widget.title, style: NeatieDesign.display(24)),
+              const SizedBox(height: 12),
+              ClipRect(
+                child: AnimatedSize(
+                  duration: duration,
+                  alignment: Alignment.topCenter,
+                  child: AnimatedSwitcher(
+                    duration: duration,
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    layoutBuilder: (current, previous) => Stack(
+                      alignment: Alignment.topCenter,
+                      children: [
+                        if (previous.lastOrNull case final outgoing?)
+                          IgnorePointer(
+                            child: ExcludeSemantics(
+                              child: ExcludeFocus(
+                                child: outgoing,
+                              ),
+                            ),
+                          ),
+                        if (current != null) current,
+                      ],
+                    ),
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: Tween(
+                          begin: Offset(
+                              child.key == pageKey
+                                  ? .075 * _direction
+                                  : -.075 * _direction,
+                              0),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: child,
+                      ),
+                    ),
+                    child: HomeTrackStrip(
+                      key: pageKey,
+                      api: widget.api,
+                      tracks:
+                          widget.tracks.skip(first).take(_pageSize).toList(),
+                      onPlay: (index) => widget.onPlay(first + index),
+                      onMenu: widget.onMenu,
+                      caption: widget.caption,
+                      twoColumns: true,
+                    ),
+                  ),
+                ),
+              ),
+              if (_pageCount > 1)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      IconButton(
+                        tooltip: 'Previous songs page',
+                        onPressed: _page == 0 ? null : () => _move(-1),
+                        icon: const Icon(Icons.chevron_left_rounded),
+                      ),
+                      Semantics(
+                        label: 'Page ${_page + 1} of $_pageCount',
+                        liveRegion: true,
+                        child: Row(
+                          children: [
+                            for (var i = 0; i < _pageCount; i++)
+                              AnimatedContainer(
+                                duration: duration,
+                                width: 6,
+                                height: 6,
+                                margin:
+                                    const EdgeInsets.symmetric(horizontal: 3),
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: i == _page
+                                      ? NeatieDesign.accent
+                                      : NeatieDesign.muted
+                                          .withValues(alpha: .4),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Next songs page',
+                        onPressed:
+                            _page == _pageCount - 1 ? null : () => _move(1),
+                        icon: const Icon(Icons.chevron_right_rounded),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class HomeTrackStrip extends StatelessWidget {
@@ -783,55 +1273,103 @@ class HomeTrackStrip extends StatelessWidget {
     required this.onPlay,
     required this.onMenu,
     this.sliver = false,
+    this.caption,
+    this.twoColumns = false,
   });
   final MusicApi api;
   final List<Map<String, dynamic>> tracks;
   final ValueChanged<int> onPlay;
   final ValueChanged<Map<String, dynamic>> onMenu;
   final bool sliver;
+  final bool twoColumns;
+  final String? Function(Map<String, dynamic>)? caption;
   @override
   Widget build(BuildContext context) {
-    Widget buildTrack(BuildContext context, int index) {
+    Widget buildTrack(BuildContext context, int index,
+        {bool compact = false, bool threeLines = false}) {
       final track = tracks[index];
       final title = '${track['title'] ?? ''}';
       final seconds = trackDurationSeconds(track);
-      return ListTile(
+      final note = caption?.call(track);
+      final tile = ListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-        leading: HomeArtwork(api: api, item: track, kind: 'track', size: 44),
+        horizontalTitleGap: compact ? 6 : null,
+        minLeadingWidth: compact ? 0 : null,
+        leading: HomeArtwork(
+            api: api, item: track, kind: 'track', size: compact ? 30 : 44),
         title: Text(
           title,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: Theme.of(context).textTheme.titleSmall,
         ),
+        isThreeLine: threeLines || note != null,
         subtitle: Text(
           [
-            '${track['artist'] ?? track['channel'] ?? ''}',
-            catalogReleaseYear(track),
-          ].where((v) => v.isNotEmpty).join(' · '),
-          maxLines: 1,
+                '${track['artist'] ?? track['channel'] ?? ''}',
+                catalogReleaseYear(track),
+              ].where((v) => v.isNotEmpty).join(' · ') +
+              (note == null ? '' : '\n$note'),
+          maxLines: note == null ? 1 : 2,
           overflow: TextOverflow.ellipsis,
         ),
         onTap: track['playable'] == false ? null : () => onPlay(index),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (seconds > 0)
+            if (seconds > 0 && !compact)
               Text(
                 '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             IconButton(
               tooltip: 'Options for $title',
+              style: compact
+                  ? IconButton.styleFrom(
+                      minimumSize: const Size.square(40),
+                      padding: EdgeInsets.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    )
+                  : null,
               icon: const Icon(Icons.more_horiz, size: 19),
               onPressed: () => onMenu(track),
             ),
           ],
         ),
       );
+      return tile;
     }
+
     if (sliver) {
-      return SliverList.builder(itemCount: tracks.length, itemBuilder: buildTrack);
+      return SliverList.builder(
+          itemCount: tracks.length, itemBuilder: buildTrack);
+    }
+    if (twoColumns) {
+      return LayoutBuilder(builder: (context, bounds) {
+        final compact = bounds.maxWidth < 520;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var i = 0; i < tracks.length; i += 2) ...[
+              Row(
+                children: [
+                  Expanded(
+                      child: buildTrack(context, i,
+                          compact: compact, threeLines: true)),
+                  SizedBox(width: compact ? 6 : 14),
+                  Expanded(
+                    child: i + 1 < tracks.length
+                        ? buildTrack(context, i + 1,
+                            compact: compact, threeLines: true)
+                        : const SizedBox.shrink(),
+                  ),
+                ],
+              ),
+              const Divider(height: 1),
+            ],
+          ],
+        );
+      });
     }
     return Column(children: [
       for (var index = 0; index < tracks.length; index++)

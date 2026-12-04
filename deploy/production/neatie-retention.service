@@ -4,6 +4,7 @@ After=neatie-backup.service
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/neatie/backup.conf
 ExecStart=/usr/bin/python3 /opt/neatie/current/deploy/production/runtime_maintenance.py
 Nice=15
 IOSchedulingClass=idle

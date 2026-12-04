@@ -558,8 +558,16 @@ class ArtistArtworkCache:
         stage, downloaded = _download_artwork_result(self.server, source_url)
         if downloaded is None:
             return ArtworkStoreResult(stage)
+        return self.store_image(token, *downloaded,
+                                cache_identity=cache_identity or canonical_artist_id)
+
+    def store_image(
+        self, token: str, data: bytes, content_type: str, *, cache_identity: str,
+    ) -> ArtworkStoreResult:
+        if (not _TOKEN_RE.fullmatch(token) or not 0 < len(data) <= 2 * 1024 * 1024
+                or not _valid_image_bytes(data, content_type)):
+            return ArtworkStoreResult("invalid_source")
         try:
-            data, content_type = downloaded
             self.client.put_object(
                 Bucket=self.bucket,
                 Key=self._key(token),
@@ -567,9 +575,7 @@ class ArtistArtworkCache:
                 ContentType=content_type,
                 CacheControl="public, max-age=2592000, immutable",
                 Metadata={
-                    "cache-identity": (
-                        cache_identity or canonical_artist_id
-                    )[:512],
+                    "cache-identity": cache_identity[:512],
                     "cached-at": str(int(time.time())),
                     "artwork-validation": "meaningful-v1",
                 },

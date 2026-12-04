@@ -10,6 +10,7 @@ import 'web_auth.dart';
 import 'account_screen.dart';
 import 'collection_search.dart';
 import 'browse_widgets.dart';
+import 'catalog_detail.dart' show AlbumSaveButton, catalogAlbumId;
 import 'home_widgets.dart' show HomeArtwork;
 import 'library_assistant.dart';
 
@@ -66,6 +67,16 @@ class _SongPlaylistPickerState extends State<_SongPlaylistPicker> {
       (playlist['tracks'] as List? ?? const []).whereType<Map>().any((track) =>
           extractTrackId(Map<String, dynamic>.from(track)) ==
           extractTrackId(widget.track));
+
+  void _finish(Map<String, dynamic> playlist, {bool alreadySaved = false}) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(alreadySaved
+          ? 'Already saved in ${playlist['name']}'
+          : 'Added to ${playlist['name']}'),
+    ));
+    Navigator.pop(context);
+  }
+
   Future<void> _save([String? id]) async {
     final owner = widget.library;
     if (_busy || !owner.active || !owner.playlistWritesEnabled) return;
@@ -87,13 +98,17 @@ class _SongPlaylistPickerState extends State<_SongPlaylistPicker> {
       }
       if (!mounted || !owner.active) return;
       final playlist = owner.playlists.where((p) => p['id'] == id).first;
-      ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Added to ${playlist['name']}')));
-      Navigator.pop(context);
-    } catch (_) {
-      if (mounted && owner.active)
-        setState(() =>
-            _error = owner.error ?? 'Could not add this song. Please retry.');
+      _finish(playlist);
+    } catch (error) {
+      if (!mounted || !owner.active) return;
+      final latest = owner.playlists.where((p) => p['id'] == id).firstOrNull;
+      if (latest != null && _contains(latest)) {
+        _finish(latest, alreadySaved: true);
+        return;
+      }
+      setState(() => _error = error is StateError
+          ? error.message.toString()
+          : (owner.error ?? 'Could not add this song. Please retry.'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -124,8 +139,7 @@ class _SongPlaylistPickerState extends State<_SongPlaylistPicker> {
                     ? const Text(
                         'Your account changed. Reopen this window to continue.')
                     : !owner.playlistWritesEnabled
-                        ? const Text(
-                            'Playlist editing is currently unavailable.')
+                        ? const Text(WebLibrary.playlistWritesOffMessage)
                         : SingleChildScrollView(
                             child: Column(
                                 mainAxisSize: MainAxisSize.min,
@@ -204,20 +218,33 @@ class _SongPlaylistPickerState extends State<_SongPlaylistPicker> {
       });
 }
 
+typedef PlaylistShortcut = ({String id, int revision, VoidCallback onBack});
+
 class LibraryScreen extends StatefulWidget {
   const LibraryScreen(
       {super.key,
       required this.library,
       required this.player,
       this.auth,
+      this.active = true,
       this.playlistShortcut,
+      this.onOpenDownloads,
+      this.savedAlbums = const [],
+      this.onOpenAlbum,
+      this.onSaveAlbum,
+      this.listeningHistory = const [],
       required this.onSignIn});
 
   final WebLibrary? library;
   final WebPlayer player;
   final WebAuth? auth;
+  final bool active;
   final VoidCallback onSignIn;
-  final ({String id, int revision})? playlistShortcut;
+  final PlaylistShortcut? playlistShortcut;
+  final List<Map<String, dynamic>> listeningHistory;
+  final VoidCallback? onOpenDownloads;
+  final List<Map<String, dynamic>> savedAlbums;
+  final ValueChanged<Map<String, dynamic>>? onOpenAlbum, onSaveAlbum;
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -230,20 +257,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
   bool _writing = false;
   int _writeGeneration = 0;
   final _playlistSearch = TextEditingController();
-  DialogRoute<void>? _songsRoute;
-
-  void _closeSongsDialog() {
-    final route = _songsRoute;
-    _songsRoute = null;
-    if (route != null)
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (route.isActive) route.navigator?.removeRoute(route);
-      });
-  }
+  final _shortcutHistory = <({
+    String? playlist, bool likes, String query, VoidCallback onBack,
+  })>[];
 
   @override
   void dispose() {
-    _closeSongsDialog();
     _playlistSearch.dispose();
     super.dispose();
   }
@@ -252,7 +271,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void didUpdateWidget(covariant LibraryScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.library, widget.library)) {
-      _closeSongsDialog();
+      _shortcutHistory.clear();
       _selectedPlaylist = null;
       _showLikes = false;
       _playlistSearch.clear();
@@ -262,10 +281,25 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
     if (widget.playlistShortcut case final shortcut?
         when shortcut != oldWidget.playlistShortcut) {
+      _shortcutHistory.add((
+        playlist: _selectedPlaylist, likes: _showLikes,
+        query: _playlistSearch.text, onBack: shortcut.onBack,
+      ));
       _selectedPlaylist = shortcut.id;
       _showLikes = false;
       _playlistSearch.clear();
     }
+  }
+
+  void _backFromCollection() {
+    final previous =
+        _shortcutHistory.isEmpty ? null : _shortcutHistory.removeLast();
+    setState(() {
+      _selectedPlaylist = previous?.playlist;
+      _showLikes = previous?.likes ?? false;
+      _playlistSearch.text = previous?.query ?? '';
+    });
+    previous?.onBack();
   }
 
   Future<bool> _write(Future<void> Function(WebLibrary repo) action,
@@ -313,76 +347,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 child: Text('Account changed. Reopen chat to continue.')),
       ),
     ));
-  }
-
-  Future<void> _addSongs(String id) async {
-    final owner = widget.library;
-    if (owner == null || !owner.playlistWritesEnabled || _songsRoute != null)
-      return;
-    final route = DialogRoute<void>(
-        context: context,
-        builder: (context) => Dialog(
-            child: ConstrainedBox(
-                constraints: BoxConstraints(
-                    maxWidth: 620,
-                    maxHeight: MediaQuery.sizeOf(context).height * .85),
-                child: Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      Row(children: [
-                        Expanded(
-                            child: Text('Add songs',
-                                style: Theme.of(context).textTheme.titleLarge)),
-                        IconButton(
-                            tooltip: 'Close song search',
-                            onPressed: () => Navigator.pop(context),
-                            icon: const Icon(Icons.close))
-                      ]),
-                      Flexible(
-                          child: SingleChildScrollView(
-                              child: AnimatedBuilder(
-                                  animation: owner,
-                                  builder: (context, _) {
-                                    final playlist = owner.playlists
-                                        .where((p) => p['id'] == id)
-                                        .firstOrNull;
-                                    if (!mounted ||
-                                        !identical(owner, widget.library) ||
-                                        playlist == null) {
-                                      return const Text(
-                                          'Close this window and reopen your playlist.');
-                                    }
-                                    final tracks =
-                                        playlist['tracks'] as List? ?? const [];
-                                    return Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          if (owner.error != null)
-                                            Text(owner.error!),
-                                          CatalogTrackSearch(
-                                              api: widget.player.api,
-                                              label:
-                                                  'Find songs to add to this playlist',
-                                              actionLabel: 'Add to playlist',
-                                              isAdded: (track) => tracks
-                                                  .whereType<Map>()
-                                                  .any((saved) =>
-                                                      extractTrackId(Map<String,
-                                                              dynamic>.from(
-                                                          saved)) ==
-                                                      extractTrackId(track)),
-                                              onAdd: (track) => _write(
-                                                  (r) => r.addTrack(id, track,
-                                                      expectedRevision:
-                                                          playlist['revision']
-                                                              as int?),
-                                                  owner: owner)),
-                                        ]);
-                                  }))),
-                    ])))));
-    _songsRoute = route;
-    await Navigator.of(context).push(route);
-    if (identical(_songsRoute, route)) _songsRoute = null;
   }
 
   Future<bool> _confirm(String title, String message) async =>
@@ -477,6 +441,42 @@ class _LibraryScreenState extends State<LibraryScreen> {
         api: widget.player.api, item: track, kind: 'track', size: 46);
   }
 
+  Widget _historyHeading() => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      const BrowseSectionHeading(title: 'Listening history'),
+      if (widget.listeningHistory.isEmpty)
+        const Text('Your recent plays will appear here.'),
+    ],
+  );
+
+  Widget _historyTrack(BuildContext context, Map<String, dynamic> track) {
+    final playedAt = track['last_played_at'] as num?;
+    final date = playedAt != null && playedAt > 0
+        ? MaterialLocalizations.of(context).formatShortDate(
+            DateTime.fromMillisecondsSinceEpoch((playedAt * 1000).round()))
+        : '';
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: _trackArtwork(track),
+      title: Text(_trackTitle(track)),
+      subtitle: Text([_trackSubtitle(track), date]
+          .where((value) => value.isNotEmpty).join(' · ')),
+      onTap: extractTrackId(track) != null && track['playable'] != false
+          ? () => unawaited(widget.player.start(track))
+          : null,
+    );
+  }
+
+  Widget _downloadsEntry() => ListTile(
+    contentPadding: EdgeInsets.zero,
+    leading: const Icon(Icons.download_for_offline_outlined),
+    title: const Text('Downloads'),
+    subtitle: const Text('Saved on this device'),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: widget.onOpenDownloads,
+  );
+
   @override
   Widget build(BuildContext context) {
     if (widget.auth?.passwordRecovery == true) {
@@ -485,10 +485,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final repo = widget.library;
     if (repo == null)
       return ListView(padding: const EdgeInsets.all(32), children: [
-        const EditorialHeading(
-            title: 'Your collection.',
-            eyebrow: 'SAVED & LOVED',
-            subtitle: 'The songs that stay with you.'),
         BrowseHero(
             title: 'Make yourself at home.',
             eyebrow: 'A SPACE FOR YOUR MUSIC',
@@ -504,6 +500,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   icon: const Icon(Icons.arrow_forward_rounded, size: 18),
                   label: const Text('Sign in'))
             ]),
+        if (widget.onOpenDownloads != null) _downloadsEntry(),
+        _historyHeading(),
+        for (final track in widget.listeningHistory) _historyTrack(context, track),
       ]);
     return AnimatedBuilder(
         animation: repo,
@@ -511,8 +510,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
           final selected = repo.playlists
               .where((p) => p['id'] == _selectedPlaylist)
               .firstOrNull;
-          if (_selectedPlaylist != null && selected == null)
+          if (_selectedPlaylist != null && selected == null) {
             _selectedPlaylist = null;
+            _shortcutHistory.clear();
+          }
           final selectedTracks = selected == null
               ? const <Map<String, dynamic>>[]
               : List<Map<String, dynamic>>.from(
@@ -537,9 +538,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
                           ? repo.likes.length
                           : selected != null
                               ? visible.length
-                              : 0),
+                              : 1 + widget.listeningHistory.length +
+                                  (widget.onOpenDownloads == null ? 0 : 1)),
                   itemBuilder: (context, row) {
                     if (row > 0) {
+                      if (!collectionOpen) {
+                        final downloads = widget.onOpenDownloads != null;
+                        if (downloads && row == 1) return _downloadsEntry();
+                        final historyRow = downloads ? row - 1 : row;
+                        return historyRow == 1 ? _historyHeading()
+                            : _historyTrack(context, widget.listeningHistory[historyRow - 2]);
+                      }
                       if (_showLikes) {
                         final i = row - 1;
                         return _trackTile(repo.likes[i], repo.likes, i,
@@ -578,14 +587,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                             Align(
                                 alignment: Alignment.centerLeft,
                                 child: TextButton.icon(
-                                    onPressed: () => setState(() {
-                                          _selectedPlaylist = null;
-                                          _showLikes = false;
-                                          _playlistSearch.clear();
-                                        }),
+                                    onPressed: _backFromCollection,
                                     icon: const Icon(Icons.arrow_back_rounded,
                                         size: 18),
-                                    label: const Text('Back to library')))
+                                    label: Text(_shortcutHistory.isEmpty
+                                        ? 'Back to library' : 'Back')))
                           else
                             _libraryHeading(repo),
                           if (!collectionOpen)
@@ -615,11 +621,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 style: TextStyle(
                                     color:
                                         Theme.of(context).colorScheme.error)),
-                          if (!repo.playlistWritesEnabled)
-                            const Padding(
-                                padding: EdgeInsets.symmetric(vertical: 8),
-                                child: Text(
-                                    'Playlist editing is currently disabled on the web.')),
                           if (!collectionOpen) ...[
                             LayoutBuilder(builder: (context, bounds) {
                               final favourites = _likedCollection(repo);
@@ -640,7 +641,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                                   padding: EdgeInsets.only(
                                                       bottom: 16),
                                                   child: Text(
-                                                      'FROM YOUR COLLECTION',
+                                                      'SAVED TRACKS',
                                                       style: NeatieDesign
                                                           .eyebrow)),
                                               for (var i = 0;
@@ -653,6 +654,25 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                             ])),
                                   ]);
                             }),
+                            if (widget.savedAlbums.isNotEmpty) ...[
+                              const BrowseSectionHeading(title: 'Saved albums'),
+                              for (final album in widget.savedAlbums)
+                                ListTile(
+                                  key: ValueKey(catalogAlbumId(album)),
+                                  leading: HomeArtwork(
+                                    api: widget.player.api, item: album,
+                                    kind: 'album', size: 44,
+                                  ),
+                                  title: Text('${album['title']}'),
+                                  subtitle: album['artist'] == null
+                                      ? null : Text('${album['artist']}'),
+                                  onTap: widget.onOpenAlbum == null
+                                      ? null : () => widget.onOpenAlbum!(album),
+                                  trailing: widget.onSaveAlbum == null
+                                      ? null : AlbumSaveButton(saved: true,
+                                          onPressed: () => widget.onSaveAlbum!(album)),
+                                ),
+                            ],
                             BrowseSectionHeading(
                                 title: 'Playlists',
                                 caption:
@@ -676,20 +696,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
                             if (repo.playlists.isEmpty)
                               const Text('No playlists yet.'),
                             LayoutBuilder(builder: (context, bounds) {
-                              final columns = bounds.maxWidth >= 900 ? 3 : 2;
-                              final width =
-                                  (bounds.maxWidth - (columns - 1) * 18) /
-                                      columns;
+                              final width = bounds.maxWidth >= 660
+                                  ? 176.0 : (bounds.maxWidth - 18) / 2;
                               return Wrap(
                                   spacing: 18,
                                   runSpacing: 24,
                                   children: [
-                                    for (final (index, playlist)
-                                        in repo.playlists.indexed)
+                                    for (final playlist in repo.playlists)
                                       SizedBox(
                                           width: width,
-                                          child: _playlistRow(playlist,
-                                              index: index)),
+                                          child: _playlistRow(playlist)),
                                   ]);
                             }),
                             if (widget.auth case final auth?) ...[
@@ -716,21 +732,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
                           if (_showLikes) ...[
                             BrowseHero(
                                 title: 'Liked songs',
+                                compact: true,
                                 eyebrow: 'YOUR FAVOURITES',
                                 metadata: _songCount(repo.likes.length),
                                 artwork: (size) => _collectionArtwork(
                                     repo.likes, size,
                                     liked: true),
                                 actions: [
-                                  FilledButton.icon(
+                                  NeatiePlayButton(
                                       onPressed: repo.likes.isEmpty
                                           ? null
                                           : () => unawaited(widget.player
                                               .startQueue(repo.likes, 0,
                                                   'Liked songs')),
-                                      icon:
-                                          const Icon(Icons.play_arrow_rounded),
-                                      label: const Text('Play all'))
+                                      label: 'Play liked songs')
                                 ]),
                             const SizedBox(height: 24),
                             if (!repo.loading && repo.likes.isEmpty)
@@ -741,6 +756,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                             BrowseHero(
                                 title:
                                     selected['name']?.toString() ?? 'Playlist',
+                                compact: true,
                                 eyebrow: 'YOUR PLAYLIST',
                                 metadata: [
                                   _songCount(selectedTracks.length),
@@ -749,27 +765,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 artwork: (size) =>
                                     _collectionArtwork(selectedTracks, size),
                                 actions: [
-                                  FilledButton.icon(
+                                  NeatiePlayButton(
                                       onPressed: selectedTracks.isEmpty
                                           ? null
                                           : () => unawaited(widget.player
                                               .startQueue(selectedTracks, 0,
                                                   '${selected['name'] ?? 'Playlist'}')),
-                                      icon:
-                                          const Icon(Icons.play_arrow_rounded),
-                                      label: const Text('Play all')),
-                                  if (repo.playlistWritesEnabled)
-                                    TextButton.icon(
-                                        onPressed: _writing
-                                            ? null
-                                            : () => unawaited(_addSongs(
-                                                selected['id'].toString())),
-                                        icon: const Icon(Icons.add),
-                                        label: const Text('Add songs')),
+                                      label: 'Play playlist'),
                                   if (repoActions(selected) case final actions?)
                                     actions,
                                 ]),
                             const SizedBox(height: 28),
+                            if (repo.playlistWritesEnabled) ...[
+                              CatalogTrackSearch(
+                                  key: ValueKey(('playlist-catalog', selected['id'])),
+                                  api: widget.player.api,
+                                  active: widget.active,
+                                  label: 'Find songs to add to this playlist',
+                                  actionLabel: 'Add to playlist',
+                                  isAdded: (track) => selectedTracks.any((saved) =>
+                                      extractTrackId(saved) == extractTrackId(track)),
+                                  onAdd: (track) => _write(
+                                      (r) => r.addTrack(
+                                          selected['id'].toString(), track,
+                                          expectedRevision: selected['revision'] as int?),
+                                      owner: repo)),
+                              const SizedBox(height: 16),
+                            ],
                             CollectionSearchField(
                                 controller: _playlistSearch,
                                 label: 'Search this playlist',
@@ -809,32 +831,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
         size: size);
   }
 
-  Widget _libraryHeading(WebLibrary repo) =>
-      LayoutBuilder(builder: (context, bounds) {
-        final narrow = bounds.maxWidth < 640;
-        return Padding(
-            padding: const EdgeInsets.only(top: 26, bottom: 32),
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                const Text('NEATIE / LIBRARY', style: NeatieDesign.eyebrow),
-                const Spacer(),
-                IconButton(
-                    tooltip: 'Refresh library',
-                    onPressed:
-                        repo.loading ? null : () => unawaited(repo.refresh()),
-                    icon: const Icon(Icons.refresh_rounded, size: 20))
-              ]),
-              const SizedBox(height: 16),
-              Text('Your collection.',
-                  style: NeatieDesign.display(narrow ? 48 : 76)),
-              const SizedBox(height: 18),
-              Text(
-                  '${repo.likes.length} liked songs  /  ${repo.playlists.length} playlists',
-                  style:
-                      const TextStyle(fontSize: 12, color: NeatieDesign.muted)),
-            ]));
-      });
+  Widget _libraryHeading(WebLibrary repo) => Row(children: [
+    Text('Library', style: NeatieDesign.display(32)),
+    const Spacer(),
+    IconButton(
+      tooltip: 'Refresh library',
+      onPressed: repo.loading ? null : () => unawaited(repo.refresh()),
+      icon: const Icon(Icons.refresh_rounded, size: 20),
+    ),
+  ]);
 
   Widget _likedCollection(WebLibrary repo) => ArtworkSurface(
       artwork: repo.likes.isEmpty
@@ -887,12 +892,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
             playlist['tracks'] as List? ?? const []));
       });
 
-  Widget _playlistRow(Map<String, dynamic> playlist, {required int index}) =>
+  Widget _playlistRow(Map<String, dynamic> playlist) =>
       ArtworkSurface(
-          artwork: (size) => _collectionArtwork(
-              List<Map<String, dynamic>>.from(
-                  playlist['tracks'] as List? ?? const []),
-              size),
           child: Material(
               color: Colors.transparent,
               borderRadius: BorderRadius.circular(4),
@@ -915,13 +916,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                             playlist['tracks'] as List? ??
                                                 const []),
                                         bounds.maxWidth)),
-                                const SizedBox(height: 20),
-                                Text(
-                                    'COLLECTION / ${(index + 1).toString().padLeft(2, '0')}',
-                                    style: const TextStyle(
-                                        fontSize: 8,
-                                        color: BrowsePalette.muted,
-                                        letterSpacing: 1.8)),
                                 const SizedBox(height: 10),
                                 Text(
                                     playlist['name']?.toString() ??

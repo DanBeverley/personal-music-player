@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 from .adapters import row_to_storage_payload
 from .config import (
     ARTIFACT_VERSION,
+    OPTIONAL_DISCOVERY_ROW_KINDS,
     POPULAR_RADIO_CARD_MIN_TRACKS,
     ROW_ORDER,
     ROW_RECIPES,
@@ -30,6 +31,8 @@ ARTIFACT_FATAL_REASONS = {
 OPTIONAL_COMPLETE_ROWS = {
     "featured_new_albums",
     "recommended_albums",
+    "made_for_you",
+    "recommended_artists",
     "popular_radio",
 }
 
@@ -132,13 +135,15 @@ def row_contract_report(
     rows: List[DiscoveryRow],
     taste: TasteProfile,
     home_tab_diagnostics: Dict[str, Any],
+    first_feed: bool = False,
 ) -> Dict[str, Any]:
     row_ids = [row.kind for row in rows or []]
     row_counts = {row.kind: len(row.items or []) for row in rows or []}
     applicable_rows = _applicable_row_kinds(taste, rows)
+    mix_minimum = 1 if first_feed else ROW_RECIPES["made_for_you"].min_items
     contracts: Dict[str, bool] = {
         "min_rows": all(kind in row_ids for kind in applicable_rows),
-        "made_for_you": row_counts.get("made_for_you", 0) >= ROW_RECIPES["made_for_you"].min_items,
+        "made_for_you": "made_for_you" not in row_counts or row_counts["made_for_you"] >= mix_minimum,
         "album_feature": all(
             row_counts.get(kind, 0) == 0
             or row_counts.get(kind, 0) >= ROW_RECIPES[kind].min_items
@@ -157,7 +162,7 @@ def row_contract_report(
         "quiet_picks": row_counts.get("quiet_picks", 0) >= 20,
         "not_two_row_feed": not (row_ids == ["last_played", "frequently_listened"] or len(row_ids) <= 2),
         "complete_home_rows": all(
-            row_counts.get(kind, 0) >= ROW_RECIPES[kind].min_items
+            row_counts.get(kind, 0) >= (mix_minimum if kind == "made_for_you" else ROW_RECIPES[kind].min_items)
             for kind in applicable_rows
         ),
     }
@@ -202,7 +207,7 @@ def _artifact_from_dict(payload: Dict[str, Any] | None) -> DiscoveryArtifact | N
     if str(payload.get("artifact_version") or "") != ARTIFACT_VERSION:
         return None
     rows: List[DiscoveryRow] = []
-    for row in payload.get("rows") or []:
+    for row in [*(payload.get("rows") or []), *(payload.get("optional_discovery_rows") or [])]:
         if not isinstance(row, dict):
             continue
         rows.append(
@@ -244,6 +249,10 @@ def _artifact_from_dict(payload: Dict[str, Any] | None) -> DiscoveryArtifact | N
 def artifact_to_dict(artifact: DiscoveryArtifact) -> Dict[str, Any]:
     diagnostics = dict(artifact.diagnostics or {})
     diagnostics.pop("home_tab_lanes", None)
+    base_rows, optional_rows = [], []
+    for row in artifact.rows:
+        destination = optional_rows if row.kind in OPTIONAL_DISCOVERY_ROW_KINDS else base_rows
+        destination.append(row_to_storage_payload(row))
     return {
         "artifact_version": ARTIFACT_VERSION,
         "session_id": artifact.session_id,
@@ -251,7 +260,8 @@ def artifact_to_dict(artifact: DiscoveryArtifact) -> Dict[str, Any]:
         "profile_key": artifact.profile_key,
         "generated_at": artifact.generated_at,
         "expires_at": artifact.expires_at,
-        "rows": [row_to_storage_payload(row) for row in artifact.rows],
+        "rows": base_rows,
+        **({"optional_discovery_rows": optional_rows} if optional_rows else {}),
         "diagnostics": diagnostics,
         "candidate_pool_counts": dict(artifact.candidate_pool_counts or {}),
         "provider_timings_ms": dict(artifact.provider_timings_ms or {}),
@@ -269,11 +279,13 @@ def evaluate_quality(
     rows: List[DiscoveryRow],
     taste: TasteProfile,
     home_tab_diagnostics: Dict[str, Any],
+    first_feed: bool = False,
 ) -> tuple[bool, List[str], str]:
     contract_report = row_contract_report(
         rows=rows,
         taste=taste,
         home_tab_diagnostics=home_tab_diagnostics,
+        first_feed=first_feed,
     )
     row_ids = [row.kind for row in rows or []]
     row_counts = {row.kind: len(row.items or []) for row in rows or []}
@@ -283,8 +295,6 @@ def evaluate_quality(
         reasons.append("below_min_accepted_rows")
     if not contracts.get("complete_home_rows"):
         reasons.append("missing_required_rows")
-    if not contracts.get("made_for_you"):
-        reasons.append("missing_made_for_you")
     if "popular_radio" in row_ids:
         radio_row = next((row for row in rows if row.kind == "popular_radio"), None)
         if radio_row is None or len(radio_row.items or []) < 8:

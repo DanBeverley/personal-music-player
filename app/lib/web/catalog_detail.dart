@@ -12,6 +12,28 @@ import 'home_widgets.dart' show ArtworkFlight;
 import 'browse_widgets.dart';
 import '../logic/track_metadata.dart';
 
+String catalogAlbumId(Map<String, dynamic> album) {
+  final id = '${album['browseId'] ?? album['browse_id'] ?? album['album_id'] ?? album['id'] ?? ''}'.trim();
+  return id.startsWith('ytmusic:album:') ? id.substring('ytmusic:album:'.length) : id;
+}
+
+class AlbumSaveButton extends StatelessWidget {
+  const AlbumSaveButton({
+    super.key, required this.saved, required this.onPressed,
+  });
+
+  final bool saved;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: saved ? 'Remove album from library' : 'Save album to library',
+    onPressed: onPressed,
+    color: saved ? NeatieDesign.accent : NeatieDesign.muted,
+    icon: Icon(saved ? Icons.favorite_rounded : Icons.favorite_border_rounded),
+  );
+}
+
 class CatalogDetail extends StatefulWidget {
   const CatalogDetail({
     super.key,
@@ -25,6 +47,9 @@ class CatalogDetail extends StatefulWidget {
     required this.onBack,
     this.isLiked,
     this.onTrackOptions,
+    this.onAddToPlaylist,
+    this.isAlbumSaved,
+    this.onSaveAlbum,
     this.initialItem,
     this.artworkOrigin,
     this.following = false,
@@ -45,6 +70,9 @@ class CatalogDetail extends StatefulWidget {
   final VoidCallback onBack;
   final bool Function(Map<String, dynamic>)? isLiked;
   final ValueChanged<Map<String, dynamic>>? onTrackOptions;
+  final Future<void> Function(Map<String, dynamic>)? onAddToPlaylist;
+  final bool Function(Map<String, dynamic>)? isAlbumSaved;
+  final ValueChanged<Map<String, dynamic>>? onSaveAlbum;
   final bool following;
   final ValueChanged<Map<String, dynamic>>? onFollow;
 
@@ -58,11 +86,13 @@ class _CatalogDetailState extends State<CatalogDetail> {
   List<Map<String, dynamic>> _albums = const [];
   final _songReleases = <String, Map<String, dynamic>>{};
   final _songCounts = <String, dynamic>{};
-  String _releaseFilter = 'popular';
+  String _releaseFilter = 'albums';
   Object? _error;
   var _loading = true;
   var _requestVersion = 0;
   var _checkingArtistTracks = false;
+  final _worksNavigator = GlobalKey<NavigatorState>();
+  final _worksActions = ValueNotifier(0);
 
   bool get _isArtist => widget.kind.toLowerCase() == 'artist';
 
@@ -75,7 +105,14 @@ class _CatalogDetailState extends State<CatalogDetail> {
   @override
   void dispose() {
     _requestVersion++;
+    _worksActions.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(CatalogDetail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _worksActions.value++;
   }
 
   Future<void> _load() async {
@@ -253,7 +290,11 @@ class _CatalogDetailState extends State<CatalogDetail> {
 
   Future<void> _playArtistTrack(Map<String, dynamic> track) =>
       widget.player.startArtistQueue(track, _tracks, _title,
+          artistContext: _artistQueueContext,
           loadSongs: () => widget.api.artistWorks(widget.id, 'songs'));
+
+  QueueArtist get _artistQueueContext => (id: widget.id, name: _title,
+      providerId: _text(_detail?['provider_artist_id']));
 
   Future<void> _showArtistWorks(String title, List<String> sections,
       {String collectionId = ''}) {
@@ -263,13 +304,15 @@ class _CatalogDetailState extends State<CatalogDetail> {
     final tracks =
         const {'songs', 'radio', 'featuring'}.contains(sections.first);
     return showDialog<void>(
-      context: context,
+      context: _worksNavigator.currentContext!,
+      useRootNavigator: false,
       builder: (context) => Dialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
         child: SizedBox(
           width: 760,
           height: MediaQuery.sizeOf(context).height * .8,
           child: Padding(
-            padding: const EdgeInsets.all(20),
+            padding: EdgeInsets.all(MediaQuery.sizeOf(context).width < 600 ? 12 : 20),
             child: Column(children: [
               Row(children: [
                 Expanded(child: Text(title, style: NeatieDesign.display(28))),
@@ -299,35 +342,59 @@ class _CatalogDetailState extends State<CatalogDetail> {
                     itemCount: items.length,
                     itemBuilder: (_, index) {
                       final item = items[index];
-                      return ListTile(
-                        leading: _Cover(
-                            urls: widget.api.api
-                                .artworkUrls(item, tracks ? 'track' : 'album'),
-                            size: 42),
-                        title: Text(_text(item['title'] ?? item['name'])),
-                        subtitle: Text([
-                          _text(item['artist'] ?? item['channel']),
-                          tracks ? _songMetadata(item) : catalogReleaseDate(item),
-                        ].where((text) => text.isNotEmpty).join(' · ')),
-                        trailing: Icon(
-                            tracks ? Icons.play_arrow : Icons.chevron_right),
-                        onTap: () {
-                          if (!mounted || scope != widget.api.api.userScopeId)
-                            return;
+                      final itemTitle = _text(item['title'] ?? item['name']);
+                      final artist = _text(item['artist'] ?? item['channel']);
+                      final metadata = tracks ? _songMetadata(item) : '';
+                      final cover = _Cover(
+                        urls: widget.api.api
+                            .artworkUrls(item, tracks ? 'track' : 'album'),
+                        size: 42,
+                      );
+                      void select() {
+                        if (!mounted || scope != widget.api.api.userScopeId) return;
+                        if (tracks) {
                           Navigator.pop(context);
-                          if (tracks) {
-                            if (sections.first == 'songs') {
-                              unawaited(widget.player
-                                  .startArtistQueue(item, items, _title));
-                            } else {
-                              unawaited(widget.player
-                                  .startQueue(items, index, title));
-                            }
+                          if (sections.first == 'songs') {
+                            unawaited(widget.player.startArtistQueue(
+                                item, items, _title, artistContext: _artistQueueContext));
                           } else {
-                            widget.onOpen('album', _text(item['id']),
-                                _text(item['title']));
+                            unawaited(widget.player.startQueue(items, index, title));
                           }
-                        },
+                        } else {
+                          widget.onOpen('album', catalogAlbumId(item), itemTitle);
+                        }
+                      }
+                      return ListenableBuilder(
+                        listenable: _worksActions,
+                        builder: (_, __) => tracks
+                            ? BrowseTrackRow(
+                                title: itemTitle,
+                                artist: artist,
+                                artwork: cover,
+                                duration: _duration(item),
+                                albumTitle: metadata,
+                                album: metadata.isEmpty ? null : Text(
+                                  metadata, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11, color: NeatieDesign.muted),
+                                ),
+                                onTap: select,
+                                actions: _songActions(item, itemTitle, add: true),
+                              )
+                            : ListTile(
+                                leading: cover,
+                                title: Text(itemTitle),
+                                subtitle: Text([
+                                  artist, catalogReleaseDate(item),
+                                ].where((text) => text.isNotEmpty).join(' · ')),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (_albumSave(item) case final button?) button,
+                                    const Icon(Icons.chevron_right),
+                                  ],
+                                ),
+                                onTap: select,
+                              ),
                       );
                     },
                   );
@@ -339,16 +406,6 @@ class _CatalogDetailState extends State<CatalogDetail> {
       ),
     );
   }
-
-  Widget _releaseStrip(List<Map<String, dynamic>> releases) => SizedBox(
-        height: 258,
-        child: ListView.separated(
-          scrollDirection: Axis.horizontal,
-          itemCount: releases.length,
-          separatorBuilder: (_, __) => const SizedBox(width: 20),
-          itemBuilder: (_, index) => _albumCard(releases[index]),
-        ),
-      );
 
   String _duration(Map<String, dynamic> track) {
     final seconds = trackDurationSeconds(track);
@@ -374,6 +431,20 @@ class _CatalogDetailState extends State<CatalogDetail> {
 
   @override
   Widget build(BuildContext context) {
+    final page = _buildPage();
+    if (!_isArtist) return page;
+    return NavigatorPopHandler<void>(
+      enabled: widget.active,
+      onPopWithResult: (_) => _worksNavigator.currentState?.pop(),
+      child: Navigator(
+        key: _worksNavigator,
+        pages: [MaterialPage<void>(key: const ValueKey('artist'), child: page)],
+        onDidRemovePage: (_) {},
+      ),
+    );
+  }
+
+  Widget _buildPage() {
     final body = _loading || (_error != null && widget.initialItem != null)
         ? ListView(
             padding: const EdgeInsets.all(20),
@@ -432,23 +503,30 @@ class _CatalogDetailState extends State<CatalogDetail> {
     final featuring = _items('featuring');
     final appearances = _items('appears_on');
     final sections = _detail?['work_sections'] as Map? ?? const {};
-    final releases = switch (_releaseFilter) {
+    final releaseTabs = {
+      if (_albums.isNotEmpty || sections.containsKey('albums')) 'albums': 'Albums',
+      if (singles.isNotEmpty || sections.containsKey('singles')) 'singles': 'Singles & EPs',
+      if (appearances.isNotEmpty) 'appears_on': 'Appears on',
+    };
+    final selectedReleaseTab = releaseTabs.containsKey(_releaseFilter)
+        ? _releaseFilter
+        : releaseTabs.keys.firstOrNull;
+    final releases = switch (selectedReleaseTab) {
       'albums' => _albums,
       'singles' => singles,
-      _ => [..._albums, ...singles].take(12).toList(),
+      'appears_on' => appearances,
+      _ => const <Map<String, dynamic>>[],
     };
-    final releaseSections = [
-      if (_releaseFilter != 'singles' &&
-          (_albums.isNotEmpty || sections.containsKey('albums')))
-        'albums',
-      if (_releaseFilter != 'albums' &&
-          (singles.isNotEmpty || sections.containsKey('singles')))
-        'singles',
-    ];
+    final canOpenReleaseCatalog = selectedReleaseTab != null &&
+        selectedReleaseTab != 'appears_on' &&
+        sections.containsKey(selectedReleaseTab);
+    final policy = widget.api.api.preparationPolicy();
     return ArtworkWarmup(
-        enabled: widget.active && !widget.player.busy,
+        enabled: widget.active && !widget.player.busy &&
+            policy != PreparationPolicy.dataSaver,
         items: [
-          for (final track in tracks.take(24))
+          for (final track in tracks.take(
+              policy == PreparationPolicy.balanced ? 24 : 6))
             (urls: widget.api.api.artworkUrls(track, 'track'), size: 48.0)
         ],
         child: CustomScrollView(
@@ -470,15 +548,20 @@ class _CatalogDetailState extends State<CatalogDetail> {
                     thumbnail: _artwork,
                     metadata: _metadata,
                     actions: [
-                      FilledButton.icon(
+                      NeatiePlayButton(
                           onPressed: tracks.isNotEmpty
                               ? () => unawaited(_isArtist
                                   ? _playArtistTrack(tracks.first)
                                   : _playAlbum(0))
                               : null,
-                          icon: const Icon(Icons.play_arrow_rounded, size: 23),
-                          label: Text(
-                              _isArtist ? 'Start listening' : 'Play album')),
+                          label: _isArtist ? 'Start listening to $_title' : 'Play album'),
+                      if (!_isArtist)
+                        if (_albumSave({
+                            'id': widget.id,
+                            'title': _title,
+                            'artist': _artist,
+                            if (_artwork.isNotEmpty) 'thumbnail': _artwork.first,
+                        }) case final button?) button,
                       if (_isArtist && widget.onFollow != null)
                         OutlinedButton(
                           onPressed: () => widget.onFollow!({
@@ -496,9 +579,7 @@ class _CatalogDetailState extends State<CatalogDetail> {
                       SliverToBoxAdapter(
                           child: BrowseSectionHeading(
                               title: _isArtist ? 'Top songs' : 'Tracks',
-                              caption: _isArtist
-                                  ? 'A place to begin.'
-                                  : 'The album, in sequence.',
+                              caption: _isArtist ? null : 'The album, in sequence.',
                               action: _isArtist &&
                                       (sections.containsKey('songs') ||
                                           tracks.isEmpty)
@@ -523,7 +604,10 @@ class _CatalogDetailState extends State<CatalogDetail> {
                                 _trackTile(tracks[index], index)),
                     ]);
                     final notes = SliverToBoxAdapter(child: _linerNotes());
-                    return bounds.crossAxisExtent < 1000
+                    final sideNotes = !_isArtist ||
+                        _biography.isNotEmpty || _items('related_artists').isNotEmpty;
+                    if (!sideNotes) return sequence;
+                    return bounds.crossAxisExtent < (_isArtist ? 700 : 1000)
                         ? SliverMainAxisGroup(slivers: [sequence, notes])
                         : SliverCrossAxisGroup(slivers: [
                             SliverCrossAxisExpanded(flex: 7, sliver: sequence),
@@ -534,37 +618,46 @@ class _CatalogDetailState extends State<CatalogDetail> {
                             SliverCrossAxisExpanded(flex: 3, sliver: notes),
                           ]);
                   }),
-                  if (_isArtist &&
-                      (_albums.isNotEmpty ||
-                          singles.isNotEmpty ||
-                          sections.containsKey('albums') ||
-                          sections.containsKey('singles'))) ...[
+                  if (_isArtist && releaseTabs.isNotEmpty) ...[
                     SliverToBoxAdapter(
                         child: BrowseSectionHeading(
                             title: 'Discography',
-                            action: releaseSections.isEmpty
+                            action: !canOpenReleaseCatalog
                                 ? null
                                 : TextButton(
                                     onPressed: () => _showArtistWorks(
-                                        'Discography', releaseSections),
+                                        releaseTabs[selectedReleaseTab]!,
+                                        [selectedReleaseTab!]),
                                     child: const Text('Show all'),
                                   ))),
                     SliverToBoxAdapter(
-                      child: Wrap(spacing: 8, children: [
-                        for (final option in const {
-                          'popular': 'Popular releases',
-                          'albums': 'Albums',
-                          'singles': 'Singles and EPs',
-                        }.entries)
+                      child: Wrap(spacing: 8, runSpacing: 4, children: [
+                        for (final option in releaseTabs.entries)
                           ChoiceChip(
                               label: Text(option.value),
-                              selected: _releaseFilter == option.key,
+                              selected: selectedReleaseTab == option.key,
                               onSelected: (_) =>
                                   setState(() => _releaseFilter = option.key)),
                       ]),
                     ),
-                    if (releases.isNotEmpty)
-                      SliverToBoxAdapter(child: _releaseStrip(releases)),
+                    if (releases.isNotEmpty) ...[
+                      const SliverToBoxAdapter(child: SizedBox(height: 12)),
+                      SliverLayoutBuilder(builder: (context, bounds) {
+                        final width = bounds.crossAxisExtent;
+                        final columns = (width / 180).floor().clamp(2, 6);
+                        final cover = (width - (columns - 1) * 14) / columns;
+                        final text = MediaQuery.textScalerOf(context);
+                        final caption = (text.scale(13) * 2 + text.scale(11)) * 1.25;
+                        return SliverGrid.builder(
+                          itemCount: releases.length,
+                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: columns, crossAxisSpacing: 14,
+                            mainAxisSpacing: 12, mainAxisExtent: cover + caption + 18,
+                          ),
+                          itemBuilder: (_, index) => _albumCard(releases[index], cover),
+                        );
+                      }),
+                    ],
                   ],
                   if (_isArtist &&
                       (featuring.isNotEmpty ||
@@ -588,11 +681,6 @@ class _CatalogDetailState extends State<CatalogDetail> {
                                 _text(item['title']), ['featuring'],
                                 collectionId: _text(item['id']))),
                     ])),
-                  ],
-                  if (_isArtist && appearances.isNotEmpty) ...[
-                    const SliverToBoxAdapter(
-                        child: BrowseSectionHeading(title: 'Appears on')),
-                    SliverToBoxAdapter(child: _releaseStrip(appearances)),
                   ],
                 ]))
           ],
@@ -620,23 +708,14 @@ class _CatalogDetailState extends State<CatalogDetail> {
             if (_text(_detail?['label']).isNotEmpty)
               BrowseFact(label: 'Label', value: _text(_detail?['label'])),
           ],
-          if (_isArtist && _biography.isNotEmpty)
-            ExpansionTile(
-                shape: const Border(),
-                collapsedShape: const Border(),
-                tilePadding: EdgeInsets.zero,
-                title: Text('About', style: NeatieDesign.display(28)),
-                subtitle: const Text('The story behind the sound.',
-                    style: TextStyle(fontSize: 12, color: NeatieDesign.muted)),
-                childrenPadding: const EdgeInsets.only(top: 16, bottom: 24),
-                expandedAlignment: Alignment.centerLeft,
-                children: [
-                  SelectableText(_biography,
-                      style: const TextStyle(
-                          fontSize: 13, height: 1.9, color: NeatieDesign.muted))
-                ]),
+          if (_isArtist && _biography.isNotEmpty) ...[
+            Text('About', style: NeatieDesign.display(23)),
+            const SizedBox(height: 12),
+            SelectableText(_biography, style: const TextStyle(
+                fontSize: 14, height: 1.65, color: NeatieDesign.muted)),
+          ],
           if (_isArtist && related.isNotEmpty) ...[
-            const BrowseSectionHeading(title: 'In good company'),
+            const BrowseSectionHeading(title: 'Similar artists'),
             for (final raw in related.take(6))
               Builder(builder: (context) {
                 final item = Map<String, dynamic>.from(raw),
@@ -661,14 +740,14 @@ class _CatalogDetailState extends State<CatalogDetail> {
         ]));
   }
 
-  Widget _albumCard(Map<String, dynamic> album) {
-    final id = _text(album['id'] ?? album['browseId'] ?? album['album_id']);
+  Widget _albumCard(Map<String, dynamic> album, double width) {
+    final id = catalogAlbumId(album);
     final title = _text(album['title'] ?? album['name']);
     final artist = _text(
       album['artist'] ?? album['author'] ?? album['channel'],
     );
     return SizedBox(
-        width: 184,
+        width: width,
         child: Material(
             color: Colors.transparent,
             child: InkWell(
@@ -680,15 +759,28 @@ class _CatalogDetailState extends State<CatalogDetail> {
                     child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          _Cover(
-                              urls: widget.api.api.artworkUrls(album, 'album'),
-                              size: 172),
-                          const SizedBox(height: 14),
+                          Stack(children: [
+                            _Cover(
+                                urls: widget.api.api.artworkUrls(album, 'album'),
+                                size: width - 12),
+                            if (_albumSave(album) case final button?)
+                              Positioned(
+                                right: 5,
+                                bottom: 5,
+                                child: Material(
+                                  color: NeatieDesign.background,
+                                  shape: const CircleBorder(),
+                                  child: button,
+                                ),
+                              ),
+                          ]),
+                          const SizedBox(height: 8),
                           Text(title.isEmpty ? 'Untitled album' : title,
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                   fontSize: 13,
+                                  height: 1.25,
                                   fontWeight: FontWeight.w600,
                                   color: NeatieDesign.ink)),
                           const SizedBox(height: 4),
@@ -699,7 +791,7 @@ class _CatalogDetailState extends State<CatalogDetail> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                  fontSize: 11, color: NeatieDesign.muted)),
+                                  fontSize: 11, height: 1.25, color: NeatieDesign.muted)),
                         ])))));
   }
 
@@ -722,7 +814,22 @@ class _CatalogDetailState extends State<CatalogDetail> {
         urls: widget.api.api.artworkUrls(track, 'track'),
         size: 48,
       ),
-      actions: [
+      actions: _songActions(track, title),
+      onTap: () =>
+          unawaited(_isArtist ? _playArtistTrack(track) : _playAlbum(index)),
+    );
+  }
+
+  Widget? _albumSave(Map<String, dynamic> album) {
+    if (widget.onSaveAlbum == null || catalogAlbumId(album).isEmpty) return null;
+    return AlbumSaveButton(
+      saved: widget.isAlbumSaved?.call(album) == true,
+      onPressed: () => widget.onSaveAlbum!(album),
+    );
+  }
+
+  List<Widget> _songActions(Map<String, dynamic> track, String title,
+      {bool add = false}) => [
         IconButton(
           tooltip:
               '${widget.isLiked?.call(track) == true ? 'Unlike' : 'Like'} $title',
@@ -733,17 +840,19 @@ class _CatalogDetailState extends State<CatalogDetail> {
           ),
           onPressed: () => unawaited(widget.onLike(track)),
         ),
+        if (add && widget.onAddToPlaylist != null)
+          IconButton(
+            tooltip: 'Add $title to playlist',
+            icon: const Icon(Icons.playlist_add_rounded),
+            onPressed: () => unawaited(widget.onAddToPlaylist!(track)),
+          ),
         if (widget.onTrackOptions != null)
           IconButton(
             tooltip: 'Options for $title',
             icon: const Icon(Icons.more_horiz),
             onPressed: () => widget.onTrackOptions!(track),
           ),
-      ],
-      onTap: () =>
-          unawaited(_isArtist ? _playArtistTrack(track) : _playAlbum(index)),
-    );
-  }
+      ];
 }
 
 class _Header extends StatelessWidget {
@@ -766,10 +875,79 @@ class _Header extends StatelessWidget {
   final List<Widget> actions;
 
   @override
-  Widget build(BuildContext context) => BrowseHero(
+  Widget build(BuildContext context) {
+    if (isArtist) {
+      return LayoutBuilder(builder: (context, constraints) {
+        final compact = constraints.maxWidth < 580;
+        final portrait = (constraints.maxWidth * (compact ? .32 : .3))
+            .clamp(83.0, 244.0).toDouble();
+        final inset = compact ? 14.0 : 26.0;
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border.all(color: NeatieDesign.line),
+            borderRadius: BorderRadius.circular(16),
+            gradient: LinearGradient(
+              colors: [
+                NeatieDesign.surface,
+                Color.alphaBlend(NeatieDesign.accent.withValues(alpha: .10),
+                    NeatieDesign.surface),
+              ],
+            ),
+          ),
+          child: Padding(
+            padding: EdgeInsets.all(inset),
+            child: Row(children: [
+              Expanded(child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Artist', style: TextStyle(
+                      color: NeatieDesign.accent, fontSize: 12,
+                      fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 7),
+                  Text(title, style: NeatieDesign.display(compact ? 32 : 54),
+                      maxLines: 3, overflow: TextOverflow.ellipsis),
+                  if (metadata.isNotEmpty) ...[
+                    const SizedBox(height: 7),
+                    Text(metadata, style: const TextStyle(
+                        color: NeatieDesign.muted, fontSize: 12)),
+                  ],
+                  if (actions.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Wrap(spacing: 8, runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: actions),
+                  ],
+                ],
+              )),
+              SizedBox(width: inset),
+              ArtworkFlight(
+                origin: origin,
+                urls: thumbnail,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: NeatieDesign.background,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: ArtworkImage(
+                      key: const ValueKey('artist-profile-portrait'),
+                      urls: thumbnail, width: portrait, height: portrait,
+                      fit: BoxFit.contain,
+                      placeholder: EditorialPlaceholder(label: title, artist: true),
+                    ),
+                  ),
+                ),
+              ),
+            ]),
+          ),
+        );
+      });
+    }
+    return BrowseHero(
         title: title,
-        eyebrow: isArtist ? 'ARTIST' : 'ALBUM',
-        artist: isArtist,
+        eyebrow: 'ALBUM',
         metadata: metadata,
         actions: actions,
         subtitle: artist.isEmpty || artist == title
@@ -785,11 +963,12 @@ class _Header extends StatelessWidget {
               urls: thumbnail,
               width: size,
               height: size,
-              placeholder: EditorialPlaceholder(label: title, artist: isArtist),
+              placeholder: EditorialPlaceholder(label: title, artist: false),
             ),
           ),
         ),
       );
+  }
 }
 
 class _Cover extends StatelessWidget {

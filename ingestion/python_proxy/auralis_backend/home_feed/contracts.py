@@ -9,6 +9,8 @@ import re
 import time
 import unicodedata
 
+from ..discovery.config import ADAPTIVE_HOME_ROW_KINDS, HOME_CHART_ROW_MIN_TRACKS
+
 
 QUEUE_TARGET_DEPTH = 2
 CANDIDATE_SNAPSHOT_TTL_SECONDS = 8 * 60 * 60
@@ -182,7 +184,7 @@ HOME_ROW_CONTRACTS: tuple[RowContract, ...] = (
     ),
     RowContract("last_played", RowRequirement.EARNED, 8, 8, 16),
     RowContract("frequently_listened", RowRequirement.EARNED, 8, 8, 16),
-    RowContract("made_for_you", RowRequirement.CORE, 5, 8, 12),
+    RowContract("made_for_you", RowRequirement.INDEPENDENT, 1, 4, 12),
     RowContract("because_you_played", RowRequirement.EARNED, 12, 12, 48),
     RowContract(
         "popular_radio",
@@ -202,8 +204,11 @@ HOME_ROW_CONTRACTS: tuple[RowContract, ...] = (
         allow_reuse=True,
         max_reuse_age_seconds=24 * 60 * 60,
     ),
-    RowContract("recommended_artists", RowRequirement.CORE, 10, 10, 48),
+    RowContract("recommended_artists", RowRequirement.INDEPENDENT, 1, 16, 48),
     RowContract("quiet_picks", RowRequirement.CORE, 20, 20, 200),
+    *(RowContract(kind, RowRequirement.INDEPENDENT, minimum, 12, 24)
+      for kind, minimum in HOME_CHART_ROW_MIN_TRACKS.items()),
+    *(RowContract(kind, RowRequirement.INDEPENDENT, 1, 1, 2) for kind in ADAPTIVE_HOME_ROW_KINDS),
 )
 POPULAR_RADIO_CONTRACT = PopularRadioContract()
 HOME_ROW_ORDER = tuple(contract.kind for contract in HOME_ROW_CONTRACTS)
@@ -222,6 +227,7 @@ def evaluate_feed_contract(
     *,
     earned_row_kinds: Iterable[str] = (),
     reused_row_ages_seconds: Mapping[str, float] | None = None,
+    first_feed: bool = False,
 ) -> ContractReport:
     """Evaluate the one final feed-level row contract.
 
@@ -270,8 +276,9 @@ def evaluate_feed_contract(
             continue
         items = row.get("items")
         count = len(items) if isinstance(items, list) else 0
-        if count < contract.min_items:
-            violations.append(f"row_below_min:{contract.kind}:{count}/{contract.min_items}")
+        minimum = 1 if first_feed and contract.kind == "made_for_you" else contract.min_items
+        if count < minimum:
+            violations.append(f"row_below_min:{contract.kind}:{count}/{minimum}")
         if count > contract.max_items:
             violations.append(f"row_above_max:{contract.kind}:{count}/{contract.max_items}")
         if contract.kind in reuse_ages:

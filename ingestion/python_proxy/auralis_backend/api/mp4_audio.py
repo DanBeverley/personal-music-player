@@ -8,10 +8,246 @@ from __future__ import annotations
 
 import os
 import struct
+from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 
 _CONTAINERS = {b'moov', b'trak', b'mdia', b'minf', b'stbl'}
 _MAX_INDEX = 8 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class IndexedAacWindow:
+    header: bytes
+    # Each range belongs to the correspondingly ordered, pinned input object.
+    ranges: tuple[tuple[int, int], ...]
+    boundaries: tuple[float, ...]
+
+
+def _indexed_media(prefix: bytes, size: int):
+    """Read the fast-start index without fetching any encoded AAC samples."""
+    offset, ftyp, moov = 0, None, None
+    while offset + 8 <= len(prefix):
+        length, kind = struct.unpack_from('>I4s', prefix, offset)
+        if length < 8 or offset + length > size:
+            raise ValueError('Invalid cached MP4 extent')
+        if kind == b'mdat':
+            if not ftyp or not moov or offset + length != size:
+                raise ValueError('Expected a fast-start MP4 with one media body')
+            return ftyp, moov, offset + 8, length - 8
+        if offset + length > len(prefix):
+            break
+        if kind == b'ftyp' and ftyp is None:
+            ftyp = prefix[offset:offset + length]
+        elif kind == b'moov' and moov is None:
+            moov = prefix[offset + 8:offset + length]
+        elif kind != b'free':
+            raise ValueError('Unsupported cached MP4 layout')
+        offset += length
+    raise ValueError('Cached MP4 index does not fit in the prefix')
+
+
+def _audio_specific_config(description: bytes) -> bytes:
+    """Extract the decoder config, independent of a recording's bitrate."""
+    if description[:8] != b'\0\0\0\0\0\0\0\1':
+        raise ValueError('Expected one MP4 sample entry')
+    (kind, entry), = _atoms(description[8:])
+    if kind != b'mp4a' or len(entry) < 28 or entry[8:10] != b'\0\0':
+        raise ValueError('Expected an AAC audio sample entry')
+    descriptors = [body for kind, body in _atoms(entry[28:]) if kind == b'esds']
+    if len(descriptors) != 1:
+        raise ValueError('Expected one AAC descriptor')
+
+    def descriptor(data, tag):
+        if len(data) < 2 or data[0] != tag:
+            raise ValueError('Missing AAC descriptor')
+        length = 0
+        for i in range(1, min(len(data), 5)):
+            length = (length << 7) | (data[i] & 127)
+            if data[i] < 128:
+                if i + 1 + length <= len(data):
+                    return data[i + 1:i + 1 + length]
+                break
+        raise ValueError('Invalid AAC descriptor length')
+
+    es = descriptor(descriptors[0][4:], 3)
+    if len(es) < 3 or es[2] & 224:
+        raise ValueError('Unsupported AAC descriptor flags')
+    decoder = descriptor(es[3:], 4)
+    if len(decoder) < 13 or decoder[0] != 0x40:
+        raise ValueError('Unsupported AAC object type')
+    config = descriptor(decoder[13:], 5)
+    if len(config) < 2 or config[0] >> 3 != 2:
+        raise ValueError('Expected AAC-LC audio')
+    return entry[16:28] + config
+
+
+def build_indexed_aac_window(inputs: list[tuple[bytes, int]]) -> IndexedAacWindow:
+    """Build an immutable MP4 index over compatible, already rechunked AAC."""
+    if not 2 <= len(inputs) <= 4 or sum(length for _, length in inputs) > 32 * 1024**2:
+        raise ValueError('Audio window exceeds the assembly budget')
+    template, signature, media_scale, movie_scale = None, None, 0, 0
+    sizes, deltas, groups, ranges, boundaries = [], [], [], [], [0.0]
+    sample_bytes = total_ticks = 0
+    chunk_starts = []
+    for prefix, length in inputs:
+        ftyp, moov, start, media_size = _indexed_media(prefix, length)
+        boxes = {}
+
+        def inspect(data):
+            for kind, body in _atoms(data):
+                if kind in _CONTAINERS or kind == b'edts':
+                    if kind in boxes:
+                        raise ValueError('Expected one prepared audio track')
+                    boxes[kind] = body
+                    inspect(body)
+                elif kind in {b'mvhd', b'tkhd', b'mdhd', b'hdlr', b'elst',
+                              b'stsd', b'stsz', b'stts', b'stsc', b'stco', b'co64'}:
+                    if kind in boxes:
+                        raise ValueError('Duplicate MP4 table')
+                    boxes[kind] = body
+
+        inspect(moov)
+        if boxes.get(b'hdlr', b'')[8:12] != b'soun':
+            raise ValueError('Expected one audio stream')
+        if any(len(boxes.get(k, b'')) < 24 or boxes[k][0] != 0
+               for k in (b'mvhd', b'tkhd', b'mdhd')):
+            raise ValueError('Unsupported MP4 durations')
+        scale = struct.unpack_from('>I', boxes[b'mdhd'], 12)[0]
+        source_movie_scale = struct.unpack_from('>I', boxes[b'mvhd'], 12)[0]
+        config = _audio_specific_config(boxes.get(b'stsd', b''))
+        if scale not in {44100, 48000} or not source_movie_scale:
+            raise ValueError('Unsupported AAC timescale')
+        if template is None:
+            template, signature = (ftyp, moov), config
+            media_scale, movie_scale = scale, source_movie_scale
+        if scale != media_scale or config != signature:
+            raise ValueError('Incompatible AAC recordings')
+
+        def table(kind, layout):
+            body = boxes.get(kind, b'')
+            width = struct.calcsize(layout)
+            if len(body) < 8 or body[:4] != bytes(4):
+                raise ValueError('Invalid cached MP4 table')
+            count = struct.unpack_from('>I', body, 4)[0]
+            if not count or len(body) != 8 + count * width:
+                raise ValueError('Invalid cached MP4 table size')
+            return list(struct.iter_unpack(layout, body[8:]))
+
+        sample_table = boxes.get(b'stsz', b'')
+        if len(sample_table) < 12 or sample_table[:4] != bytes(4):
+            raise ValueError('Invalid AAC sample sizes')
+        fixed, count = struct.unpack_from('>II', sample_table, 4)
+        if not 0 < count <= 70_000 or len(sample_table) != 12 + (0 if fixed else count * 4):
+            raise ValueError('AAC sample count exceeds the window budget')
+        track_sizes = [fixed] * count if fixed else list(struct.unpack_from(f'>{count}I', sample_table, 12))
+        if not all(track_sizes) or sum(track_sizes) != media_size:
+            raise ValueError('AAC media bytes do not match the sample table')
+        track_deltas = []
+        for n, duration in table(b'stts', '>II'):
+            if not n or not 0 < duration <= 1024 or len(track_deltas) + n > count:
+                raise ValueError('Invalid AAC sample duration')
+            track_deltas.extend([duration] * n)
+        if len(track_deltas) != count:
+            raise ValueError('AAC sample duration count mismatch')
+
+        # Retain the packet containing a fractional edit. Shorten its index
+        # interval to preserve the edit's timing without re-encoding AAC.
+        first_sample, last_sample, elapsed = 0, count, 0
+        if b'elst' in boxes:
+            (edit_duration, media_time, rate), = table(b'elst', '>IiI')
+            if rate != 65536 or not 0 <= media_time <= 4096 or not edit_duration:
+                raise ValueError('Unsupported AAC edit')
+            while first_sample < count and elapsed + track_deltas[first_sample] <= media_time:
+                elapsed += track_deltas[first_sample]
+                first_sample += 1
+            if first_sample == count:
+                raise ValueError('AAC edit removed every sample')
+            track_deltas[first_sample] -= media_time - elapsed
+            duration_limit = (edit_duration * scale + source_movie_scale - 1) // source_movie_scale
+            present_ticks = sum(track_deltas[first_sample:])
+            if abs(present_ticks - duration_limit) > 4096:
+                raise ValueError('AAC edit trims more than encoder padding')
+            while last_sample > first_sample and present_ticks - track_deltas[last_sample - 1] >= duration_limit:
+                last_sample -= 1
+                present_ticks -= track_deltas[last_sample]
+            if last_sample == first_sample:
+                raise ValueError('AAC edit removed every sample')
+            track_deltas[last_sample - 1] -= max(0, present_ticks - duration_limit)
+
+        offsets = table(b'co64', '>Q') if b'co64' in boxes else table(b'stco', '>I')
+        mapping = table(b'stsc', '>III')
+        if (mapping[0][0] != 1 or any(not n or desc != 1 or i > len(offsets)
+                                    for i, n, desc in mapping)
+                or any(a[0] >= b[0] for a, b in zip(mapping, mapping[1:]))):
+            raise ValueError('Invalid AAC chunk mapping')
+        cursor, byte_offset, entry = 0, start, 0
+        for chunk, (offset,) in enumerate(offsets, 1):
+            if entry + 1 < len(mapping) and mapping[entry + 1][0] == chunk:
+                entry += 1
+            n = mapping[entry][1]
+            if offset != byte_offset or cursor + n > count:
+                raise ValueError('AAC chunks are not contiguous')
+            byte_offset += sum(track_sizes[cursor:cursor + n])
+            cursor += n
+        if cursor != count:
+            raise ValueError('AAC chunk count mismatch')
+
+        media_start = start + sum(track_sizes[:first_sample])
+        ranges.append((media_start, start + media_size - sum(track_sizes[last_sample:]) - 1))
+        ticks, n = 0, 0
+        for sample_size, duration in zip(track_sizes[first_sample:last_sample],
+                                         track_deltas[first_sample:last_sample]):
+            if n and ticks + duration > media_scale:
+                groups.append(n)
+                n = ticks = 0
+            if not n:
+                chunk_starts.append(sample_bytes)
+            n += 1
+            ticks += duration
+            sample_bytes += sample_size
+            sizes.append(sample_size)
+            deltas.append(duration)
+            total_ticks += duration
+        groups.append(n)
+        boundaries.append(total_ticks / media_scale)
+
+    def pack_table(layout, entries):
+        return bytes(4) + struct.pack('>I', len(entries)) + b''.join(
+            struct.pack(layout, *entry) for entry in entries)
+
+    timing = [(sum(1 for _ in run), delta) for delta, run in groupby(deltas)]
+    mapping = [(i, n, 1) for i, n in enumerate(groups, 1) if i == 1 or n != groups[i - 2]]
+    replacements = {
+        b'stts': pack_table('>II', timing),
+        b'stsc': pack_table('>III', mapping),
+        b'stsz': bytes(8) + struct.pack(f'>{len(sizes) + 1}I', len(sizes), *sizes),
+    }
+    movie_ticks = (total_ticks * movie_scale + media_scale - 1) // media_scale
+    durations = {b'mvhd': (16, movie_ticks), b'tkhd': (20, movie_ticks), b'mdhd': (16, total_ticks)}
+
+    def rewrite(data, payload_offset):
+        result = []
+        for kind, body in _atoms(data):
+            if kind in {b'edts', b'sgpd', b'sbgp', b'udta'}:
+                continue
+            if kind in durations:
+                i, value = durations[kind]
+                body = body[:i] + struct.pack('>I', value) + body[i + 4:]
+            elif kind in replacements:
+                body = replacements[kind]
+            elif kind in {b'stco', b'co64'}:
+                kind = b'stco'
+                body = pack_table('>I', [(payload_offset + start,) for start in chunk_starts])
+            elif kind in _CONTAINERS:
+                body = rewrite(body, payload_offset)
+            result.append(_box(kind, body))
+        return b''.join(result)
+
+    ftyp, moov = template
+    payload_offset = len(ftyp) + 16 + len(rewrite(moov, 0))
+    header = ftyp + _box(b'moov', rewrite(moov, payload_offset)) + struct.pack('>I4s', sample_bytes + 8, b'mdat')
+    return IndexedAacWindow(header, tuple(ranges), tuple(boundaries))
 
 
 def _atoms(data):

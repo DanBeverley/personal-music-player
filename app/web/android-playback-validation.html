@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neatie Android playback validation</title>
+<style>
+  :root { color-scheme: dark; font: 1rem/1.5 system-ui, sans-serif; background: #111817; color: #e9eee9; }
+  body { margin: 1.5rem auto; max-width: 42rem; padding: 0 1rem 2rem; }
+  h1, h2 { line-height: 1.2; }
+  button, select, textarea { font: inherit; color: inherit; background: #22302b; border: 1px solid #687d72; border-radius: .5rem; padding: .6rem; }
+  button:disabled { opacity: .5; }
+  button, select, textarea, audio { max-width: 100%; margin: .25rem 0; }
+  #start { background: #335c47; }
+  #status { min-height: 3em; overflow-wrap: anywhere; }
+  textarea { width: 100%; box-sizing: border-box; }
+  small { color: #b7c6be; }
+</style>
+<main>
+  <h1>Neatie Android playback validation</h1>
+  <p>Open this file in Chrome on Android. Press Start, confirm you hear the first track, then lock the phone. After the run, unlock, record what you heard and download the report.</p>
+  <label for="mode">Test</label>
+  <select id="mode">
+    <option value="separate">Separate tones · source changes</option>
+    <option value="continuous">Continuous tones · one source</option>
+    <option value="direct">Cached songs · direct R2</option>
+    <option value="relay">Cached songs · Neatie relay</option>
+  </select>
+  <p id="guide"></p>
+  <button id="prepare" hidden>Load cached track details</button>
+  <button id="start">Start</button>
+  <button id="near" disabled>Skip to 18 seconds from the end</button>
+  <button id="stop" disabled>Stop</button>
+  <p id="status" role="status">Ready.</p>
+  <audio id="audio" controls preload="none"></audio>
+  <h2>What did you hear?</h2>
+  <label for="notes">Note any silence, stalled transition or error.</label>
+  <textarea id="notes" rows="3"></textarea>
+  <button id="download" disabled>Download JSON report</button>
+  <p><small>The report includes timings, media errors and visibility changes. Signed URLs are kept out of the report.</small></p>
+</main>
+<script>
+  'use strict';
+  const audio = document.querySelector('#audio');
+  const mode = document.querySelector('#mode');
+  const status = document.querySelector('#status');
+  const guide = document.querySelector('#guide');
+  const prepare = document.querySelector('#prepare');
+  const start = document.querySelector('#start');
+  const stop = document.querySelector('#stop');
+  const near = document.querySelector('#near');
+  const download = document.querySelector('#download');
+  const notes = document.querySelector('#notes');
+  const api = 'https://13-236-9-131.sslip.io';
+  const fixtures = [
+    { id: 'bqUsUhz41jY', name: 'Rude Boy' },
+    { id: 'eVli-tstM5E', name: 'Espresso' },
+    { id: 'FkhlaDkbbas', name: 'Debut' },
+  ];
+  const toneSeconds = 12;
+  let cached = [];
+  let entries = [];
+  let run;
+  let active = false;
+  let index = 0;
+  let lastPlaying;
+  let lastTone = 0;
+  let selectedAt = 0;
+  let generation = 0;
+  const liveMode = () => mode.value === 'direct' || mode.value === 'relay';
+  const num = (value) => Number.isFinite(value) ? Math.round(value * 1000) / 1000 : null;
+
+  function toneUrl(frequencies) {
+    const rate = 8000;
+    const sampleCount = frequencies.length * toneSeconds * rate;
+    const bytes = new ArrayBuffer(44 + sampleCount * 2);
+    const wav = new DataView(bytes);
+    const ascii = (offset, word) => [...word].forEach((char, i) =>
+      wav.setUint8(offset + i, char.charCodeAt(0)));
+    ascii(0, 'RIFF'); wav.setUint32(4, bytes.byteLength - 8, true);
+    ascii(8, 'WAVEfmt '); wav.setUint32(16, 16, true);
+    wav.setUint16(20, 1, true); wav.setUint16(22, 1, true);
+    wav.setUint32(24, rate, true); wav.setUint32(28, rate * 2, true);
+    wav.setUint16(32, 2, true); wav.setUint16(34, 16, true);
+    ascii(36, 'data'); wav.setUint32(40, sampleCount * 2, true);
+    for (let i = 0; i < sampleCount; i++) {
+      const time = (i / rate) % toneSeconds;
+      const frequency = frequencies[Math.floor(i / (rate * toneSeconds))];
+      const gain = Math.min(time * 20, (toneSeconds - time) * 20, 1);
+      wav.setInt16(44 + i * 2, 4200 * gain * Math.sin(2 * Math.PI * frequency * time), true);
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+  }
+
+  function record(event, fields = {}) {
+    if (!run || run.events.length >= 700) return;
+    run.events.push({
+      event, time: new Date().toISOString(), ms: num(performance.now() - run.startedAt),
+      track: entries[index]?.name, visibility: document.visibilityState,
+      position: num(audio.currentTime), duration: num(audio.duration),
+      readyState: audio.readyState, networkState: audio.networkState,
+      mediaError: audio.error?.code ?? null, ...fields,
+    });
+  }
+
+  function collectTiming() {
+    const source = entries[index]?.url;
+    if (!source || !liveMode()) return;
+    const requests = performance.getEntriesByName(source, 'resource');
+    for (const request of requests.slice(0, 12)) {
+      record('resource', {
+        status: request.responseStatus ?? null,
+        requestMs: num(request.duration),
+        firstByteMs: request.responseStart > 0
+          ? num(request.responseStart - request.startTime) : null,
+        encodedBytes: request.encodedBodySize,
+      });
+    }
+    performance.clearResourceTimings();
+  }
+
+  function updateControls() {
+    const needsLookup = liveMode() &&
+      (cached.length !== fixtures.length || cached.some(track => track.until < Date.now() + 900000));
+    prepare.hidden = !liveMode();
+    prepare.disabled = active;
+    mode.disabled = active;
+    start.disabled = active || needsLookup;
+    stop.disabled = !active;
+    near.disabled = !active || !liveMode() || !Number.isFinite(audio.duration);
+    download.disabled = !run;
+    guide.textContent = liveMode()
+      ? 'Both routes use the same Opus recordings and cache versions. Use the same network and lock after the first song starts. For shorter runs, use the skip button in both runs while the screen is unlocked.'
+      : 'Three tones play in order, each for 12 seconds. Separate tones load a new source at each boundary. Continuous tones use one local audio file.';
+  }
+
+  async function loadCachedDetails() {
+    const selectedMode = mode.value;
+    prepare.disabled = true;
+    status.textContent = 'Checking existing cached audio…';
+    try {
+      const response = await fetch(api + '/prepare_session', {
+        method: 'POST', credentials: 'omit',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          track_keys: fixtures.map(track => track.id),
+          cached_only: true, preferred_cached_variant: 'opus-v1',
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!response.ok) throw new Error('Lookup HTTP ' + response.status);
+      const result = (await response.json()).prepared ?? {};
+      cached = fixtures.map(track => {
+        const item = result[track.id];
+        if (!item?.delivery_url || !item.playback_path) {
+          throw new Error(track.name + ' is missing from the immutable cache.');
+        }
+        const direct = new URL(item.delivery_url);
+        const relay = new URL(item.playback_path, api);
+        const version = relay.searchParams.get('cache_version');
+        const until = item.delivery_expires_at * 1000;
+        if (direct.protocol !== 'https:' || !direct.hostname.endsWith('.r2.cloudflarestorage.com') ||
+            direct.username || direct.password || relay.origin !== api ||
+            relay.pathname !== '/playback/stream/' + track.id ||
+            relay.searchParams.get('cache_variant') !== 'opus-v1' ||
+            relay.searchParams.has('direct_cached') || !version || version !== item.delivery_version ||
+            !Number.isFinite(until) || until < Date.now() + 900000) {
+          throw new Error('Matching direct and relay versions are unavailable for ' + track.name + '.');
+        }
+        return { ...track, direct: direct.href, relay: relay.href, version, until };
+      });
+      if (mode.value === selectedMode) status.textContent = 'Cached versions match. Ready to start.';
+    } catch (error) {
+      cached = [];
+      if (mode.value === selectedMode) {
+        status.textContent = error instanceof TypeError
+          ? 'Could not reach Neatie. Check your network or run the offline tones.'
+          : error.message;
+      }
+    } finally {
+      updateControls();
+    }
+  }
+
+  function playSelected() {
+    const owner = generation;
+    lastPlaying = undefined;
+    selectedAt = performance.now();
+    const track = entries[index];
+    audio.src = track.url;
+    record('source-assigned', { cacheVersion: track.version });
+    status.textContent = 'Starting ' + track.name + '…';
+    audio.play().catch(error => {
+      if (!active || owner !== generation) return;
+      record('play-rejected', { exception: error.name });
+      finish('failed');
+    });
+  }
+
+  function finish(outcome) {
+    if (!active) return;
+    collectTiming();
+    record(outcome);
+    active = false;
+    audio.pause();
+    run.outcome = outcome;
+    status.textContent = outcome === 'completed' ? 'Completed. Download the report.'
+      : outcome === 'failed' ? 'Audio failed. Download the report before retrying.'
+      : 'Stopped. You can download the partial report.';
+    updateControls();
+  }
+
+  function begin() {
+    generation++;
+    for (const track of entries) {
+      if (track.url.startsWith('blob:')) URL.revokeObjectURL(track.url);
+    }
+    const tones = [440, 550, 660];
+    entries = liveMode()
+      ? cached.map(track => ({ ...track, url: track[mode.value] }))
+      : mode.value === 'continuous'
+        ? [{ name: 'Three continuous tones', url: toneUrl(tones) }]
+        : tones.map((tone, i) => ({ name: 'Tone ' + (i + 1), url: toneUrl([tone]) }));
+    performance.clearResourceTimings();
+    notes.value = '';
+    index = 0;
+    lastTone = 0;
+    run = {
+      mode: mode.value, started: new Date().toISOString(),
+      startedAt: performance.now(), browser: navigator.userAgent,
+      tracks: entries.map(({ name, id, version }) => ({ name, id, version })),
+      events: [], outcome: 'in progress',
+    };
+    active = true;
+    playSelected();
+    updateControls();
+  }
+
+  for (const event of ['loadstart', 'loadedmetadata', 'canplay', 'waiting', 'stalled', 'pause', 'error']) {
+    audio.addEventListener(event, () => {
+      if (!active) return;
+      record(event);
+      if (event === 'loadedmetadata') updateControls();
+      if (event === 'error') finish('failed');
+    });
+  }
+  audio.addEventListener('playing', () => {
+    if (!active) return;
+    record('playing', lastPlaying === undefined
+      ? { startupMs: num(performance.now() - selectedAt) } : {});
+    lastPlaying = performance.now();
+    status.textContent = 'Playing ' + entries[index].name + '.';
+  });
+  audio.addEventListener('ended', () => {
+    if (!active) return;
+    record('ended');
+    if (index + 1 === entries.length) finish('completed');
+    else {
+      collectTiming();
+      index++;
+      playSelected();
+    }
+  });
+  audio.addEventListener('timeupdate', () => {
+    if (!active || run.mode !== 'continuous') return;
+    const boundary = Math.min(2, Math.floor(audio.currentTime / toneSeconds));
+    if (boundary > lastTone) {
+      record('tone-boundary-observed', { tone: boundary + 1 });
+      lastTone = boundary;
+    }
+  });
+  document.addEventListener('visibilitychange', () => { if (active) record('visibilitychange'); });
+  document.addEventListener('freeze', () => { if (active) record('freeze'); });
+  document.addEventListener('resume', () => { if (active) record('resume'); });
+  mode.addEventListener('change', () => {
+    status.textContent = liveMode() ? 'Load cached track details if needed.' : 'Ready.';
+    updateControls();
+  });
+  prepare.addEventListener('click', loadCachedDetails);
+  start.addEventListener('click', begin);
+  stop.addEventListener('click', () => finish('stopped'));
+  near.addEventListener('click', () => {
+    if (active && Number.isFinite(audio.duration)) {
+      audio.currentTime = Math.max(0, audio.duration - 18);
+      record('manual-seek-near-end');
+    }
+  });
+  download.addEventListener('click', () => {
+    if (!run) return;
+    const { startedAt, ...report } = run;
+    const url = URL.createObjectURL(new Blob(
+      [JSON.stringify({ ...report, notes: notes.value }, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'neatie-android-' + report.mode + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  updateControls();
+</script>
+</html>

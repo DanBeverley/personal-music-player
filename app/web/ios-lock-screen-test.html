@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lock-screen audio test</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+  body { margin: 2rem auto; padding: 0 1rem; max-width: 36rem; }
+  nav { display: flex; gap: .5rem; flex-wrap: wrap; }
+  nav a, button { border: 1px solid GrayText; padding: .65rem .8rem; border-radius: .5rem; }
+  nav a[aria-current] { font-weight: bold; outline: 2px solid currentColor; outline-offset: 1px; }
+  audio { width: 100%; margin: .75rem 0; }
+  textarea { display: block; width: 100%; box-sizing: border-box; margin: .35rem 0 1rem; }
+</style>
+<main>
+  <h1>Lock-screen audio test</h1>
+  <nav aria-label="Test mode">
+    <a href="?mode=default" data-mode="default">Default</a>
+    <a href="?mode=playback" data-mode="playback">Playback mode</a>
+    <a href="?mode=direct" data-mode="direct">Direct Play command</a>
+  </nav>
+  <p id="capabilities" role="status"></p>
+  <ol>
+    <li>Play the tone, lock the phone, then pause from the lock screen.</li>
+    <li>Wait 20 seconds. Press Play once and keep the phone locked for 10 more seconds.</li>
+    <li>Open this page again and record whether the tone resumed and whether the card stayed visible.</li>
+  </ol>
+  <audio controls preload="auto" id="tone"></audio>
+  <label for="notes">What happened on the lock screen?</label>
+  <textarea id="notes" rows="2"></textarea>
+  <button type="button" id="download">Download report</button>
+</main>
+<script>
+  'use strict';
+  const modes = ['default', 'playback', 'direct'];
+  const queryMode = new URLSearchParams(location.search).get('mode');
+  const mode = modes.includes(queryMode) ? queryMode : 'default';
+  document.querySelector('[data-mode="' + mode + '"]').setAttribute('aria-current', 'page');
+  const audio = document.getElementById('tone');
+  const events = [];
+  const started = Date.now();
+  const clockStart = performance.now();
+  const audioSession = navigator.audioSession;
+  const mediaSession = navigator.mediaSession;
+  let sampleFrom = null;
+
+  function record(event, extra = {}) {
+    if (events.length === 180) events.shift();
+    events.push({
+      event,
+      wallMs: Date.now() - started,
+      activeMs: Math.round(performance.now() - clockStart),
+      visibility: document.visibilityState,
+      position: +audio.currentTime.toFixed(3),
+      readyState: audio.readyState,
+      paused: audio.paused,
+      audioSessionType: audioSession?.type ?? null,
+      audioSessionState: audioSession?.state ?? null,
+      mediaSessionState: mediaSession?.playbackState ?? null,
+      mediaError: audio.error?.code ?? null,
+      ...extra,
+    });
+  }
+
+  let applied = false;
+  if (mode === 'playback' && audioSession) {
+    try {
+      audioSession.type = 'playback';
+      applied = audioSession.type === 'playback';
+    } catch (error) {
+      record('audio-session-type-error', { error: error.name });
+    }
+  }
+  audioSession?.addEventListener('statechange', () => record('audio-session-state'));
+
+  let direct = false;
+  if (mode === 'direct' && mediaSession) {
+    try {
+      mediaSession.metadata = new MediaMetadata({ title: 'Lock-screen test tone' });
+      mediaSession.setActionHandler('play', () => {
+        const playback = audio.play();
+        record('remote-play');
+        playback.then(() => record('play-request-accepted'),
+          (error) => record('play-request-rejected', { error: error.name }));
+      });
+      direct = true;
+    } catch (error) {
+      record('remote-play-unavailable', { error: error.name });
+    }
+  }
+
+  const support = mode === 'playback'
+    ? (applied ? 'Browser accepted playback mode.' : 'Playback mode unavailable in this browser.')
+    : mode === 'direct'
+      ? (direct ? 'Direct Play handler registered.' : 'Direct Play handler unavailable.')
+      : 'Using the browser’s built-in controls.';
+  document.getElementById('capabilities').textContent = support;
+
+  for (const name of ['loadstart', 'loadedmetadata', 'canplay', 'play', 'playing',
+    'pause', 'waiting', 'stalled', 'error', 'ended']) {
+    audio.addEventListener(name, () => {
+      if (name === 'play') sampleFrom = audio.currentTime;
+      if (name === 'pause' || name === 'ended') sampleFrom = null;
+      record(name);
+    });
+  }
+  audio.addEventListener('timeupdate', () => {
+    if (audio.paused || sampleFrom === null || audio.currentTime - sampleFrom < .1) return;
+    record('playback-progress', { from: +sampleFrom.toFixed(3) });
+    sampleFrom = null;
+  });
+  document.addEventListener('visibilitychange', () => record('visibilitychange'));
+  for (const name of ['pageshow', 'pagehide']) {
+    window.addEventListener(name, () => record(name));
+  }
+
+  function makeTone() {
+    const rate = 16000;
+    const samples = 60 * rate;
+    const bytes = new ArrayBuffer(44 + samples * 2);
+    const view = new DataView(bytes);
+    function label(offset, text) {
+      for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+    }
+    label(0, 'RIFF');
+    view.setUint32(4, bytes.byteLength - 8, true);
+    label(8, 'WAVEfmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    label(36, 'data');
+    view.setUint32(40, samples * 2, true);
+    for (let i = 0; i < samples; i++) {
+      const envelope = Math.min(1, i / 400, (samples - i) / 400);
+      view.setInt16(44 + i * 2, Math.round(2400 * envelope *
+        Math.sin(2 * Math.PI * 261.63 * i / rate)), true);
+    }
+    return new Blob([bytes], { type: 'audio/wav' });
+  }
+
+  record('setup', { mode, applied, direct });
+  const tone = URL.createObjectURL(makeTone());
+  audio.src = tone;
+  document.getElementById('download').addEventListener('click', () => {
+    const report = { mode, started: new Date(started).toISOString(), applied, direct, support,
+      notes: document.getElementById('notes').value, events };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)],
+      { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'neatie-lockscreen-' + mode + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+</script>
+</html>

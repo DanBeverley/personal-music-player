@@ -92,6 +92,7 @@ class ChartEntry {
   final Map<String, dynamic> raw;
 
   bool get isPlayable => playableSourceId.isNotEmpty;
+  bool get isTikTokSound => raw['sound_url'] is String;
 
   Map<String, dynamic> get track => normalizeTrack(<String, dynamic>{
         ...raw,
@@ -142,6 +143,33 @@ class ChartEntry {
   }
 }
 
+class ChartEdition {
+  ChartEdition.fromJson(Map<String, dynamic> json, this.at)
+      : previousAt = _chartTime(json['previous_at']),
+        first = (json['first_appearances'] as num?)?.toInt(),
+        returned = (json['returns'] as num?)?.toInt(),
+        retained = (json['top_ten_retained'] as num?)?.toInt(),
+        sampleSize = (json['sample_size'] as num?)?.toInt(),
+        entries = _entries(json['entries']),
+        dropped = _entries(json['dropped']);
+
+  final DateTime at;
+  final DateTime? previousAt;
+  final int? first, returned, retained, sampleSize;
+  final List<ChartEntry> entries, dropped;
+
+  static List<ChartEntry> _entries(Object? value) =>
+      (value is List ? value : const [])
+          .whereType<Map>()
+          .map((row) => ChartEntry.fromJson(Map<String, dynamic>.from(row)))
+          .where((entry) => entry.rank > 0 && entry.title.isNotEmpty)
+          .toList(growable: false);
+}
+
+DateTime? _chartTime(Object? value) => value is num && value > 0
+    ? DateTime.fromMillisecondsSinceEpoch((value * 1000).round())
+    : null;
+
 class ChartsSnapshot {
   const ChartsSnapshot({
     required this.status,
@@ -153,6 +181,7 @@ class ChartsSnapshot {
     required this.refreshing,
     required this.totalCount,
     required this.entries,
+    this.chartHistory = const [],
   });
 
   final String status;
@@ -164,10 +193,43 @@ class ChartsSnapshot {
   final bool refreshing;
   final int totalCount;
   final List<ChartEntry> entries;
+  final List<ChartEdition> chartHistory;
 
   bool get isWarming => status == 'warming' && entries.isEmpty;
   bool get isUnavailable => status == 'unavailable' && entries.isEmpty;
   bool get isRefreshing => refreshing || status == 'stale';
+
+  ChartsSnapshot forProvider(String provider) {
+    if (source == provider) return this;
+    final ranked = entries.where((entry) => entry.providers.contains(provider))
+        .map((entry) => (
+          entry: entry,
+          rank: int.tryParse('${(entry.raw['provider_ranks'] as Map?)?[provider]}'),
+        )).toList()
+      ..sort((a, b) => (a.rank ?? 10000 + a.entry.rank)
+          .compareTo(b.rank ?? 10000 + b.entry.rank));
+    return ChartsSnapshot(
+      status: 'preview',
+      country: country,
+      range: range,
+      source: provider,
+      generatedAt: generatedAt,
+      providerStatus: providerStatus,
+      refreshing: refreshing,
+      totalCount: ranked.length,
+      entries: [
+        for (var i = 0; i < ranked.length; i++)
+          ChartEntry.fromJson({
+            ...ranked[i].entry.raw,
+            'rank': ranked[i].rank ?? i + 1,
+            'previous_rank': null,
+            'rank_change': null,
+            'is_new_entry': false,
+            'history': const [],
+          }),
+      ],
+    );
+  }
 
   factory ChartsSnapshot.fromJson(Map<String, dynamic> json) {
     final generatedSeconds = (json['generated_at'] as num?)?.toDouble() ?? 0;
@@ -186,6 +248,11 @@ class ChartsSnapshot {
           : const <String, dynamic>{},
       refreshing: json['refreshing'] == true,
       totalCount: (json['total_count'] as num?)?.toInt() ?? 0,
+      chartHistory: [
+        for (final row in (json['chart_history'] as List? ?? const []).whereType<Map>())
+          if (_chartTime(row['at']) case final DateTime at)
+            ChartEdition.fromJson(Map<String, dynamic>.from(row), at),
+      ],
       entries: (json['entries'] as List? ?? const <dynamic>[])
           .whereType<Map>()
           .map((entry) => ChartEntry.fromJson(
@@ -194,8 +261,7 @@ class ChartsSnapshot {
           .where((entry) =>
               entry.rank > 0 &&
               entry.title.isNotEmpty &&
-              entry.artist.isNotEmpty &&
-              entry.isPlayable)
+              (entry.isTikTokSound || (entry.artist.isNotEmpty && entry.isPlayable)))
           .toList(growable: false),
     );
   }

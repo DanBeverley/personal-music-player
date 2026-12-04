@@ -1,654 +1,465 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
+
 import '../logic/charts_provider.dart';
 import '../logic/new_releases_provider.dart';
 import '../logic/track_metadata.dart';
 import 'catalog_api.dart';
+import 'catalog_detail.dart';
+import 'browse_widgets.dart' show BrowsePageStack;
 import 'chart_detail.dart';
 import 'chart_region.dart';
 import 'design_system.dart';
 import 'home_widgets.dart';
 import 'web_player.dart';
 
-const _globalEditions = [
-  (
-    title: 'Global pulse',
-    subtitle: 'A blend of music & listening charts',
-    country: 'GLOBAL',
-    source: 'all',
-    color: Color(0xff53644a)
-  ),
-  (
-    title: 'YouTube Music',
-    subtitle: 'Global music-video chart',
-    country: 'GLOBAL',
-    source: 'youtube',
-    color: Color(0xff8a5b50)
-  ),
-  (
-    title: 'Community favourites',
-    subtitle: 'ListenBrainz · weekly listening',
-    country: 'GLOBAL',
-    source: 'listenbrainz',
-    color: Color(0xff6a587d)
-  ),
-  (
-    title: 'Last.fm favourites',
-    subtitle: 'Global community chart',
-    country: 'GLOBAL',
-    source: 'lastfm',
-    color: Color(0xff7a684b)
-  ),
-];
+class ExploreScreen extends StatefulWidget {
+  const ExploreScreen({
+    super.key,
+    required this.api,
+    required this.player,
+    required this.active,
+    required this.region,
+    required this.onLike,
+    required this.isLiked,
+    required this.affinityArtists,
+    this.onAddToPlaylist,
+    this.onDownload,
+    this.savedAlbums = const [],
+    this.onSaveAlbum,
+  });
 
-int _previewRank(ChartEntry entry, String source) => source == 'all'
-    ? entry.rank
-    : ((entry.raw['provider_ranks'] as Map?)?[source] as num?)?.toInt() ??
-        entry.rank;
-
-/// Independent live shelves: never participate in Home's promotion/readiness.
-class DiscoveryShelves extends StatefulWidget {
-  const DiscoveryShelves(
-      {super.key,
-      required this.api,
-      required this.player,
-      required this.active,
-      required this.onOpenAlbum,
-      required this.onLike,
-      this.onAddToPlaylist,
-      required this.isLiked,
-      this.region});
   final CatalogApi api;
   final WebPlayer player;
   final bool active;
-  final ValueChanged<NewReleaseEntry> onOpenAlbum;
+  final ChartRegion region;
   final Future<void> Function(Map<String, dynamic>) onLike;
   final Future<void> Function(Map<String, dynamic>)? onAddToPlaylist;
+  final Future<void> Function(Map<String, dynamic>)? onDownload;
   final bool Function(Map<String, dynamic>) isLiked;
-  final ChartRegion? region;
+  final Set<String> affinityArtists;
+  final List<Map<String, dynamic>> savedAlbums;
+  final ValueChanged<Map<String, dynamic>>? onSaveAlbum;
+
   @override
-  State<DiscoveryShelves> createState() => _DiscoveryShelvesState();
+  State<ExploreScreen> createState() => _ExploreScreenState();
 }
 
-class _DiscoveryShelvesState extends State<DiscoveryShelves>
-    with AutomaticKeepAliveClientMixin {
-  bool panelOpen = false;
-  @override
-  bool get wantKeepAlive => panelOpen;
-  void _panel(bool value) {
-    panelOpen = value;
-    updateKeepAlive();
-  }
+class _ExploreScreenState extends State<ExploreScreen> {
+  static const sources = {
+    'all': 'All charts',
+    'youtube': 'YouTube Music',
+    'listenbrainz': 'ListenBrainz',
+    'lastfm': 'Last.fm',
+  };
 
-  late final region = widget.region ?? ChartRegion();
-  late String selectedCountry;
-  List<({String title, String subtitle, String country, String source, Color color})>
-      get editions => [
-            _globalEditions.first,
-            if (region.country != 'GLOBAL')
-              (
-                title: '${chartCountries[region.country]} pulse',
-                subtitle: 'Local favourites, current charts',
-                country: region.country,
-                source: 'all',
-                color: const Color(0xff4f6574)
-              ),
-            ..._globalEditions.skip(1),
-          ];
-  final charts = <String, ChartsSnapshot>{};
-  final errors = <String>{}, pending = <String>{};
-  final polls = <String, int>{};
-  final timers = <String, Timer>{};
-  final chartScroll = ScrollController(), releaseScroll = ScrollController();
-  NewReleasesSnapshot? releases;
-  String releaseKind = 'album';
-  int requestVersion = 0;
+  String view = 'charts', source = 'all', kind = 'album';
+  String soundRegion = 'VN';
+  static const soundRegions = {'VN': 'Vietnam', 'GLOBAL': 'Global'};
+  Map<String, ChartsSnapshot> soundCharts = {};
+  Timer? _soundPoll;
+  bool _checkingSounds = false;
+  bool forYou = false;
+  Future<NewReleasesSnapshot>? releases;
+  Timer? _releasePoll;
+  int _releasePolls = 0;
+  final _details = <({String kind, String id, String title, Map<String, dynamic>? seed})>[];
+
   @override
   void initState() {
     super.initState();
-    selectedCountry = region.country;
-    region.addListener(_regionChanged);
     if (widget.active) {
-      _loadAll();
-      unawaited(region.initialize());
+      unawaited(widget.region.initialize());
+      unawaited(_loadSoundCharts());
     }
   }
-
-  void _regionChanged() {
-    if (!mounted) return;
-    if (selectedCountry != region.country) {
-      final oldCountry = selectedCountry;
-      selectedCountry = region.country;
-      if (oldCountry != 'GLOBAL') timers.remove(oldCountry)?.cancel();
-      charts.removeWhere((key, _) => key != 'GLOBAL' && key != selectedCountry);
-      if (selectedCountry != 'GLOBAL') {
-        polls[selectedCountry] = 0;
-        unawaited(_load(selectedCountry));
-      }
-    }
-    setState(() {});
-  }
-
-  bool _wanted(String key) =>
-      key == 'GLOBAL' || key == 'releases' || key == region.country;
 
   @override
-  void didUpdateWidget(covariant DiscoveryShelves old) {
-    super.didUpdateWidget(old);
-    if (!widget.active) {
-      for (final timer in timers.values) {
-        timer.cancel();
+  void didUpdateWidget(covariant ExploreScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      unawaited(widget.region.initialize());
+      unawaited(_loadSoundCharts());
+      if (view == 'releases') _loadReleases();
+    } else if (!widget.active) {
+      _releasePoll?.cancel();
+      _soundPoll?.cancel();
+    }
+  }
+
+  Future<void> _loadSoundCharts({int retries = 12}) async {
+    if (_checkingSounds || !widget.active) return;
+    _checkingSounds = true;
+    final found = await Future.wait(soundRegions.keys.map((country) async {
+      try {
+        return await widget.api.cachedCharts(
+            ChartQuery(country: country, source: 'tiktok', range: 'day'));
+      } catch (_) {
+        return null;
       }
-      timers.clear();
-    } else if (!old.active) {
-      _loadAll();
-      unawaited(region.initialize());
-    }
-  }
-
-  void _loadAll() {
-    for (final key in {'GLOBAL', region.country, 'releases'}) {
-      polls[key] = 0;
-      unawaited(_load(key));
-    }
-  }
-
-  Future<void> _load(String key, {bool refresh = false}) async {
-    if (!widget.active || !_wanted(key) || pending.contains(key)) return;
-    timers.remove(key)?.cancel();
-    final version = requestVersion;
-    final scope = widget.api.api.userScopeId;
+    }));
+    _checkingSounds = false;
+    if (!mounted || !widget.active) return;
+    final published = {
+      for (final chart in found.whereType<ChartsSnapshot>())
+        if (chart.entries.any((entry) => entry.isTikTokSound)) chart.country: chart,
+    };
     setState(() {
-      pending.add(key);
-      errors.remove(key);
-    });
-    bool warming = false;
-    try {
-      if (key == 'releases') {
-        final value = await widget.api.cachedNewReleases(refresh: refresh);
-        if (!mounted ||
-            version != requestVersion ||
-            scope != widget.api.api.userScopeId ||
-            !_wanted(key)) return;
-        setState(() => releases = value);
-        warming = value.status == 'preparing' || value.status == 'stale';
-      } else {
-        final value = await widget.api.cachedCharts(ChartQuery(country: key), refresh: refresh);
-        if (!mounted ||
-            version != requestVersion ||
-            scope != widget.api.api.userScopeId ||
-            !_wanted(key)) return;
-        setState(() => charts[key] = value);
-        warming = value.isWarming || value.refreshing;
+      soundCharts = {...soundCharts, ...published};
+      if (soundCharts.isEmpty && view == 'tiktok') view = 'charts';
+      if (soundCharts.isNotEmpty && !soundCharts.containsKey(soundRegion)) {
+        soundRegion = soundCharts.keys.first;
       }
-    } catch (_) {
-      if (mounted && version == requestVersion && _wanted(key))
-        setState(() => errors.add(key));
-    } finally {
-      if (mounted && version == requestVersion)
-        setState(() => pending.remove(key));
-    }
-    final attempts = polls.update(key, (value) => value + 1, ifAbsent: () => 1);
-    if (mounted && widget.active && _wanted(key) && warming && attempts < 12) {
-      timers[key] =
-          Timer(const Duration(seconds: 5), () => unawaited(_load(key)));
+    });
+    if (retries > 0 && found.whereType<ChartsSnapshot>()
+        .any((chart) => chart.refreshing || chart.isWarming)) {
+      _soundPoll = Timer(const Duration(seconds: 6),
+          () => unawaited(_loadSoundCharts(retries: retries - 1)));
     }
   }
 
-  void _retry(String key) {
-    polls[key] = 0;
-    unawaited(_load(key, refresh: true));
-  }
-
-  List<NewReleaseEntry> get releaseEntries =>
-      ((releases?.entries ?? const <NewReleaseEntry>[])
-          .where((entry) =>
-              entry.raw['entry_type'] == releaseKind &&
-              (releaseKind != 'album' || entry.raw['detail_ready'] == true))
-          .toList()
-        ..sort((a, b) => b.releaseDate.compareTo(a.releaseDate)));
-  Future<void> _openChart(String country, String source, String title) async {
-    _panel(true);
-    try {
-      await showModalBottomSheet<void>(
-          context: context,
-          isScrollControlled: true,
-          constraints: const BoxConstraints(maxWidth: 940),
-          backgroundColor: NeatieDesign.background,
-          builder: (context) => SizedBox(
-              height: MediaQuery.sizeOf(context).height * .9,
-              child: ChartDetail(
-                  api: widget.api,
-                  player: widget.player,
-                  query: ChartQuery(country: country, source: source),
-                  title: title,
-                  initial: source == 'all' ? charts[country] : null,
-                  onLike: widget.onLike,
-                  onAddToPlaylist: widget.onAddToPlaylist,
-                  isLiked: widget.isLiked,
-                  isActive: () => mounted && widget.active)));
-    } finally {
-      if (mounted) _panel(false);
-    }
-  }
-
-  void _playReleases(List<NewReleaseEntry> entries, int index) {
-    widget.player.startQueue(
-        entries
-            .map((entry) => normalizeTrack({
-                  ...entry.raw,
-                  'channel': entry.artist,
-                }))
-            .toList(),
-        index,
-        'New releases');
-  }
-
-  Future<void> _browseReleases() async {
-    final entries = releaseEntries;
-    final kind = releaseKind;
-    final scope = widget.api.api.userScopeId;
-    _panel(true);
-    try {
-      await showModalBottomSheet<void>(
-          context: context,
-          isScrollControlled: true,
-          constraints: const BoxConstraints(maxWidth: 940),
-          backgroundColor: NeatieDesign.background,
-          builder: (sheetContext) => SafeArea(
-              child: SizedBox(
-                  height: MediaQuery.sizeOf(sheetContext).height * .85,
-                  child: Column(children: [
-                    Padding(
-                        padding: const EdgeInsets.fromLTRB(24, 18, 12, 8),
-                        child: Row(children: [
-                          Expanded(
-                              child: Text(
-                                  'New ${releaseKind == 'album' ? 'albums' : 'songs'}',
-                                  style: NeatieDesign.display(30))),
-                          IconButton(
-                              tooltip: 'Close new releases',
-                              onPressed: () => Navigator.pop(sheetContext),
-                              icon: const Icon(Icons.close_rounded)),
-                        ])),
-                    Expanded(
-                        child: ListView.builder(
-                            itemCount: entries.length,
-                            padding: const EdgeInsets.all(16),
-                            itemBuilder: (_, index) {
-                              final entry = entries[index];
-                              return ListTile(
-                                  leading: HomeArtwork(
-                                      api: widget.api.api,
-                                      item: entry.raw,
-                                      kind: releaseKind,
-                                      size: 48),
-                                  title: Text(entry.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis),
-                                  subtitle: Text(
-                                      '${entry.artist}${entry.releaseDate.isEmpty ? '' : ' · ${entry.releaseDate}'}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis),
-                                  trailing: Icon(releaseKind == 'album'
-                                      ? Icons.arrow_forward_rounded
-                                      : Icons.play_arrow_rounded),
-                                  onTap: () {
-                                    Navigator.pop(sheetContext);
-                                    if (!mounted ||
-                                        !widget.active ||
-                                        scope != widget.api.api.userScopeId)
-                                      return;
-                                    if (kind == 'album')
-                                      widget.onOpenAlbum(entry);
-                                    else
-                                      _playReleases(entries, index);
-                                  });
-                            })),
-                  ]))));
-    } finally {
-      if (mounted) _panel(false);
-    }
-  }
-
-  Widget _paging(ScrollController controller, String label) =>
-      Row(mainAxisSize: MainAxisSize.min, children: [
-        for (final direction in [-1, 1])
-          IconButton.outlined(
-              tooltip: '${direction < 0 ? 'Previous' : 'Next'} $label',
-              onPressed: () {
-                if (!controller.hasClients) return;
-                final target = (controller.offset +
-                        direction * controller.position.viewportDimension * .8)
-                    .clamp(0.0, controller.position.maxScrollExtent)
-                    .toDouble();
-                if (MediaQuery.disableAnimationsOf(context))
-                  controller.jumpTo(target);
-                else
-                  unawaited(controller.animateTo(target,
-                      duration: const Duration(milliseconds: 520),
-                      curve: Curves.easeInOutCubic));
-              },
-              icon: Icon(
-                  direction < 0
-                      ? Icons.chevron_left_rounded
-                      : Icons.chevron_right_rounded,
-                  size: 20)),
-      ]);
-  @override
-  Widget build(BuildContext context) {
-    super.build(context);
-    final entries = releaseEntries;
-    final textScale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 2.0);
-    return TickerMode(
-        enabled: widget.active,
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SectionHeading(
-              title: 'Featured charts', action: _paging(chartScroll, 'charts')),
-          const Text('What people are listening to, here and everywhere.',
-              style: TextStyle(color: NeatieDesign.muted, fontSize: 12)),
-          const SizedBox(height: 14),
-          Semantics(
-              container: true,
-              child: SizedBox(
-                  width: 320,
-                  child: DropdownButtonFormField<String>(
-                      initialValue: region.selection,
-                      key: ValueKey(region.selection),
-                      isExpanded: true,
-                      decoration: InputDecoration(
-                          labelText: 'Chart region',
-                          helperText: region.description,
-                          helperMaxLines: 2),
-                      items: [
-                        const DropdownMenuItem(
-                            value: 'AUTO', child: Text('Automatic')),
-                        for (final country in chartCountries.entries)
-                          DropdownMenuItem(
-                              value: country.key, child: Text(country.value))
-                      ],
-                      onChanged: (value) {
-                        if (value != null) unawaited(region.choose(value));
-                      }))),
-          const SizedBox(height: 18),
-          SizedBox(
-              height: 336 * textScale,
-              child: ListView.separated(
-                  controller: chartScroll,
-                  scrollDirection: Axis.horizontal,
-                  itemCount: editions.length,
-                  separatorBuilder: (_, __) => const SizedBox(width: 16),
-                  itemBuilder: (_, index) {
-                    final edition = editions[index];
-                    final snapshot = charts[edition.country];
-                    final candidates =
-                        (snapshot?.entries ?? const <ChartEntry>[])
-                            .where((entry) =>
-                                edition.source == 'all' ||
-                                entry.providers.contains(edition.source))
-                            .toList();
-                    candidates.sort((a, b) => _previewRank(a, edition.source)
-                        .compareTo(_previewRank(b, edition.source)));
-                    final preview = candidates.take(3).toList();
-                    final error = errors.contains(edition.country);
-                    return SizedBox(
-                        key: ValueKey('${edition.country}:${edition.source}'),
-                        width: 248,
-                        child: EditorialSurface(
-                            color: edition.color.withValues(alpha: .15),
-                            child: Material(
-                                color: Colors.transparent,
-                                child: InkWell(
-                                    onTap: () => _openChart(edition.country,
-                                        edition.source, edition.title),
-                                    child: Padding(
-                                        padding: const EdgeInsets.all(20),
-                                        child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Row(children: [
-                                                const Icon(
-                                                    Icons.equalizer_rounded,
-                                                    size: 20),
-                                                const Spacer(),
-                                                Text(
-                                                    edition.country == 'GLOBAL'
-                                                        ? 'GLOBAL'
-                                                        : edition.country,
-                                                    style: NeatieDesign.eyebrow)
-                                              ]),
-                                              const SizedBox(height: 18),
-                                              Text(edition.title,
-                                                  maxLines: 2,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style:
-                                                      NeatieDesign.display(28)),
-                                              const SizedBox(height: 6),
-                                              Text(edition.subtitle,
-                                                  maxLines: 2,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: const TextStyle(
-                                                      color: NeatieDesign.muted,
-                                                      fontSize: 11)),
-                                              const Spacer(),
-                                              for (final entry
-                                                  in preview.take(2))
-                                                Text(
-                                                    '${_previewRank(entry, edition.source)}. ${entry.title}',
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    style: const TextStyle(
-                                                        color:
-                                                            NeatieDesign.muted,
-                                                        fontSize: 11)),
-                                              if (preview.isNotEmpty)
-                                                const SizedBox(height: 10),
-                                              if (preview.isNotEmpty)
-                                                Row(children: [
-                                                  for (final entry in preview)
-                                                    Padding(
-                                                        padding:
-                                                            const EdgeInsets
-                                                                .only(right: 8),
-                                                        child: HomeArtwork(
-                                                            api: widget.api.api,
-                                                            item: entry.track,
-                                                            kind: 'track',
-                                                            size: 48)),
-                                                ])
-                                              else
-                                                Text(
-                                                    error
-                                                        ? 'Could not check this edition'
-                                                        : snapshot?.status ==
-                                                                    'unavailable' ||
-                                                                (polls[edition
-                                                                            .country] ??
-                                                                        0) >=
-                                                                    12
-                                                            ? 'Edition not available yet'
-                                                            : 'Preparing this edition',
-                                                    style: const TextStyle(
-                                                        color:
-                                                            NeatieDesign.muted,
-                                                        fontSize: 12)),
-                                              const SizedBox(height: 14),
-                                              Row(children: [
-                                                const Spacer(),
-                                                const Icon(
-                                                    Icons.arrow_forward_rounded,
-                                                    size: 18)
-                                              ]),
-                                            ]))))));
-                  })),
-          SectionHeading(
-              title: 'New releases',
-              action: Row(mainAxisSize: MainAxisSize.min, children: [
-                IconButton(
-                    tooltip: 'Check for release updates',
-                    onPressed: pending.contains('releases')
-                        ? null
-                        : () => _retry('releases'),
-                    icon: const Icon(Icons.refresh_rounded, size: 20)),
-                BrowseMoreButton(
-                    label: 'Browse new releases',
-                    onPressed: entries.isEmpty ? null : _browseReleases),
-              ])),
-          Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                for (final kind in ['album', 'track'])
-                  ChoiceChip(
-                      label: Text(kind == 'album' ? 'Albums' : 'Songs'),
-                      selected: releaseKind == kind,
-                      onSelected: (_) => setState(() {
-                            releaseKind = kind;
-                            if (releaseScroll.hasClients)
-                              releaseScroll.jumpTo(0);
-                          })),
-              ]),
-          const SizedBox(height: 16),
-          if (releases?.refreshStatus == 'partial')
-            const Padding(
-                padding: EdgeInsets.only(bottom: 12),
-                child: Text(
-                    'Showing the latest available releases. Some dates are unavailable.',
-                    style: TextStyle(color: NeatieDesign.muted, fontSize: 11))),
-          if (entries.isEmpty)
-            EditorialSurface(
-                child: Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: Row(children: [
-                      Expanded(
-                          child: Text(
-                              errors.contains('releases')
-                                  ? 'New releases could not load.'
-                                  : (polls['releases'] ?? 0) >= 12 ||
-                                          releases?.status == 'unavailable'
-                                      ? 'No recent releases are available yet.'
-                                      : 'Preparing recent releases. Home is ready to explore.',
-                              style:
-                                  const TextStyle(color: NeatieDesign.muted))),
-                      TextButton(
-                          onPressed: pending.contains('releases')
-                              ? null
-                              : () => _retry('releases'),
-                          child: const Text('Check again')),
-                    ])))
-          else
-            PageEntrance(
-                key: ValueKey(releaseKind),
-                active: widget.active,
-                duration: const Duration(milliseconds: 520),
-                child: SizedBox(
-                    height: 294 * textScale,
-                    child: ListView.separated(
-                        controller: releaseScroll,
-                        scrollDirection: Axis.horizontal,
-                        itemCount: entries.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 16),
-                        itemBuilder: (_, index) {
-                          final entry = entries[index];
-                          return SizedBox(
-                              width: 192,
-                              child: EditorialSurface(
-                                  child: Material(
-                                      color: Colors.transparent,
-                                      child: InkWell(
-                                          onTap: () {
-                                            if (releaseKind == 'album')
-                                              widget.onOpenAlbum(entry);
-                                            else
-                                              _playReleases(entries, index);
-                                          },
-                                          child: Padding(
-                                              padding: const EdgeInsets.all(12),
-                                              child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  children: [
-                                                    Stack(children: [
-                                                      HomeArtwork(
-                                                          api: widget.api.api,
-                                                          item: entry.raw,
-                                                          kind: releaseKind,
-                                                          size: 166),
-                                                      Positioned(
-                                                          right: 6,
-                                                          bottom: 6,
-                                                          child: Container(
-                                                              padding:
-                                                                  const EdgeInsets
-                                                                      .all(8),
-                                                              decoration: const BoxDecoration(
-                                                                  color:
-                                                                      NeatieDesign
-                                                                          .accent,
-                                                                  shape: BoxShape
-                                                                      .circle),
-                                                              child: Icon(
-                                                                  releaseKind ==
-                                                                          'album'
-                                                                      ? Icons
-                                                                          .arrow_forward_rounded
-                                                                      : Icons
-                                                                          .play_arrow_rounded,
-                                                                  color: NeatieDesign
-                                                                      .background,
-                                                                  size: 20))),
-                                                    ]),
-                                                    const SizedBox(height: 12),
-                                                    Text(entry.title,
-                                                        maxLines: 1,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                        style: const TextStyle(
-                                                            fontWeight:
-                                                                FontWeight
-                                                                    .w600)),
-                                                    Text(entry.artist,
-                                                        maxLines: 1,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                        style: const TextStyle(
-                                                            color: NeatieDesign
-                                                                .muted,
-                                                            fontSize: 12)),
-                                                    const Spacer(),
-                                                    Text(
-                                                        entry.releaseDate
-                                                                .isNotEmpty
-                                                            ? entry.releaseDate
-                                                            : 'Date not supplied',
-                                                        style: const TextStyle(
-                                                            color: NeatieDesign
-                                                                .muted,
-                                                            fontSize: 10)),
-                                                  ]))))));
-                        }))),
-          if (entries.isNotEmpty)
-            Align(
-                alignment: Alignment.centerRight,
-                child: _paging(releaseScroll, 'releases')),
-        ]));
+  void _loadReleases({bool refresh = false}) {
+    _releasePoll?.cancel();
+    if (refresh) _releasePolls = 0;
+    final task = widget.api.cachedNewReleases(refresh: refresh);
+    setState(() => releases = task);
+    unawaited(task.then<void>((value) {
+      if (!mounted ||
+          !widget.active ||
+          view != 'releases' ||
+          !identical(releases, task)) return;
+      if ((value.status == 'preparing' ||
+              value.status == 'stale' ||
+              const {'queued', 'running', 'preparing'}
+                  .contains(value.refreshStatus)) &&
+          _releasePolls++ < 12) {
+        _releasePoll = Timer(const Duration(seconds: 5), _loadReleases);
+      }
+    }, onError: (Object _, StackTrace __) {}));
   }
 
   @override
   void dispose() {
-    region.removeListener(_regionChanged);
-    if (widget.region == null) region.dispose();
-    requestVersion++;
-    for (final timer in timers.values) {
-      timer.cancel();
-    }
-    chartScroll.dispose();
-    releaseScroll.dispose();
+    _releasePoll?.cancel();
+    _soundPoll?.cancel();
     super.dispose();
   }
+
+  void _open(String kind, String id, String title,
+      {Map<String, dynamic>? seed}) {
+    if (id.isEmpty) return;
+    final current = _details.lastOrNull;
+    if (current?.kind == kind && current?.id == id) return;
+    setState(() => _details.add((kind: kind, id: id, title: title, seed: seed)));
+  }
+
+  @override
+  Widget build(BuildContext context) => BrowsePageStack(children: [
+    _buildExplore(),
+    for (final (index, opened) in _details.indexed)
+      CatalogDetail(
+        key: ValueKey('${opened.kind}:${opened.id}'),
+        api: widget.api,
+        player: widget.player,
+        active: widget.active && index == _details.length - 1,
+        kind: opened.kind,
+        id: opened.id,
+        title: opened.title,
+        initialItem: opened.seed,
+        onLike: widget.onLike,
+        isLiked: widget.isLiked,
+        onAddToPlaylist: widget.onAddToPlaylist,
+        isAlbumSaved: (album) => widget.savedAlbums.any(
+            (item) => catalogAlbumId(item) == catalogAlbumId(album)),
+        onSaveAlbum: widget.onSaveAlbum,
+        onOpen: _open,
+        onBack: () => setState(() { _details.removeLast(); }),
+      ),
+  ]);
+
+  Widget _buildExplore() {
+    final wide = MediaQuery.sizeOf(context).width >= 850;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(wide ? 36 : 16, 10, wide ? 36 : 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Explore', style: NeatieDesign.display(wide ? 54 : 36)),
+          const SizedBox(height: 12),
+          Wrap(spacing: 8, children: [
+            if (soundCharts.isNotEmpty) ChoiceChip(
+              label: const Text('TikTok Trending'),
+              selected: view == 'tiktok',
+              onSelected: (_) {
+                _releasePoll?.cancel();
+                setState(() => view = 'tiktok');
+              },
+            ),
+            ChoiceChip(
+              label: const Text('Charts'),
+              selected: view == 'charts',
+              onSelected: (_) {
+                _releasePoll?.cancel();
+                setState(() => view = 'charts');
+              },
+            ),
+            ChoiceChip(
+              label: const Text('New Releases'),
+              selected: view == 'releases',
+              onSelected: (_) {
+                setState(() => view = 'releases');
+                _releasePolls = 0;
+                _loadReleases();
+              },
+            ),
+          ]),
+          const SizedBox(height: 12),
+          Expanded(child: switch (view) {
+            'charts' => _charts(),
+            'tiktok' => _tiktok(),
+            _ => _releases(),
+          }),
+        ],
+      ),
+    );
+  }
+
+  Widget _tiktok() => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Wrap(spacing: 8, children: [
+        for (final entry in soundRegions.entries)
+          if (soundCharts.containsKey(entry.key)) ChoiceChip(
+            label: Text(entry.value),
+            selected: soundRegion == entry.key,
+            onSelected: (_) => setState(() => soundRegion = entry.key),
+          ),
+      ]),
+      Expanded(child: widget.active ? ChartDetail(
+        key: ValueKey('tiktok:$soundRegion'),
+        embedded: true,
+        api: widget.api,
+        player: widget.player,
+        query: ChartQuery(country: soundRegion, source: 'tiktok', range: 'day'),
+        initial: soundCharts[soundRegion],
+        title: soundRegion == 'VN' ? 'Rising Sounds in Vietnam' : 'TikTok Viral Sounds · Global',
+        onLike: widget.onLike,
+        isLiked: widget.isLiked,
+        isActive: () => mounted && widget.active && view == 'tiktok',
+      ) : const SizedBox.shrink()),
+    ],
+  );
+
+  Widget _charts() => ListenableBuilder(
+        listenable: widget.region,
+        builder: (context, _) {
+          final region = widget.region;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(spacing: 12, runSpacing: 8, children: [
+                SizedBox(
+                  width: 156,
+                  child: DropdownButtonFormField<String>(
+                    key: ValueKey(region.selection),
+                    initialValue: region.selection,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                        labelText: 'Region', isDense: true),
+                    items: [
+                      const DropdownMenuItem(
+                          value: 'AUTO', child: Text('Automatic')),
+                      for (final entry in chartCountries.entries)
+                        DropdownMenuItem(
+                            value: entry.key, child: Text(entry.value)),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) unawaited(region.choose(value));
+                    },
+                  ),
+                ),
+                SizedBox(
+                  width: 155,
+                  child: DropdownButtonFormField<String>(
+                    initialValue: source,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                        labelText: 'Source', isDense: true),
+                    items: [
+                      for (final entry in sources.entries)
+                        DropdownMenuItem(
+                            value: entry.key, child: Text(entry.value)),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) setState(() => source = value);
+                    },
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 6),
+              Expanded(
+                  child: widget.active
+                      ? ChartDetail(
+                          key: ValueKey('${region.country}:$source'),
+                          embedded: true,
+                          api: widget.api,
+                          player: widget.player,
+                          query: ChartQuery(
+                              country: region.country, source: source),
+                          title: source == 'all'
+                              ? '${chartCountries[region.country] ?? region.country} Top 60'
+                              : sources[source]!,
+                          onLike: widget.onLike,
+                          isLiked: widget.isLiked,
+                          onAddToPlaylist: widget.onAddToPlaylist,
+                          onDownload: widget.onDownload,
+                          isActive: () =>
+                              mounted && widget.active && view == 'charts',
+                        )
+                      : const SizedBox.shrink()),
+            ],
+          );
+        },
+      );
+
+  Widget _releases() => FutureBuilder<NewReleasesSnapshot>(
+        future: releases,
+        builder: (context, snapshot) {
+          final entries = [
+            for (final entry
+                in snapshot.data?.entries ?? const <NewReleaseEntry>[])
+              if (entry.raw['entry_type'] == kind &&
+                  (!forYou ||
+                      widget.affinityArtists
+                          .contains(entry.artist.trim().toLowerCase())) &&
+                  (kind != 'album' || entry.raw['detail_ready'] == true))
+                entry,
+          ]..sort((a, b) => b.releaseDate.compareTo(a.releaseDate));
+          final loading = snapshot.connectionState == ConnectionState.waiting;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(children: [
+                Expanded(
+                    child: Wrap(spacing: 8, children: [
+                  for (final (value, label) in [
+                    ('album', 'Albums'),
+                    ('track', 'Singles')
+                  ])
+                    ChoiceChip(
+                      label: Text(label),
+                      selected: kind == value,
+                      onSelected: (_) => setState(() => kind = value),
+                    ),
+                  if (widget.affinityArtists.isNotEmpty)
+                    FilterChip(
+                      label: const Text('For You'),
+                      selected: forYou,
+                      onSelected: (value) => setState(() => forYou = value),
+                    ),
+                ])),
+                IconButton(
+                  tooltip: 'Refresh new releases',
+                  icon: const Icon(Icons.refresh_rounded),
+                  onPressed:
+                      loading ? null : () => _loadReleases(refresh: true),
+                ),
+              ]),
+              const SizedBox(height: 16),
+              Expanded(
+                  child: entries.isEmpty
+                      ? Center(
+                          child: loading
+                              ? const NeatieLoading(
+                                  label: 'Loading new releases',
+                                  showLabel: true)
+                              : Text(snapshot.hasError
+                                  ? 'New releases could not load.'
+                                  : snapshot.data?.status == 'preparing'
+                                      ? 'Preparing new releases…'
+                                      : forYou
+                                          ? 'No recent releases match your artists.'
+                                          : 'No new releases are available yet.'))
+                      : GridView.builder(
+                          key: PageStorageKey('explore-releases:$kind:$forYou'),
+                          padding: const EdgeInsets.only(bottom: 20),
+                          gridDelegate:
+                              const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 230,
+                            mainAxisExtent: 244,
+                            mainAxisSpacing: 14,
+                            crossAxisSpacing: 14,
+                          ),
+                          itemCount: entries.length,
+                          itemBuilder: (context, index) {
+                            final entry = entries[index];
+                            return EditorialSurface(
+                                child: Material(
+                              color: Colors.transparent,
+                              child: InkWell(
+                                onTap: () {
+                                  if (kind == 'album') {
+                                    _open('album', entry.id, entry.title,
+                                        seed: entry.raw);
+                                  } else {
+                                    unawaited(widget.player.startQueue(
+                                      [
+                                        for (final song in entries)
+                                          normalizeTrack({
+                                            ...song.raw,
+                                            'channel': song.artist,
+                                          })
+                                      ],
+                                      index,
+                                      'New Releases',
+                                    ));
+                                  }
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.all(10),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Expanded(
+                                          child: LayoutBuilder(
+                                              builder: (context, bounds) =>
+                                                  Align(
+                                                      alignment:
+                                                          Alignment.center,
+                                                      child: HomeArtwork(
+                                                        api: widget.api.api,
+                                                        item: entry.raw,
+                                                        kind: kind,
+                                                        size: bounds.maxWidth <
+                                                                bounds.maxHeight
+                                                            ? bounds.maxWidth
+                                                            : bounds.maxHeight,
+                                                      )))),
+                                      const SizedBox(height: 8),
+                                      Text(entry.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis),
+                                      Text(entry.artist,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              color: NeatieDesign.muted)),
+                                      if (entry.releaseDate.isNotEmpty)
+                                        Text(entry.releaseDate,
+                                            style: const TextStyle(
+                                                color: NeatieDesign.muted,
+                                                fontSize: 11)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ));
+                          },
+                        )),
+            ],
+          );
+        },
+      );
 }

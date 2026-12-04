@@ -5,6 +5,7 @@ from dataclasses import replace
 from typing import Any, Callable, Dict, Iterable, List, Sequence, Set, Tuple, TypeVar
 import hashlib
 import re
+import time
 
 from .admission import (
     DISCOVERY_ROWS,
@@ -12,9 +13,9 @@ from .admission import (
     candidate_profile_compatibility,
 )
 from .allocation import allocate_home_rows
-from .candidates import album_name, artist_name, item_signature, metadata_text, normalize_text, track_id
+from .candidates import album_name, artist_name, is_recommendation_excluded, item_signature, metadata_text, music_genre_label, normalize_text, track_id
 from .config import LANE_ORDER, LANE_RECIPES, ROW_RECIPES
-from ..domain.catalog import normalize_artist_name
+from ..domain.catalog import artist_credit, normalize_artist_name
 from .schema import DiscoveryCandidate, DiscoveryRow, LaneRecipe, RowRecipe, TasteProfile, composition_fact, composition_facts
 
 
@@ -163,6 +164,8 @@ def _negative_feedback_penalty(item: Dict[str, Any], taste: TasteProfile) -> Tup
     feedback = _negative_feedback_by_type(taste)
     if not feedback:
         return 0.0, False
+    if is_recommendation_excluded(item, feedback):
+        return 0.0, True
     weights = {
         "exact_track": 3.4,
         "duplicate_track": 2.2,
@@ -376,13 +379,27 @@ def _listened_album_keys(taste: TasteProfile) -> Tuple[Set[str], Set[str]]:
         if normalize_text(value)
     }
     exact: Set[str] = set()
-    for track in taste.recent_tracks + taste.top_tracks + taste.last_played_tracks + taste.anchor_tracks:
+    for track in (*taste.recent_tracks, *taste.top_tracks, *taste.last_played_tracks,
+                  *taste.anchor_tracks, *taste.frequent_tracks, *taste.full_history_tracks):
         title = normalize_text(album_name(track))
         artist = normalize_text(artist_name(track))
         if title:
             titles.add(title)
             exact.add(f"{title}|{artist}")
     return titles, exact
+
+
+@composition_fact
+def listening_album_ids(taste: TasteProfile) -> dict[str, set[str]]:
+    albums: dict[str, set[str]] = defaultdict(set)
+    for track in (*taste.anchor_tracks, *taste.frequent_tracks, *taste.top_tracks,
+                  *taste.recent_tracks, *taste.full_history_tracks):
+        artist = normalize_artist_name(artist_name(track))
+        album = str(track.get("album_id") or track.get("album_browse_id") or "")
+        album = album.strip().removeprefix("ytmusic:album:")
+        if artist and album:
+            albums[artist].add(album.casefold())
+    return albums
 
 
 @composition_fact
@@ -746,6 +763,7 @@ def _candidate_is_admitted(
     taste: TasteProfile,
     *,
     row_kind: str,
+    verified_recording_theme: bool = False,
 ) -> bool:
     _penalty, hard_suppressed = _negative_feedback_penalty(candidate.item, taste)
     recommendation_path = _candidate_recommendation_path(candidate)
@@ -760,6 +778,7 @@ def _candidate_is_admitted(
         taste_match=taste_match,
         strong_personal_match=strong_personal_match,
         negative_suppressed=hard_suppressed,
+        verified_recording_theme=verified_recording_theme,
     )
     candidate.item.update(compatibility.diagnostics())
     return compatibility.allowed
@@ -812,20 +831,31 @@ def _lane_score(
     return score, True
 
 
-def _lane_positive_match(candidate: DiscoveryCandidate, lane_id: str) -> bool:
-    lane = LANE_RECIPES.get(lane_id)
-    if lane is None or lane_id == "all":
-        return True
-    text = metadata_text(candidate.item)
-    return any(_contains_token_phrase(text, hint) for hint in lane.positive_hints)
-
-
 def _item_lane_positive_match(item: Dict[str, Any], lane_id: str) -> bool:
+    from .track_tags import recording_tags
+
     lane = LANE_RECIPES.get(lane_id)
     if lane is None or lane_id == "all":
         return True
-    text = metadata_text(item)
-    return any(_contains_token_phrase(text, hint) for hint in lane.positive_hints)
+    tags = []
+    query_tag = normalize_text(item.get("structured_tag"))
+    for key in ("genre", "genres", "subgenre", "discovery_genres", "track_type_tags"):
+        values = item.get(key)
+        tags.extend(normalize_text(tag) for tag in (values if isinstance(values, list) else [values])
+                    if isinstance(tag, str) and normalize_text(tag) != query_tag)
+    text = " ".join(tags)
+    if any(_contains_token_phrase(text, hint) for hint in lane.negative_hints):
+        return False
+    observed = recording_tags(item)
+    if lane_id == "workout":
+        return bool(observed & {"workout", "workout music", "training", "gym", "fitness", "hiit"})
+    if lane_id == "focus" and observed & {"ambient", "study", "study music", "focus", "background music"}:
+        return True
+    if lane_id == "chill" and observed & {"lo-fi", "lofi", "lo fi", "lofi hip hop", "chillout"}:
+        return True
+    text = " ".join([text, *sorted(observed)])
+    hints = lane.positive_hints
+    return any(_contains_token_phrase(text, hint) for hint in hints)
 
 
 def _score_candidate(
@@ -877,7 +907,7 @@ def _score_candidate(
         score += (compatibility.score - 0.5) * 1.15
     artist_key = normalize_text(artist_name(candidate.item))
     if artist_key and artist_key in _taste_artist_keys(taste):
-        score += 0.7
+        score += 0.25 if row.kind in {"quiet_picks", "personal_mix_slice"} else 0.7
     item_id = track_id(candidate.item)
     in_history = item_id and item_id in _history_track_ids(taste)
     if row.kind in DISCOVERY_ROWS and in_history:
@@ -906,10 +936,8 @@ def _score_candidate(
     if row.kind == "quiet_picks":
         if candidate.source in {"similarity", "artist_graph"}:
             score += 1.25
-        if artist_key and artist_key in _taste_artist_keys(taste):
-            score += 0.55
         if not _candidate_matches_taste(candidate, taste):
-            score -= 4.0
+            score -= 0.75  # This path already requires an admitted relationship.
     lane_delta, lane_allowed = _lane_score(candidate, lane, taste)
     return score + lane_delta, lane_allowed
 
@@ -936,10 +964,12 @@ def _select_diverse(
     if row_kind == "quiet_picks":
         max_same_artist = 4
         max_same_album = 2
-    if row_kind in {"personal_mix_slice", "personal_replay_slice"}:
+    if row_kind == "personal_mix_slice":
         # These are ranked reservoirs for several cards, not one visible
-        # shelf. A two-track artist cap here starves all five mixes together.
-        # Card-level diversity is enforced by the allocator below.
+        # shelf. Leave room for related artists below the top-scoring catalog.
+        max_same_artist = 8
+        max_same_album = 4
+    if row_kind == "personal_replay_slice":
         max_same_artist = max(limit, 1)
         max_same_album = max(limit, 1)
     for _score, candidate in scored:
@@ -1025,7 +1055,10 @@ def rank_tracks(
     scored: List[Tuple[float, DiscoveryCandidate]] = []
     history_ids = _history_track_ids(taste)
     for candidate in candidates:
-        if row.kind in DISCOVERY_ROWS and track_id(candidate.item) in history_ids:
+        if not _item_lane_positive_match(candidate.item, lane_id):
+            continue
+        if (row.kind in DISCOVERY_ROWS and row.kind != "because_you_played"
+                and track_id(candidate.item) in history_ids):
             continue
         if not _candidate_is_admitted(candidate, taste, row_kind=row.kind):
             continue
@@ -1104,15 +1137,12 @@ def _rank_lane_rescue_tracks(
     candidates = _collect_candidates(pools, row.candidate_sources, item_type="track")
     scored: List[Tuple[float, DiscoveryCandidate]] = []
     for candidate in candidates:
-        base_score, _allowed = _score_candidate(candidate, row=row, taste=taste, lane=None)
-        lane_delta, lane_allowed = _lane_score(candidate, lane, taste)
-        text = metadata_text(candidate.item)
-        if lane_id == "workout" and not lane_allowed:
+        if not _item_lane_positive_match(candidate.item, lane_id):
             continue
-        if lane_id == "workout" and not _lane_positive_match(candidate, lane_id):
-            base_score -= 0.65
-        elif lane_id != "all" and lane_delta <= 0:
-            base_score -= 0.45
+        base_score, allowed = _score_candidate(candidate, row=row, taste=taste, lane=None)
+        lane_delta, lane_allowed = _lane_score(candidate, lane, taste)
+        if lane_id != "all" and (not allowed or not lane_allowed):
+            continue
         scored.append((base_score + lane_delta, candidate))
     scored.sort(key=lambda item: item[0], reverse=True)
     return _select_diverse(
@@ -1143,7 +1173,8 @@ def rank_albums(
     preferred_track_ids = set(preferred_track_ids or set())
     exclude_album_keys = set(exclude_album_keys or set())
     avoid_identities = _avoid_ids(taste)
-    listened_album_titles, listened_album_exact = _listened_album_keys(taste)
+    _, listened_album_exact = _listened_album_keys(taste)
+    heard_album_ids = listening_album_ids(taste)
     other_shelf_artists = set(other_shelf_artists or ())
     familiar_artists = {normalize_text(value) for value in [*taste.listened_artists, *taste.top_artists]} | {
         normalize_text(artist_name(track)) for track in
@@ -1186,10 +1217,13 @@ def rank_albums(
             "unknown": -0.5,
         }.get(authority, -0.15)
         album_key = f"{title}|{artist}"
-        if album_key in listened_album_exact:
-            score -= 5.0
-        elif title in listened_album_titles:
-            score -= 2.25
+        ids = {str(item.get(key) or "").strip().removeprefix("ytmusic:album:").casefold()
+               for key in ("id", "album_id", "browseId")}
+        ids.discard("")
+        from_listening = bool(
+            artist and (album_key in listened_album_exact
+                        or ids & heard_album_ids.get(normalize_artist_name(artist), set()))
+        )
         source_track_id = str(item.get("source_track_id") or "").strip()
         if row.kind in {"featured_new_albums", "recommended_albums"}:
             admitted, relation_reason, relation_bonus = _album_taste_relation(
@@ -1201,8 +1235,13 @@ def rank_albums(
             )
             item["album_relation_reason"] = relation_reason
             item["album_relation_score"] = round(relation_bonus, 4)
-            if not admitted and not taste.is_cold_start:
+            if not admitted and not taste.is_cold_start and not from_listening:
                 continue
+            if from_listening:
+                item["home_from_listening"] = True
+                item["album_relation_reason"] = "history_track_album"
+                relation_reason = "history_track_album"
+                score += 3.0
             if row.kind == "featured_new_albums" and not taste.is_cold_start:
                 strong_featured_relations = {
                     "known_artist",
@@ -1292,20 +1331,12 @@ def rank_albums(
     # Reuse remains possible when the available inventory is shallow.
     scored = [entry for entry in scored if normalize_text(artist_name(entry[1].item)) not in other_shelf_artists] + [
         entry for entry in scored if normalize_text(artist_name(entry[1].item)) in other_shelf_artists]
-    if row.kind == "recommended_albums":
-        fresh_scored: List[Tuple[float, DiscoveryCandidate]] = []
-        listened_scored: List[Tuple[float, DiscoveryCandidate]] = []
-        for score_value, candidate in scored:
-            item = candidate.item
-            title = normalize_text(item.get("title"))
-            artist = normalize_text(item.get("artist"))
-            exact_key = f"{title}|{artist}" if title else ""
-            if exact_key in listened_album_exact or title in listened_album_titles:
-                listened_scored.append((score_value, candidate))
-            else:
-                fresh_scored.append((score_value, candidate))
-        if fresh_scored:
-            scored = [*fresh_scored, *listened_scored]
+    if row.kind in {"recommended_albums", "featured_new_albums"}:
+        scored = balance_exposure(
+            [(len(scored) - index, candidate) for index, (_, candidate) in enumerate(scored)],
+            lambda candidate: candidate.item.get("home_from_listening") is not True,
+            relevance_margin=None,
+        )
     output: List[Dict[str, Any]] = []
     artist_counts: Dict[str, int] = defaultdict(int)
     max_per_artist = 1 if row.kind == "featured_new_albums" else 2
@@ -1369,20 +1400,41 @@ def rank_artists(
     taste: TasteProfile,
     row: RowRecipe,
 ) -> List[Dict[str, Any]]:
-    projected = list(admitted_artist_candidates(pools, taste))
+    activity = {}
+    for track in (*taste.anchor_tracks, *taste.recent_tracks, *taste.frequent_tracks,
+                  *taste.top_tracks, *taste.full_history_tracks):
+        identity = _artist_identity(track)
+        if not identity:
+            continue
+        score = 1 + min(6, _number(track.get("play_count")))
+        if track in taste.anchor_tracks:
+            score += 2
+        if identity not in activity or activity[identity].score < score:
+            activity[identity] = DiscoveryCandidate(
+                item=track, source="history", item_type="track", score=score,
+            )
+    projected = [*admitted_artist_candidates(pools, taste),
+                 *admitted_artist_candidates({"history": list(activity.values())},
+                                             taste, source_pools=("history",))]
     counts: Counter[str] = Counter()
     thumbnails: Dict[str, str] = {}
     labels: Dict[str, str] = {}
     ids: Dict[str, str] = {}
     metadata: Dict[str, Dict[str, Any]] = {}
-    taste_artists = _taste_artist_keys(taste)
+    taste_artists = _taste_artist_keys(taste) | {
+        normalize_text(artist_name(candidate.item)) for candidate in activity.values()
+    }
     for candidate in projected:
         item = candidate.item
         name = _artist_candidate_name(item)
         name_key = _artist_key(name)
         if not name_key:
             continue
-        identity = _artist_identity(item) or str(item.get("id") or name_key)
+        identity = _artist_identity(item)
+        anchor = normalize_text(item.get("related_to_artist"))
+        graph = {normalize_text(value) for value in item.get("artist_graph_keys") or []}
+        if not identity or not (normalize_text(name) in taste_artists or anchor in taste_artists or graph & taste_artists):
+            continue
         # Homonymous credits with different provider IDs do not share portraits.
         key = identity
         weight = candidate.score + SOURCE_WEIGHTS.get(candidate.source.split("+")[0], 0.0)
@@ -1414,6 +1466,10 @@ def rank_artists(
         ]
         exposed = [entry for entry in ranked if entry not in fresh]
         ranked = [*fresh, *exposed]
+    ranked = [(key, counts[key]) for _, key in balance_exposure(
+        [(len(ranked) - index, key) for index, (key, _) in enumerate(ranked)],
+        lambda key: key not in activity, relevance_margin=None,
+    )]
     output: List[Dict[str, Any]] = []
     for key, score in ranked[: row.max_items]:
         output.append(
@@ -1423,6 +1479,7 @@ def rank_artists(
                 "name": labels.get(key) or key.title(),
                 "thumbnail": thumbnails.get(key) or "",
                 "score": float(score),
+                "home_artist_relevance_verified": True,
             }
         )
     return output
@@ -1527,17 +1584,33 @@ def _artist_specific_thumbnail(item: Dict[str, Any]) -> str:
 def build_personal_mixes(
     pools: Dict[str, List[DiscoveryCandidate]],
     taste: TasteProfile,
+    *,
+    relationship_only: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    from .inventory import recommendation_track_identities
+    from .track_tags import recording_tags
+    from .home_collections import has_home_playback_proof
+
+    listened = set().union(*(recommendation_track_identities(track) for track in [
+        *taste.full_history_tracks, *taste.recent_tracks, *taste.top_tracks,
+        *taste.last_played_tracks, *taste.frequent_tracks,
+    ]))
+    def is_familiar(track):
+        return bool(recommendation_track_identities(track) & listened)
+
     base = ROW_RECIPES["made_for_you"]
     definitions = [
-        ("daily_mix_1", "Daily Mix 1", "Favorites and close neighbors.", ("profile_spine", "similarity", "artist_graph", "discovery_universe"), True),
-        ("daily_mix_2", "Daily Mix 2", "Taste-shaped genre discoveries.", ("genre_mood", "similarity", "profile_spine", "discovery_universe"), True),
-        ("daily_mix_3", "Daily Mix 3", "Adjacent artists and less-played picks.", ("artist_graph", "similarity", "profile_spine", "collaborative", "discovery_universe"), True),
-        ("picked_again", "Picked again", "Familiar tracks worth returning to.", ("history", "profile_spine", "similarity"), False),
-        ("fresh_for_you", "Fresh for you", "A wider exploration of your music orbit.", ("genre_mood", "popularity", "collaborative", "similarity", "discovery_universe"), True),
+        ("daily_mix_1", ("profile_spine", "similarity", "artist_graph", "discovery_universe"), True),
+        ("daily_mix_2", ("genre_mood", "similarity", "profile_spine", "discovery_universe"), True),
+        ("daily_mix_3", ("artist_graph", "similarity", "profile_spine", "collaborative", "discovery_universe"), True),
+        ("picked_again", ("history", "profile_spine", "similarity"), False),
+        ("fresh_for_you", ("genre_mood", "popularity", "collaborative", "similarity", "discovery_universe"), True),
     ]
-    min_tracks = 8
-    target_tracks = 24
+    if relationship_only:
+        definitions = [("daily_mix_1", ("artist_graph", "similarity", "discovery_universe"), True)]
+    min_tracks = 12 if relationship_only else 8
+    target_tracks = 47 if relationship_only else 24
+    discovery_reserve = 192
     max_deep_overlap = max(1, int(target_tracks * 0.20))
     track_counts: Dict[str, int] = {}
     candidate_counts: Dict[str, int] = {}
@@ -1548,8 +1621,9 @@ def build_personal_mixes(
         base,
         kind="personal_mix_slice",
         item_type="track",
-        candidate_sources=base.candidate_sources,
-        max_items=96,
+        candidate_sources=(*base.candidate_sources, "genre_mood", "discovery_universe",
+                           *(pool for pool in pools if pool.startswith("lane_"))),
+        max_items=discovery_reserve,
     )
     replay_recipe = replace(
         base,
@@ -1558,7 +1632,7 @@ def build_personal_mixes(
         candidate_sources=("history", "profile_spine", "similarity"),
         max_items=96,
     )
-    global_discovery = rank_tracks(pools, taste, discovery_recipe, limit=96)
+    global_discovery = rank_tracks(pools, taste, discovery_recipe, limit=discovery_reserve)
     global_replay = rank_tracks(pools, taste, replay_recipe, limit=96)
     history_recipe = replace(
         replay_recipe,
@@ -1573,21 +1647,29 @@ def build_personal_mixes(
         max(base.max_items - len(definitions), 0),
         discovery_visible_budget // min_tracks,
     )
+    if relationship_only:
+        extra_mix_count = 0
     def structured_genres(track: Dict[str, Any]) -> Set[str]:
+        tags = recording_tags(track)
+        query_tag = str(track.get("structured_tag") or "").strip().casefold()
         return {
-            normalize_text(value)
-            for key in ("genre", "subgenre", "genres", "discovery_genres", "styles")
-            for value in (
+            label
+            for value in [*tags, *(
+                value
+                for key in ("genre", "subgenre", "genres", "discovery_genres", "styles")
+                for value in (
                 track.get(key)
                 if isinstance(track.get(key), (list, tuple, set))
                 else [track.get(key)]
-            )
-            if normalize_text(value)
+                )
+                if str(value).strip().casefold() != query_tag
+            )]
+            if (label := music_genre_label(value))
         }
 
     genre_candidates: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for track in global_discovery:
-        for genre in structured_genres(track):
+        for genre in sorted(structured_genres(track)):
             genre_candidates[genre].append(track)
 
     used_genre_signatures: Set[Tuple[str, ...]] = set()
@@ -1617,8 +1699,6 @@ def build_personal_mixes(
         definitions.append(
             (
                 mix_id,
-                f"{genre.title()} Mix",
-                f"More from your {genre} orbit.",
                 ("genre_mood", "similarity", "artist_graph", "discovery_universe"),
                 True,
             )
@@ -1634,8 +1714,6 @@ def build_personal_mixes(
         definitions.append(
             (
                 mix_id,
-                f"Discovery Mix {dynamic_index}",
-                "More unplayed tracks connected to your taste.",
                 ("similarity", "artist_graph", "genre_mood", "collaborative", "discovery_universe"),
                 True,
             )
@@ -1653,14 +1731,16 @@ def build_personal_mixes(
         return canonical or item_signature(track)
 
     candidate_lists: Dict[str, List[Dict[str, Any]]] = {}
+    mix_themes: Dict[str, Dict[Tuple[str, str], List[Dict[str, Any]]]] = {}
+    taste_artist_keys = _taste_artist_keys(taste)
     selected: Dict[str, List[Dict[str, Any]]] = {
-        mix_id: [] for mix_id, _title, _subtitle, _sources, _discovery in definitions
+        mix_id: [] for mix_id, _sources, _discovery in definitions
     }
     selected_signatures: Dict[str, Set[str]] = {
         mix_id: set() for mix_id in selected
     }
     theme_uses: Dict[Tuple[str, str], int] = defaultdict(int)
-    for mix_id, _title, _subtitle, sources, discovery_mix in definitions:
+    for mix_id, sources, discovery_mix in definitions:
         recipe = replace(
             base,
             kind="personal_mix_slice" if discovery_mix else "personal_replay_slice",
@@ -1688,6 +1768,11 @@ def build_personal_mixes(
         merged: List[Dict[str, Any]] = []
         seen: Set[str] = set()
         for track in ranked_inputs:
+            if relationship_only and not has_home_playback_proof(
+                DiscoveryCandidate(track, "similarity"),
+                taste.source_profile.get("recommendation_exposure_clock") or time.time(),
+            ):
+                continue
             track_signature = signature(track)
             if not track_signature or track_signature in seen:
                 continue
@@ -1696,33 +1781,27 @@ def build_personal_mixes(
         if discovery_mix:
             themes: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
             for track in merged:
-                for genre in sorted(structured_genres(track)):
-                    themes[("genre", genre)].append(track)
-                graph_keys = track.get("artist_graph_keys")
-                if isinstance(graph_keys, (list, tuple, set)):
-                    for key in sorted({normalize_text(value) for value in graph_keys} - {""}):
-                        themes[("artist_graph", key)].append(track)
+                if not relationship_only:
+                    for genre in sorted(structured_genres(track)):
+                        themes[("genre", genre)].append(track)
+                graph_values = track.get("artist_graph_keys")
+                graph_keys = {
+                    normalize_text(value) for value in graph_values
+                } if isinstance(graph_values, (list, tuple, set)) else set()
+                anchor = normalize_text(track.get("related_to_artist"))
+                path = track.get("recommendation_path")
+                if anchor in taste_artist_keys and (
+                    (path == "artist_neighbor" and track.get("relationship_evidence"))
+                    or (path == "track_radio" and track.get("related_to_track"))
+                ):
+                    graph_keys.add(anchor)
+                for key in sorted(graph_keys - {""}):
+                    themes[("artist_graph", key)].append(track)
             named_genre = mix_genres.get(mix_id)
-            if named_genre:
-                theme = ("genre", named_genre)
-            else:
-                viable = [
-                    key for key, tracks in themes.items()
-                    if len(tracks) >= min_tracks and len({
-                        normalize_text(artist_name(track)) for track in tracks
-                        if artist_name(track)
-                    }) >= (min_tracks + 1) // 2
-                ]
-                theme = min(
-                    viable,
-                    key=lambda key: (theme_uses[key], key[0] != "genre"),
-                    default=None,
-                )
-            if theme is None:
-                merged = []
-            else:
-                theme_uses[theme] += 1
-                merged = themes[theme]
+            mix_themes[mix_id] = {
+                key: tracks for key, tracks in themes.items()
+                if len(tracks) >= min_tracks and (not named_genre or key == ("genre", named_genre))
+            }
         candidate_lists[mix_id] = merged
 
     # Reserve complete previews before filling any mix beyond the preview.
@@ -1741,27 +1820,48 @@ def build_personal_mixes(
         mix_artist_counts[mix_id][normalize_text(artist_name(track))] += 1
         mix_album_counts[mix_id][normalize_text(album_name(track))] += 1
 
-    for mix_id, _title, _subtitle, _sources, _discovery in definitions:
+    selected_themes = {}
+    for mix_id, _sources, discovery_mix in definitions:
         preview = selected[mix_id]
         preview_signatures = selected_signatures[mix_id]
-        for track in candidate_lists[mix_id]:
-            track_signature = signature(track)
-            if (track_signature in visible_used or
-                    not diversity_allows(mix_id, track, visible=True)):
-                continue
-            preview.append(track)
-            preview_signatures.add(track_signature)
-            count_diversity(mix_id, track)
+        themes = mix_themes.get(mix_id, {})
+        options = sorted(themes, key=lambda key: (theme_uses[key], key[0] != "genre", key))
+        track_lists = [(key, themes[key]) for key in options] if discovery_mix else [
+            (None, candidate_lists[mix_id]),
+        ]
+        best_count = 0
+        for theme, tracks in track_lists:
+            for track in tracks:
+                track_signature = signature(track)
+                if ((discovery_mix and is_familiar(track)) or
+                        track_signature in visible_used or
+                        not diversity_allows(mix_id, track, visible=True)):
+                    continue
+                preview.append(track)
+                preview_signatures.add(track_signature)
+                count_diversity(mix_id, track)
+                if len(preview) == min_tracks:
+                    break
             if len(preview) == min_tracks:
                 visible_used.update(preview_signatures)
+                candidate_lists[mix_id] = tracks
+                if theme is not None:
+                    theme_uses[theme] += 1
+                    selected_themes[mix_id] = theme
                 break
+            best_count = max(best_count, len(preview))
+            preview.clear()
+            preview_signatures.clear()
+            mix_artist_counts[mix_id].clear()
+            mix_album_counts[mix_id].clear()
         if len(preview) < min_tracks:
-            rejection_reasons[mix_id] = f"below_min_unique_tracks:{len(preview)}/{min_tracks}"
+            rejection_reasons[mix_id] = f"below_min_unique_tracks:{best_count}/{min_tracks}"
 
     occurrence_counts: Counter[str] = Counter(visible_used)
     complete_mix_ids = [
         mix_id for mix_id, tracks in selected.items() if len(tracks) >= min_tracks
     ]
+    discovery_ids = {mix_id for mix_id, _, is_discovery in definitions if is_discovery}
 
     # Grow deeper catalogues with unused tracks first, shared tracks second.
     # Shared deep tracks are bounded and no recording can occur in more than
@@ -1773,6 +1873,7 @@ def build_personal_mixes(
             track_signature = signature(track)
             if (
                 not track_signature
+                or (mix_id in discovery_ids and is_familiar(track))
                 or track_signature in selected_signatures[mix_id]
                 or occurrence_counts[track_signature] > 0
                 or not diversity_allows(mix_id, track, visible=False)
@@ -1795,6 +1896,7 @@ def build_personal_mixes(
             track_signature = signature(track)
             if (
                 not track_signature
+                or (mix_id in discovery_ids and is_familiar(track))
                 or track_signature in selected_signatures[mix_id]
                 or occurrence_counts[track_signature] <= 0
                 or occurrence_counts[track_signature] >= 2
@@ -1809,9 +1911,10 @@ def build_personal_mixes(
 
     mixes: List[Dict[str, Any]] = []
     history_ids = _history_track_ids(taste)
+    used_titles: set[str] = set()
     discovery_track_total = 0
     discovery_unplayed_total = 0
-    for mix_id, title, subtitle, _sources, discovery_mix in definitions:
+    for mix_id, _sources, discovery_mix in definitions:
         tracks = selected[mix_id]
         if len(tracks) < min_tracks:
             rejection_reasons.setdefault(
@@ -1819,7 +1922,63 @@ def build_personal_mixes(
                 f"below_min_tracks:{len(tracks)}/{min_tracks}",
             )
             continue
+        if discovery_mix:
+            additions = []
+            for track in candidate_lists[mix_id]:
+                key = signature(track)
+                if (not key or occurrence_counts[key] or not is_familiar(track)
+                        or not diversity_allows(mix_id, track, visible=True)):
+                    continue
+                additions.append(track)
+                occurrence_counts[key] += 1
+                count_diversity(mix_id, track)
+                if len(additions) == 3:
+                    break
+            for position, track in enumerate(additions, start=1):
+                tracks.insert(position * 4 - 1, track)
         first = tracks[0]
+        genres = Counter(genre for track in tracks for genre in structured_genres(track))
+        shared_genres = sorted(
+            (genre for genre, count in genres.items() if count * 2 >= len(tracks)),
+            key=lambda genre: (-genres[genre], genre),
+        )
+        artists: dict[str, str] = {}
+        counts: Counter[str] = Counter()
+        for track in tracks:
+            name = artist_credit(artist_name(track))
+            key = normalize_artist_name(name)
+            if key:
+                artists.setdefault(key, name)
+                counts[key] += 1
+        featured = [artists[key] for key in sorted(counts, key=lambda key: (-counts[key], key))[:3]]
+        genre = mix_genres.get(mix_id) or next(iter(shared_genres), "")
+        if genre and genres[genre] * 2 >= len(tracks):
+            title = f"{genre.title()} Sessions"
+        elif len(featured) >= 2:
+            title = f"{featured[0]} & {featured[1]}"
+        elif featured:
+            title = f"{featured[0]} Mix"
+        else:
+            title = str(first.get("title") or "Listening Mix")
+        if title in used_titles:
+            # Reuse a real track as the identifying hook for another mix with
+            # the same artists or genre. The internal collection ID stays put.
+            title = next(
+                (f"Featuring {track['title']}" for track in tracks
+                 if track.get("title") and f"Featuring {track['title']}" not in used_titles),
+                title,
+            )
+        theme = selected_themes.get(mix_id)
+        relationship_anchor = theme[1] if theme and theme[0] == "artist_graph" else ""
+        if relationship_only and relationship_anchor:
+            display_anchor = next(
+                (name for name in [*taste.listened_artists, *taste.top_artists]
+                 if normalize_text(name) == relationship_anchor),
+                relationship_anchor.title(),
+            )
+            title = f"In the orbit of {display_anchor}"
+        used_titles.add(title)
+        subtitle = " · ".join(featured)
         mixes.append(
             {
                 "id": mix_id,
@@ -1830,6 +1989,7 @@ def build_personal_mixes(
                 "tracks": tracks,
                 "items": tracks,
                 "track_count": len(tracks),
+                **({"mix_relationship_anchor": relationship_anchor} if relationship_only else {}),
             }
         )
         track_counts[mix_id] = len(tracks)
@@ -1859,6 +2019,45 @@ def build_personal_mixes(
     }
 
 
+def build_popular_radio_cards(
+    pools: Dict[str, List[DiscoveryCandidate]],
+    taste: TasteProfile,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    del taste
+    row = ROW_RECIPES["popular_radio"]
+    cards = [
+        dict(candidate.item or {})
+        for candidate in pools.get("popular_radio_cards", []) or []
+        if candidate.item_type == "radio"
+    ][: row.max_items]
+    return cards, {
+        "source": "artist_radio_inventory",
+        "card_count": len(cards),
+        "direct_card_count": sum(
+            1 for card in cards if card.get("seed_affinity") == "direct"
+        ),
+        "related_card_count": sum(
+            1 for card in cards if card.get("seed_affinity") == "related"
+        ),
+        "exploratory_card_count": sum(
+            1 for card in cards if card.get("seed_affinity") == "exploratory"
+        ),
+        # Keep the legacy name for clients that still read it, but expose the
+        # real affinity lanes so a direct-only radio is visible in diagnostics.
+        "similar_card_count": sum(
+            1 for card in cards if card.get("seed_affinity") in {"related", "similar"}
+        ),
+        "selected_discovery_count": sum(
+            1 for card in cards if card.get("seed_affinity") in {"related", "exploratory", "similar"}
+        ),
+        "novel_identity_count": int(
+            max((int(card.get("radio_novel_identity_count") or 0) for card in cards), default=0)
+        ),
+        "fresh_rotation": bool(cards and any(bool(card.get("fresh_rotation")) for card in cards)),
+        "rotation_pending": any(bool(card.get("rotation_pending")) for card in cards),
+        "supply_generation_id": str(cards[0].get("radio_supply_generation_id") or "") if cards else "",
+        "radio_discovery_cursor_next": int(cards[0].get("radio_discovery_cursor_next") or 0) if cards else 0,
+    }
 def build_home_lanes(
     pools: Dict[str, List[DiscoveryCandidate]],
     taste: TasteProfile,
@@ -1906,14 +2105,6 @@ def build_home_lanes(
         lane_pool_selected_counts[lane_id] = sum(
             1 for track in tracks if track_id(track) in lane_pool_ids
         )
-        if lane_id != "all" and len(tracks) >= LANE_RECIPES[lane_id].min_items:
-            positive_tracks = [track for track in tracks if _item_lane_positive_match(track, lane_id)]
-            if len(positive_tracks) >= max(4, LANE_RECIPES[lane_id].min_items // 2):
-                positive_ids = {track_id(track) for track in positive_tracks if track_id(track)}
-                tracks = [
-                    *positive_tracks,
-                    *[track for track in tracks if track_id(track) not in positive_ids],
-                ][: LANE_RECIPES[lane_id].target_items]
         visible_track_ids = {track_id(track) for track in tracks if track_id(track)}
         lane_albums, _has_release_metadata = rank_albums(
             pools,
@@ -1996,15 +2187,21 @@ def _finalize_allocated_rows(
 def build_rows_from_pools(
     pools: Dict[str, List[DiscoveryCandidate]],
     taste: TasteProfile,
+    *,
+    personal_mix: bool = True,
 ) -> Tuple[List[DiscoveryRow], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Any]]:
     with composition_facts():
-        return _build_rows_from_pools(pools, taste)
+        return _build_rows_from_pools(pools, taste, personal_mix=personal_mix)
 
 
 def _build_rows_from_pools(
     pools: Dict[str, List[DiscoveryCandidate]],
     taste: TasteProfile,
+    *,
+    personal_mix: bool = True,
 ) -> Tuple[List[DiscoveryRow], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    from .home_collections import build_rotation_mixes
+
     rows: List[DiscoveryRow] = []
     row_status: Dict[str, Dict[str, Any]] = {}
     selected_recent_ids: Set[str] = set()
@@ -2014,10 +2211,10 @@ def _build_rows_from_pools(
     home_lanes, home_tab_diagnostics = build_home_lanes(pools, taste)
 
     for row_kind, row in ROW_RECIPES.items():
-        if row_kind == "popular_radio":
-            continue
         if row.kind == "made_for_you":
-            items, mix_diagnostics = build_personal_mixes(pools, taste)
+            if not personal_mix:
+                continue
+            items, mix_diagnostics = build_rotation_mixes(pools, taste)
             if not items:
                 row_status[row_kind] = {
                     "status": "filtered_out",
@@ -2046,7 +2243,10 @@ def _build_rows_from_pools(
                 exclude_album_keys=excluded_album_keys,
                 other_shelf_artists=featured_artists if row.kind == 'recommended_albums' else set(),
             )
-            title = "Featured new albums" if row.kind == "featured_new_albums" and has_release_metadata else row.title
+            title = ("Featured new albums" if row.kind == "featured_new_albums"
+                     and has_release_metadata
+                     and not any(item.get("home_from_listening") for item in items)
+                     else row.title)
             if len(items) < row.min_items:
                 row_status[row_kind] = {"status": "filtered_out", "reason": "below_min_items", "count": len(items)}
                 continue
@@ -2074,6 +2274,26 @@ def _build_rows_from_pools(
                 continue
             rows.append(_row_payload(row, items))
             row_status[row_kind] = {"status": "emitted", "count": len(items)}
+            continue
+
+        if row.item_type == "radio":
+            items, radio_diagnostics = build_popular_radio_cards(pools, taste)
+            if len(items) < row.min_items:
+                row_status[row_kind] = {
+                    "status": "filtered_out",
+                    "reason": "below_min_items",
+                    "count": len(items),
+                    "diagnostics": radio_diagnostics,
+                }
+                continue
+            warnings = ["popular_radio_below_target"] if len(items) < row.min_items else []
+            rows.append(_row_payload(row, items, meta={"radio_diagnostics": radio_diagnostics, "quality_warnings": warnings}))
+            row_status[row_kind] = {
+                "status": "emitted",
+                "count": len(items),
+                "diagnostics": radio_diagnostics,
+                "warnings": warnings,
+            }
             continue
 
         if row.kind == "last_played":
@@ -2182,3 +2402,17 @@ def _row_payload(
         next_offset=min(recipe.page_size, len(visible)),
         has_more=has_more,
     )
+
+
+def _dedupe_track_dicts(items: Iterable[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    output: List[Dict[str, Any]] = []
+    seen = set()
+    for item in items or []:
+        signature = item_signature(item)
+        if not signature or signature in seen:
+            continue
+        seen.add(signature)
+        output.append(dict(item))
+        if len(output) >= limit:
+            break
+    return output

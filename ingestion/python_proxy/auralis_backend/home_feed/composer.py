@@ -14,6 +14,7 @@ from ..discovery.artifact import (
     _artifact_from_dict,
 )
 from ..discovery.config import (
+    ADAPTIVE_HOME_ROW_KINDS,
     ENGINE_MODEL_VERSION,
     FEED_PROMOTION_CONTRACT_VERSION,
     ROW_ORDER,
@@ -26,6 +27,9 @@ from ..discovery.inventory import (
     canonical_item_identity,
     recommendation_track_identities,
 )
+from ..discovery.home_collections import build_optional_home_rows, fold_single_card_rows, mix_editorial_seed
+from ..discovery.home_mix_artwork import next_mix_cover_seed
+from ..discovery.home_hypotheses import enabled as hypotheses_enabled
 from ..discovery.radio_inventory import (
     ArtistRadioInventory,
 )
@@ -33,6 +37,7 @@ from ..discovery.ranking import admitted_artist_candidates, build_rows_from_pool
 from ..discovery.schema import DiscoveryArtifact, DiscoveryRow
 from ..search.intelligence import load_catalog_artist_records, normalize_artist_name
 from ..storage.artist_artwork import attach_persisted_artist_artwork
+from .listening_mix import listening_mix_ready, prepare_listening_mix
 from .contracts import (
     ACTIVE_ARTIFACT_TTL_SECONDS,
     HOME_DISCOVERY_EXPOSURE_COOLDOWN_SECONDS,
@@ -61,7 +66,6 @@ _MUTABLE_SUCCESSOR_ROWS = {
     "featured_new_albums",
     "made_for_you",
     "because_you_played",
-    "popular_radio",
     "recommended_albums",
     "recommended_artists",
     "quiet_picks",
@@ -232,11 +236,58 @@ def _attach_inventory_portraits(
                                      if key.startswith("artwork_") or key in
                                      {"thumbnail", "canonical_artist_id", "musicbrainz_artist_id"}})
                         continue
-            if item.get('thumbnail'):
+            if str(item.get('thumbnail') or '').startswith('/artist_artwork/'):
                 continue
             matches = set().union(*(portraits.get(identity, set()) for identity in item_ids)) if item_ids else set()
             if len(matches) == 1:
                 item['thumbnail'] = next(iter(matches))
+                item['artwork_cache_status'] = 'cached'
+
+
+def qualify_home_artist_rows(rows: Sequence[DiscoveryRow]) -> list[DiscoveryRow]:
+    visible = []
+    for row in rows:
+        if row.kind == "popular":
+            continue
+        if row.kind == "recommended_artists":
+            recipe = ROW_RECIPES[row.kind]
+            items = [
+                item for item in row.items
+                if item.get("home_artist_relevance_verified") is True
+                and item.get("artwork_cache_status") == "cached"
+                and str(item.get("thumbnail") or "").startswith("/artist_artwork/")
+            ][:recipe.max_items]
+            if not items:
+                continue
+            preview = min(recipe.page_size, len(items))
+            row = replace(row, items=items, next_offset=preview, has_more=len(items) > preview,
+                          meta={**row.meta, "page_size": recipe.page_size, "prepared_count": len(items)})
+        visible.append(row)
+    return visible
+
+
+def restore_home_artist_reserve(artifact: DiscoveryArtifact) -> None:
+    """Restore admitted credits before delivery applies exclusions and portraits."""
+    reserve = artifact.diagnostics.pop("_home_artist_portrait_reserve", [])
+    if not reserve:
+        return
+    for index, row in enumerate(artifact.rows):
+        if row.kind == "recommended_artists":
+            saved_ids = {item.get("id") for item in row.items}
+            artifact.rows[index] = replace(
+                row, items=[*row.items, *(item for item in reserve
+                                          if item.get("id") not in saved_ids)],
+            )
+            return
+    recipe = ROW_RECIPES["recommended_artists"]
+    order = list(HOME_ROW_CONTRACT_BY_KIND)
+    index = order.index(recipe.kind)
+    position = next((i for i, row in enumerate(artifact.rows)
+                     if row.kind in order and order.index(row.kind) > index), len(artifact.rows))
+    artifact.rows.insert(position, DiscoveryRow(
+        id=recipe.kind, title=recipe.title, kind=recipe.kind,
+        item_type="artist", items=reserve,
+    ))
 
 
 @dataclass(frozen=True)
@@ -248,6 +299,8 @@ class ComposeOutcome:
     radio_snapshot_id: str = ""
     failed_contracts: tuple[str, ...] = ()
     reason: str = ""
+    editorial_seed: dict[str, Any] | None = None
+    hypothesis_trace: dict[str, Any] | None = None
 
 
 def artifact_from_record(record: FeedArtifactRecord | None) -> DiscoveryArtifact | None:
@@ -255,7 +308,7 @@ def artifact_from_record(record: FeedArtifactRecord | None) -> DiscoveryArtifact
         return None
     artifact = _artifact_from_dict(dict(record.payload or {}))
     if artifact is not None:
-        artifact.rows = [row for row in artifact.rows if row.kind != "popular_radio"]
+        artifact.rows = [row for row in artifact.rows if row.kind != 'popular_radio']
     return artifact
 
 
@@ -334,6 +387,8 @@ def artifact_exposure_entries(
                     )
                     if normalized_artist:
                         entries.add((row.kind, "artist", normalized_artist))
+            if item_kind == "mix" and item.get("mix_library_version"):
+                continue
             for nested in list(item.get("tracks") or item.get("items") or [])[:24]:
                 if not isinstance(nested, Mapping):
                     continue
@@ -365,6 +420,36 @@ def _visible_track_ids(artifacts: Iterable[DiscoveryArtifact]) -> list[str]:
     return output
 
 
+def current_feed_artifacts(repositories: HomeRepositorySet, state) -> list[DiscoveryArtifact]:
+    if state is None:
+        return []
+    ids = [state.active_artifact_id, *state.ready_artifact_ids]
+    return [
+        artifact for artifact_id in ids if artifact_id
+        if (artifact := artifact_from_record(repositories.artifacts.get(artifact_id))) is not None
+    ]
+
+
+def rotation_exposure_taste(
+    taste, prior_artifacts, *, now, exposure_times=None, exposure_ids=(), active_artifact_id="",
+):
+    exposure_values = {
+        key for value in [*exposure_ids, *(exposure_times or {})]
+        if (key := str(value or "").strip().casefold())
+    }
+    visible = _visible_track_ids(prior_artifacts)
+    selection_taste = replace(
+        taste,
+        avoid_ids=list(dict.fromkeys([*taste.avoid_ids, *visible, *exposure_values])),
+        hard_avoid_ids=visible,
+        rotation_active_track_ids=_visible_track_ids(
+            artifact for artifact in prior_artifacts if active_artifact_id and artifact.session_id == active_artifact_id
+        ),
+        source_profile={**taste.source_profile,
+                        'recommendation_exposure_at': dict(exposure_times or {}),
+                        'recommendation_exposure_clock': now},
+    )
+    return selection_taste, len(exposure_values)
 
 
 def _preserve_complete_optional_rows(
@@ -372,6 +457,7 @@ def _preserve_complete_optional_rows(
     parent: DiscoveryArtifact | None,
     *,
     now: float | None = None,
+    exclude=(),
 ) -> tuple[list[DiscoveryRow], list[str]]:
     if parent is None:
         return rows, []
@@ -383,7 +469,7 @@ def _preserve_complete_optional_rows(
     ))
     preserved: list[str] = []
     for row in parent.rows or []:
-        if row.kind not in _OPTIONAL_ROW_KINDS:
+        if row.kind not in _OPTIONAL_ROW_KINDS or row.kind in exclude:
             continue
         contract = HOME_ROW_CONTRACT_BY_KIND[row.kind]
         retained_since = float(row.meta.get('retained_since') or parent.generated_at)
@@ -405,15 +491,16 @@ def _preserve_complete_optional_rows(
         recipe = ROW_RECIPES.get(row.kind)
         if recipe is None or len(row.items or []) < recipe.min_items:
             continue
+        existing_index = positions.get(row.kind)
+        existing = output[existing_index] if existing_index is not None else None
+        if existing is not None and len(existing.items or []) >= recipe.min_items:
+            continue
         row = replace(row, meta={**row.meta, 'retained_since': retained_since})
-        position = positions.get(row.kind)
-        if position is None:
+        if existing_index is None:
             positions[row.kind] = len(output)
             output.append(row)
-        elif len(output[position].items or []) < recipe.min_items:
-            output[position] = row
         else:
-            continue
+            output[existing_index] = row
         preserved.append(row.kind)
     order = {kind: index for index, kind in enumerate(ROW_ORDER)}
     output.sort(key=lambda row: order.get(row.kind, len(order)))
@@ -449,8 +536,13 @@ def _content_signature(artifact: DiscoveryArtifact) -> str:
     payload = [
         {
             "kind": row.kind,
+            **({"complete_mix": True} if listening_mix_ready(row) else {}),
             "items": [
-                str(item.get("id") or item.get("videoId") or "")
+                [
+                    canonical_item_identity(track)
+                    for track in item.get("tracks") or item.get("items") or []
+                    if isinstance(track, dict)
+                ] if row.item_type == "mix" else str(item.get("id") or item.get("videoId") or "")
                 for item in row.items or []
                 if isinstance(item, Mapping)
             ],
@@ -487,8 +579,27 @@ def _successor_novelty(
 ) -> dict[str, Any]:
     """Describe the user-visible difference between two feed artifacts."""
 
-    previous_rows = {row.kind: row for row in previous.rows or []}
-    candidate_rows = {row.kind: row for row in candidate.rows or []}
+    def comparison_rows(artifact: DiscoveryArtifact) -> dict[str, DiscoveryRow]:
+        rows = {row.kind: row for row in artifact.rows or []}
+        mixes = [item for kind in ADAPTIVE_HOME_ROW_KINDS
+                 if kind in rows for item in rows[kind].items]
+        rotation = rows.get("made_for_you")
+        if rotation:
+            personal = []
+            for card in rotation.items:
+                if card.get("mix_concept_id") or str(card.get("id") or "").startswith("theme-"):
+                    mixes.append(card)
+                else:
+                    personal.append(card)
+            rows["made_for_you"] = replace(rotation, items=personal)
+        if mixes:
+            rows["adaptive_mixes"] = DiscoveryRow(
+                "adaptive_mixes", "", "adaptive_mixes", "mix", mixes,
+            )
+        return rows
+
+    previous_rows = comparison_rows(previous)
+    candidate_rows = comparison_rows(candidate)
     changed_rows = 0
     comparable_rows = 0
     total_new = 0
@@ -496,39 +607,27 @@ def _successor_novelty(
     row_fractions = []
     rows: dict[str, dict[str, Any]] = {}
     def visible_identities(kind: str, items: Sequence[Mapping], limit: int) -> set[str]:
-        if kind == 'made_for_you':
+        if kind in {"made_for_you", "adaptive_mixes"}:
             # A mix row gets one vote, based on its offered recordings.
             # Renaming a permanent card must not count as new content.
             return {canonical_item_identity(dict(track), item_type='track')
                     for item in list(items)[:limit] if isinstance(item, Mapping)
                     and str(item.get('id') or '') != 'picked_again'
-                    for track in list(item.get('tracks') or item.get('items') or [])[:8]
+                    for track in list(item.get('tracks') or item.get('items') or [])[
+                        :8 if kind == "made_for_you" else None]
                     if isinstance(track, Mapping)} - {''}
         return {_successor_item_identity(kind, item) for item in list(items)[:limit]
                 if isinstance(item, Mapping)} - {''}
-    for kind in _MUTABLE_SUCCESSOR_ROWS:
+    for kind in sorted(_MUTABLE_SUCCESSOR_ROWS | {"adaptive_mixes"}):
         before = previous_rows.get(kind)
         after = candidate_rows.get(kind)
-        if before is None or after is None:
-            if before is not after:
-                after_count = len(after.items or []) if after is not None else 0
-                changed_rows += int(after_count > 0)
-                comparable_rows += 1
-                row_fractions.append(float(after_count > 0))
-                total_new += after_count
-                total_after += after_count
-                rows[kind] = {
-                    "before": len(before.items or []) if before is not None else 0,
-                    "after": after_count,
-                    "new": after_count,
-                    "changed": after_count > 0,
-                    "new_fraction": float(after_count > 0),
-                }
-            continue
         recipe = ROW_RECIPES.get(kind)
-        visible_limit = max(int(getattr(recipe, "page_size", 0) or 8), 1)
-        before_ids = visible_identities(kind, before.items or [], visible_limit)
-        after_ids = visible_identities(kind, after.items or [], visible_limit)
+        before_items = before.items if before else []
+        after_items = after.items if after else []
+        visible_limit = (max(len(before_items), len(after_items)) if kind == "adaptive_mixes"
+                         else max(int(getattr(recipe, "page_size", 0) or 8), 1))
+        before_ids = visible_identities(kind, before_items, visible_limit)
+        after_ids = visible_identities(kind, after_items, visible_limit)
         if not before_ids and not after_ids:
             continue
         comparable_rows += 1
@@ -536,9 +635,9 @@ def _successor_novelty(
         new_fraction = new_count / max(len(after_ids), 1)
         if kind in {'featured_new_albums', 'recommended_albums'}:
             old_artists = set().union(*(artist_identity_aliases(item)
-                                       for item in list(before.items or [])[:visible_limit]))
+                                       for item in before_items[:visible_limit]))
             new_artists = sum(not (artist_identity_aliases(item) & old_artists)
-                              for item in list(after.items or [])[:visible_limit])
+                              for item in after_items[:visible_limit])
             # A new edition by the same artist earns partial novelty, not a
             # claim that artist discovery improved.
             new_fraction = (new_fraction + new_artists / max(len(after_ids), 1)) / 2
@@ -561,15 +660,34 @@ def _successor_novelty(
     # Each visible row has equal influence. Deep mix contents cannot swamp
     # unchanged album rows; removing a row cannot be rewarded as freshness.
     mean_fraction = sum(row_fractions) / max(len(row_fractions), 1)
-    accepted = bool(
+    # A distinct, fully qualified listening idea can justify promoting a
+    # snapshot while the user's utility shelves stay stable. Track-level
+    # evidence prevents a title-only change from qualifying.
+    new_hypothesis_tracks = 0
+    prior_mix_recordings = visible_identities(
+        "adaptive_mixes", [item for kind in ("adaptive_mixes", "made_for_you")
+                           for item in (previous_rows[kind].items if kind in previous_rows else [])],
+        32,
+    )
+    adaptive = candidate_rows.get("adaptive_mixes")
+    if adaptive and candidate.diagnostics.get("home_hypotheses") is not None:
+        for item in adaptive.items:
+            if not item.get("mix_concept_id"):
+                continue
+            members = visible_identities("adaptive_mixes", [item], 1)
+            new_count = len(members - prior_mix_recordings) - int(item.get("mix_familiar_count") or 0)
+            if new_count >= 12 and new_count * 2 >= len(members):
+                new_hypothesis_tracks = max(new_hypothesis_tracks, new_count)
+    accepted = bool(new_hypothesis_tracks or (
         total_after > 0 and mean_fraction >= .5
         and changed_rows >= min(2, comparable_rows)
-    )
+    ))
     return {
         "accepted": accepted,
         "changed_rows": changed_rows,
         "comparable_rows": comparable_rows,
         "new_visible_identities": total_new,
+        "new_verified_hypothesis_tracks": new_hypothesis_tracks,
         "visible_identity_count": total_after,
         "required_row_novelty_fraction": .5,
         "row_novelty_fraction": round(mean_fraction, 4),
@@ -583,40 +701,27 @@ def compose_snapshot_artifact(
     candidate: CandidateInventory,
     radio: ArtistRadioInventory | None,
     prior_artifacts: Sequence[DiscoveryArtifact],
+    active_artifact_id: str = "",
     exposure_ids: Iterable[str] = (),
     exposure_times: Mapping[str, float] | None = None,
     rotation_epoch: int,
     reason: str,
     server: Any = None,
     now: float | None = None,
+    first_feed: bool = False,
+    rotation_library=None,
 ) -> DiscoveryArtifact:
     """Compose an immutable artifact, enriching artist art from local records."""
 
     started = time.perf_counter()
     stage_ms: dict[str, int] = {}
     generated_at = time.time() if now is None else float(now)
-    exposure_values = {
-        str(value or "").strip().casefold()
-        for value in [*exposure_ids, *(exposure_times or {})]
-        if str(value or "").strip()
-    }
-    avoid_ids = list(
-        dict.fromkeys(
-            [
-                *list(getattr(taste, "avoid_ids", []) or []),
-                *_visible_track_ids(prior_artifacts),
-                *exposure_values,
-            ]
-        )
+    selection_taste, exposure_count = rotation_exposure_taste(
+        taste, prior_artifacts, now=generated_at,
+        exposure_times=exposure_times, exposure_ids=exposure_ids, active_artifact_id=active_artifact_id,
     )
-    hard_avoid_ids = _visible_track_ids(prior_artifacts)
     rotation_taste = replace(
-        taste,
-        avoid_ids=avoid_ids,
-        hard_avoid_ids=hard_avoid_ids,
-        source_profile={**taste.source_profile,
-                        'recommendation_exposure_at': dict(exposure_times or {}),
-                        'recommendation_exposure_clock': generated_at},
+        selection_taste,
         force_refresh=True,
         rotation_epoch=max(int(rotation_epoch or 0), 0),
         refresh_token=(
@@ -625,21 +730,32 @@ def compose_snapshot_artifact(
         ),
     )
     pools = {
-        name: list(values or [])
-        for name, values in candidate.pools.items()
-        if name != "popular_radio_cards" and not name.startswith("radio_")
+        name: list(values or []) for name, values in candidate.pools.items()
+        if name != 'popular_radio_cards' and not name.startswith('radio_')
     }
     parent = prior_artifacts[-1] if prior_artifacts else None
-    independent_warnings: list[str] = []
-
+    hypothesis_diagnostics = {} if hypotheses_enabled() else None
     row_started = time.perf_counter()
     rows, row_status, lanes, lane_diagnostics = build_rows_from_pools(
         pools,
         rotation_taste,
+        **({"personal_mix": False} if hypothesis_diagnostics is not None else {}),
     )
     stage_ms['rows'] = int((time.perf_counter() - row_started) * 1000)
     portrait_started = time.perf_counter()
     _attach_inventory_portraits(rows, radio, server)
+    ranked_artists = next((row.items for row in rows if row.kind == "recommended_artists"), [])
+    rows = qualify_home_artist_rows(rows)
+    qualified_artists = next((row.items for row in rows if row.kind == "recommended_artists"), [])
+    qualified_ids = {item.get("id") for item in qualified_artists}
+    portrait_reserve = [item for item in ranked_artists if item.get("id") not in qualified_ids]
+    if "recommended_artists" in row_status:
+        artist_count = next((len(row.items) for row in rows if row.kind == "recommended_artists"), 0)
+        row_status["recommended_artists"] = {
+            "status": "emitted" if artist_count else "filtered_out",
+            "reason": "qualified_identity_portrait_and_relevance",
+            "count": artist_count,
+        }
     stage_ms['portraits'] = int((time.perf_counter() - portrait_started) * 1000)
     quality_started = time.perf_counter()
     # A history list can contain repeated or unplayable records. Only publish
@@ -649,7 +765,37 @@ def compose_snapshot_artifact(
         if row.kind not in {"last_played", "frequently_listened"}
         or len(row.items or []) >= HOME_ROW_CONTRACT_BY_KIND[row.kind].min_items
     ]
-    rows, preserved = _preserve_complete_optional_rows(rows, parent, now=generated_at)
+    rows, preserved = _preserve_complete_optional_rows(
+        rows, parent, now=generated_at,
+        exclude={'made_for_you'} if hypothesis_diagnostics is not None else (),
+    )
+    mix_parent = next((
+        prior for prior in reversed(prior_artifacts)
+        if any(listening_mix_ready(row) for row in prior.rows)
+    ), parent)
+    rows = prepare_listening_mix(rows, mix_parent, rotation_taste, generated_at, pools=pools)
+    rotation_theme_tracks = {
+        canonical_item_identity(track)
+        for row in rows if row.kind == "made_for_you"
+        for card in row.items
+        for track in card.get("tracks") or []
+    }
+    optional_rows = build_optional_home_rows(
+        pools, rotation_taste, now=generated_at, server=server, reserved_tracks=rotation_theme_tracks,
+        hypothesis_diagnostics=hypothesis_diagnostics,
+        prior_rows=tuple(row for artifact in prior_artifacts for row in artifact.rows),
+        rotation_library=rotation_library, visible_rows=rows,
+    )
+    rows, optional_rows = fold_single_card_rows(rows, optional_rows)
+    rotation = next((row for row in rows if row.kind == "made_for_you"), None)
+    if rotation is not None:
+        row_status["made_for_you"] = {**row_status.get("made_for_you", {}), "count": len(rotation.items)}
+    rows.extend(optional_rows)
+    order = {kind: index for index, kind in enumerate(HOME_ROW_CONTRACT_BY_KIND)}
+    rows.sort(key=lambda row: order.get(row.kind, len(order)))
+    row_status.update({
+        row.kind: {"status": "emitted", "count": len(row.items)} for row in optional_rows
+    })
     history_row = DiscoveryRow(id='familiar', title='', kind='', item_type='artist', items=[
         *taste.full_history_tracks, *taste.frequent_tracks, *taste.recent_tracks,
         *taste.top_tracks, *taste.last_played_tracks,
@@ -674,6 +820,7 @@ def compose_snapshot_artifact(
         rows=rows,
         taste=rotation_taste,
         home_tab_diagnostics=lane_diagnostics,
+        first_feed=first_feed,
     )
     earned = _earned_row_kinds(rotation_taste, rows)
     final_contract = evaluate_feed_contract(
@@ -682,6 +829,7 @@ def compose_snapshot_artifact(
             for row in rows
         ],
         earned_row_kinds=earned,
+        first_feed=first_feed,
     )
     if not final_contract.accepted:
         accepted = False
@@ -689,6 +837,8 @@ def compose_snapshot_artifact(
         artifact_quality = "rejected"
     stage_ms['quality'] = int((time.perf_counter() - quality_started) * 1000)
     candidate_counts = dict(candidate.candidate_counts or {})
+    candidate_counts.pop('popular_radio_cards', None)
+    candidate_counts.pop('radio_artist_catalog', None)
     diagnostics = build_diagnostics(
         artifact_source="home_snapshot_v2",
         artifact_quality=artifact_quality,
@@ -702,9 +852,14 @@ def compose_snapshot_artifact(
         elapsed_ms=int((time.perf_counter() - started) * 1000),
         taste=rotation_taste,
     )
+    if hypothesis_diagnostics is not None:
+        diagnostics["home_hypotheses"] = hypothesis_diagnostics
+    if portrait_reserve:
+        diagnostics["_home_artist_portrait_reserve"] = portrait_reserve
     diagnostics.update(
         {
             "model_version": ENGINE_MODEL_VERSION,
+            "first_feed": first_feed,
             "composition_stage_ms": stage_ms,
             "album_discovery": album_discovery,
             "discovery_trial": home_discovery_trial_enabled(),
@@ -715,11 +870,8 @@ def compose_snapshot_artifact(
             "feed_external_calls": 0,
             "provider_network_work_count": 0,
             "preserved_optional_rows": preserved,
-            "independent_supply_warnings": list(
-                dict.fromkeys(independent_warnings)
-            ),
             "composition_reason": reason,
-            "exposure_cooldown_identity_count": len(exposure_values),
+            "exposure_cooldown_identity_count": exposure_count,
             "home_repository_cutover": True,
         }
     )
@@ -731,7 +883,7 @@ def compose_snapshot_artifact(
             generated_at=generated_at,
             expires_at=generated_at + ACTIVE_ARTIFACT_TTL_SECONDS,
             rows=rows,
-            diagnostics={},
+            diagnostics={"home_hypotheses": hypothesis_diagnostics} if hypothesis_diagnostics is not None else {},
             candidate_pool_counts={},
             provider_timings_ms={},
             home_tab_lanes={},
@@ -829,9 +981,12 @@ class HomeFeedComposer:
         state = self._repositories.state.reconcile(scope)
         if len(state.ready_artifact_ids) >= QUEUE_TARGET_DEPTH:
             return ComposeOutcome(reason="queue_full")
-        epoch = max(int(allocation_epoch or 0), 0)
-        if epoch <= 0:
-            epoch = state.active_version + len(state.ready_artifact_ids) + 1
+        next_slot = state.active_version + len(state.ready_artifact_ids) + 1
+        requested_slot = int(allocation_epoch or 0)
+        if 0 < requested_slot < next_slot:
+            return ComposeOutcome(reason="supply_pair_consumed")
+        epoch = max(requested_slot, next_slot)
+        first_feed = state.active_version == 0 and epoch == 1
         candidate_record = (
             self._repositories.candidates.get(candidate_snapshot_id)
             if candidate_snapshot_id
@@ -853,37 +1008,29 @@ class HomeFeedComposer:
         ):
             return ComposeOutcome(reason="candidate_snapshot_missing")
         candidate = candidate_inventory_from_payload(dict(candidate_record.payload))
-        if candidate is None or not candidate.is_ready:
+        if candidate is None or not candidate.ready_for_home(first_feed=first_feed):
             return ComposeOutcome(reason="candidate_snapshot_invalid")
         composition_taste = replace(
             taste,
             profile_key=candidate_record.profile_fingerprint,
         )
-        existing_pair = self._repositories.artifacts.get_by_supply(
+        epoch, existing_pair = self._repositories.artifacts.allocation_for_slot(
             scope,
             candidate_record.snapshot_id,
-            "",
-            allocation_epoch=epoch,
+            first_epoch=epoch,
+            referenced_ids={state.active_artifact_id, *state.ready_artifact_ids},
+            require_promotable=bool(state.active_artifact_id),
+            now=time.time(),
         )
         if existing_pair is not None:
             return self._attach_materialized(existing_pair, state=state)
-        prior_records = [
-            self._repositories.artifacts.get(artifact_id)
-            for artifact_id in (
-                [state.active_artifact_id] if state.active_artifact_id else []
-            )
-            + list(state.ready_artifact_ids)
-        ]
-        prior_artifacts = [
-            artifact
-            for artifact in (artifact_from_record(record) for record in prior_records)
-            if artifact is not None
-        ]
+        prior_artifacts = current_feed_artifacts(self._repositories, state)
         artifact = compose_snapshot_artifact(
             taste=composition_taste,
             candidate=candidate,
             radio=None,
             prior_artifacts=prior_artifacts,
+            active_artifact_id=state.active_artifact_id,
             exposure_times=self._repositories.exposures.recent_exposures(
                 scope,
                 since=time.time() - HOME_DISCOVERY_EXPOSURE_COOLDOWN_SECONDS,
@@ -891,13 +1038,20 @@ class HomeFeedComposer:
             rotation_epoch=epoch,
             reason=reason,
             server=server,
+            first_feed=first_feed,
+            rotation_library=(self._repositories.rotation.get(scope)[1] or None
+                              if hypotheses_enabled() else None),
         )
+        hypothesis_trace = artifact.diagnostics.get("home_hypotheses")
+        if hypothesis_trace is not None:
+            hypothesis_trace = {**hypothesis_trace, "generated_at": artifact.generated_at}
         if not artifact.accepted:
             return ComposeOutcome(
                 candidate_snapshot_id=candidate_record.snapshot_id,
                 radio_snapshot_id="",
                 failed_contracts=tuple(artifact.quality_reasons or ()),
                 reason="artifact_contract_rejected",
+                hypothesis_trace=hypothesis_trace,
             )
         if prior_artifacts and _content_signature(prior_artifacts[-1]) == _content_signature(
             artifact
@@ -906,9 +1060,15 @@ class HomeFeedComposer:
                 candidate_snapshot_id=candidate_record.snapshot_id,
                 radio_snapshot_id="",
                 reason="artifact_unchanged",
+                hypothesis_trace=hypothesis_trace,
             )
         enforce_novelty = not home_discovery_trial_enabled()
-        if prior_artifacts and enforce_novelty and not _meaningfully_differs(prior_artifacts[-1], artifact):
+        first_finished_mix = (
+            any(listening_mix_ready(row) for row in artifact.rows)
+            and not any(listening_mix_ready(row) for prior in prior_artifacts for row in prior.rows)
+        )
+        if (prior_artifacts and enforce_novelty and not first_finished_mix
+                and not _meaningfully_differs(prior_artifacts[-1], artifact)):
             novelty = _successor_novelty(prior_artifacts[-1], artifact)
             return ComposeOutcome(
                 candidate_snapshot_id=candidate_record.snapshot_id,
@@ -920,6 +1080,7 @@ class HomeFeedComposer:
                     f"changed_rows={novelty['changed_rows']}",
                 ),
                 reason="artifact_too_similar",
+                hypothesis_trace=hypothesis_trace,
             )
         artifact.diagnostics.update({
             'novelty_enforced': enforce_novelty,
@@ -967,6 +1128,8 @@ class HomeFeedComposer:
                     candidate_snapshot_id=candidate_record.snapshot_id,
                     radio_snapshot_id="",
                     reason="active_initialized",
+                    editorial_seed=next_mix_cover_seed(server, artifact.rows)
+                    or mix_editorial_seed(artifact.rows),
                 )
             self._repositories.state.append_ready(
                 scope,
@@ -986,4 +1149,6 @@ class HomeFeedComposer:
             candidate_snapshot_id=candidate_record.snapshot_id,
             radio_snapshot_id="",
             reason="ready_appended",
+            editorial_seed=next_mix_cover_seed(server, artifact.rows)
+            or mix_editorial_seed(artifact.rows),
         )

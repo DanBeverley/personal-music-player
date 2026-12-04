@@ -20,7 +20,9 @@ from ..details.detail_runtime import (
     build_artist_details_payload,
     build_track_details_payload,
 )
+from ..discovery.familiar import familiar_tracks
 from ..lyrics import LyricsService
+from ..lyrics.workers_ai import call_song_model, song_model_config
 from ..storage.cache_runtime import (
     detail_result_cache, detail_result_cache_lock, lookup_ttl_cache, store_ttl_cache,
 )
@@ -49,6 +51,8 @@ def _cache_queue_track(server, track_key, plan):
         cache = get_stream_cache(server)
         sources = playback_source_candidates(server, track_key)
         for source in sources:
+            if plan['cancel'].is_set() or time.monotonic() >= plan['until']:
+                return 'cancelled', 0
             if source['provider'] == 'youtube':
                 head = cache.head(source['source_id'])
                 if head:
@@ -75,7 +79,7 @@ def _cache_queue_track(server, track_key, plan):
             try:
                 # Full caching needs source resolution, not another prefix job.
                 get_stream_info(server, source['source_id'], background=True)
-                if plan['cancel'].is_set():
+                if plan['cancel'].is_set() or time.monotonic() >= plan['until']:
                     return 'cancelled', 0
                 if cache_prepared_track(server, source['source_id'], max_bytes=allowance):
                     head = cache.head(source['source_id'])
@@ -264,10 +268,10 @@ def _queue_cache_result(plan):
 def queue_cache_session(server, req):
     result = _queue_cache_plan(server, req)
     if (getattr(req, 'queue_cache_metadata', False) and not req.cancel_queue_cache
-            and result['queue_cache']['status'] not in {'cancelled', 'capacity'}):
+            and result['queue_cache']['status'] not in {'cancelled', 'capacity', 'missing'}):
         # Reuse the existing bounded metadata lane outside the plan lock.
         # Same-revision requests also recreate a lost plan after API restart.
-        tracks, preferred = req.track_keys[:12], getattr(req, 'preferred_cached_variant', '')
+        tracks, preferred = req.track_keys[:5], getattr(req, 'preferred_cached_variant', '')
         if getattr(req, 'queue_cache_status_only', False):
             with _queue_cache_lock:
                 plan = _queue_cache_plans.get((id(getattr(server, 'raw', server)), req.queue_cache_id))
@@ -555,9 +559,29 @@ def rank_related_queue(candidates, *, exposure, recent, seed, session):
     return ordered
 
 
+def _related_page_with_familiar(ranked, familiar_ids, limit):
+    """Blend a small replay allowance using the already-related candidates."""
+    from ..discovery.inventory import recommendation_track_identities
+
+    if not familiar_ids:
+        return ranked[:limit]
+    familiar, discovery = [], []
+    for track in ranked:
+        target = familiar if recommendation_track_identities(track) & familiar_ids else discovery
+        target.append(track)
+    allowance = min(4, limit // 5, len(familiar))
+    new_count = min(len(discovery), limit - allowance)
+    selected = discovery[:new_count]
+    for index, track in enumerate(familiar[:allowance], start=1):
+        selected.insert(min(index * 5 - 1, len(selected)), track)
+    return selected
+
+
 def get_related_tracks(server: Any, req: Any):
     """Resolve a canonical seed once, then page its provider radio results."""
 
+    from ..discovery.candidates import is_recommendation_excluded
+    from ..recommend.feature_store import load_negative_feedback
     from .stream_runtime import playback_source_candidates
 
     track_key = str(req.track_key or "").strip()
@@ -653,6 +677,7 @@ def get_related_tracks(server: Any, req: Any):
             "title": title,
             "channel": artist,
             "artist": artist,
+            "artists": entry.get("artists") or [],
             "duration": server.parse_duration_seconds(
                 entry.get("length") or entry.get("duration_seconds") or entry.get("duration")
             ),
@@ -679,17 +704,24 @@ def get_related_tracks(server: Any, req: Any):
             candidates.extend(catalog_tracks)
         except Exception as exc:
             print(f"[EBB:related-tracks] catalog_read_error={type(exc).__name__}")
+    if repositories:
+        feedback = load_negative_feedback(server, user_scope_id=scope)
+        candidates = [item for item in candidates
+                      if not is_recommendation_excluded(item, feedback)]
     with _related_locks[hash(scope) % len(_related_locks)]:
         if repositories:
             exposure = repositories.exposures.recent_track_exposures(
                 scope, since=time.time() - 7 * 24 * 60 * 60)
         recent = {str(value or "").strip() for value in getattr(req, "recent_ids", [])[:100]}
+        familiar = {str(value or "").strip().casefold()
+                    for value in getattr(req, "familiar_ids", [])[:100]} - {""}
         seed = str(track_key or source_id)
         is_exposed = lambda item: bool(recommendation_track_identities(item) & exposure.keys())
-        fresh = [item for item in candidates if not is_exposed(item)]
+        is_familiar = lambda item: bool(recommendation_track_identities(item) & familiar)
+        fresh = [item for item in candidates if not is_exposed(item) and not is_familiar(item)]
         ranked = rank_related_queue(candidates, exposure=exposure, recent=recent,
                                     seed=seed, session=discovery_session)
-        page = ranked[offset:offset + limit]
+        page = _related_page_with_familiar(ranked[offset:], familiar, limit)
         if repositories and page:
             repositories.exposures.record(scope, {
                 ('related_queue', 'track', identity)
@@ -705,6 +737,7 @@ def get_related_tracks(server: Any, req: Any):
         "recommendation_diagnostics": {
             "candidate_count": len(candidates), "fresh_count": len(fresh),
             "repeated_count": sum(bool(recommendation_track_identities(item) & exposure.keys()) for item in page),
+            "selected_familiar_count": sum(is_familiar(item) for item in page),
             "selected_count": len(page), "provider_depth": depth,
             "fresh_supply_exhausted": len(fresh) < limit,
             "catalog_candidate_count": catalog_count,
@@ -894,6 +927,7 @@ def get_track_lyrics_meaning(server: Any, video_id: str, req: Any, *, conversati
         evidence = []
     research_ms = int((time.perf_counter()-research_started)*1000)
     today = time.strftime('%Y-%m-%d', time.gmtime()) if conversation else ''
+    workers_model = song_model_config(server)
     cache_key = hashlib.sha256(
         json.dumps(
             {
@@ -904,7 +938,7 @@ def get_track_lyrics_meaning(server: Any, video_id: str, req: Any, *, conversati
                 'version':6 if conversation else 3,'conversation_mode':conversation,'scope':getattr(req,'user_scope_id','guest'),
                 'question':question,'conversation':history,'evidence':evidence,
                 'album':album,'year':year,'source':source,
-                'model':getattr(server,'OLLAMA_FAST_MODEL',''),
+                'model':workers_model[2] if workers_model else getattr(server,'OLLAMA_FAST_MODEL',''),
                 'current_date':today,
             },
             sort_keys=True,
@@ -1030,18 +1064,33 @@ def get_track_lyrics_meaning(server: Any, video_id: str, req: Any, *, conversati
 
     try:
         model_started = time.perf_counter()
-        call_structured = getattr(server, "_call_ollama_structured", None)
-        if not callable(call_structured):
-            raise RuntimeError("structured assistant runtime unavailable")
-        raw = call_structured(
-            messages,
-            schema=schema,
-            temperature=0.45 if conversation else 0.35,
-            timeout_seconds=25,
-            max_attempts=1,
-            max_output_tokens=700,
-            model_override=getattr(server, "OLLAMA_FAST_MODEL", None),
-        )
+        temperature = 0.45 if conversation else 0.35
+        provider = "workers_ai" if workers_model else "ollama"
+        raw = None
+        workers_failure = None
+        if workers_model:
+            try:
+                raw = call_song_model(workers_model, messages, schema, temperature=temperature)
+            except Exception as error:
+                workers_failure = error
+                status = getattr(getattr(error, "response", None), "status_code", None)
+                print(f"[assistant_song] outcome=fallback provider=workers_ai provider_status={status}")
+        if raw is None:
+            provider = "ollama"
+            call_structured = getattr(server, "_call_ollama_structured", None)
+            try:
+                if not callable(call_structured):
+                    raise RuntimeError("structured assistant runtime unavailable")
+                raw = call_structured(
+                    messages, schema=schema, temperature=temperature,
+                    timeout_seconds=max(2, 25 - (time.perf_counter() - model_started)),
+                    max_attempts=1, max_output_tokens=700,
+                    model_override=getattr(server, "OLLAMA_FAST_MODEL", None),
+                )
+            except Exception:
+                if getattr(getattr(workers_failure, "response", None), "status_code", None) == 429:
+                    raise workers_failure
+                raise
         if conversation and isinstance(raw,dict):
             raw['summary'] = raw.get('reply')
         if not isinstance(raw,dict) or not isinstance(raw.get('summary'),str) or not raw['summary'].strip():
@@ -1101,7 +1150,7 @@ def get_track_lyrics_meaning(server: Any, video_id: str, req: Any, *, conversati
         if len(cache) > 256:
             for key in list(cache.keys())[:64]:
                 cache.pop(key, None)
-    print(f'[assistant_song] outcome=ready lyrics={has_lyrics} sources={len(evidence)} '
+    print(f'[assistant_song] outcome=ready provider={provider} lyrics={has_lyrics} sources={len(evidence)} '
           f'pages={sum(item["kind"]=="page_excerpt" for item in evidence)} research_ms={research_ms} '
           f'model_ms={int((time.perf_counter()-model_started)*1000)} '
           f'total_ms={int((time.perf_counter()-started)*1000)}')

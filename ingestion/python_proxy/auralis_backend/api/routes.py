@@ -4,9 +4,12 @@ from fastapi import APIRouter, BackgroundTasks, Request, Response
 
 from .media_runtime import (
     MediaService,
+    familiar_tracks,
 )
 from .assistant_runtime import AssistantService
 from .assistant_auth import assistant_scope, assistant_work
+from .playback_window import deliver_playback_window, prepare_playback_window
+from .playback_metrics import PlaybackMetric, record_playback_metric
 from .stream_runtime import (
     download_audio as download_audio_runtime,
     playback_resolve as playback_resolve_runtime,
@@ -29,6 +32,7 @@ from ..contracts import (
     AssistantSessionCreateRequest,
     AssistantSessionUpdateRequest,
     DownloadRequest,
+    FamiliarTracksRequest,
     HistorySeedRequest,
     LyricsMeaningRequest,
     RecommendationInteractionEventRequest,
@@ -141,6 +145,8 @@ def catalog_coverage(include_fixtures: bool = True):
 
 @router.post("/prepare_session")
 def prepare_session(req: PrepareSessionRequest):
+    if req.indexed_window:
+        return prepare_playback_window(_require_server(), req.track_keys)
     return _require_media_service().prepare_session(req)
 
 
@@ -152,6 +158,14 @@ def get_track_details(req: DownloadRequest):
 @router.post("/related_tracks")
 def get_related_tracks(req: RelatedTracksRequest):
     return _require_media_service().get_related_tracks(req)
+
+
+@router.post("/familiar_tracks")
+def get_familiar_tracks(req: FamiliarTracksRequest, request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    scope = (assistant_scope(request, req.user_scope_id)
+             if req.user_scope_id != "guest" else "guest")
+    return familiar_tracks(_require_server(), req, scope)
 
 
 @router.get("/lyrics/{track_key}")
@@ -214,12 +228,17 @@ def charts(
     range: str = "week",
     source: str = "all",
     limit: int = 60,
+    include_history: bool = True,
+    home_collections: bool = False,
 ):
+    if home_collections:
+        return _require_charts_service().home_collections.get(country.upper())
     return _require_charts_service().get(
         country=country,
         range_key=range,
         source=source,
         limit=limit,
+        include_history=include_history,
     )
 
 
@@ -229,12 +248,17 @@ def new_releases(limit: int = 30, refresh: bool = False):
 
 
 @router.post("/recommend")
-def recommend(req: SearchRequest, background_tasks: BackgroundTasks):
+def recommend(req: SearchRequest, background_tasks: BackgroundTasks, request: Request):
+    if req.rotation_mix_impression_id:
+        req.user_scope_id = assistant_scope(request, req.user_scope_id)
     return _require_recommendation_service().recommend(req, background_tasks=background_tasks)
 
 
 @router.post("/interaction_event")
-def recommendation_interaction_event(req: RecommendationInteractionEventRequest):
+def recommendation_interaction_event(req: RecommendationInteractionEventRequest, request: Request):
+    if req.event_type.strip().lower() in {"exclude_track", "exclude_artist"}:
+        req.event_type = req.event_type.strip().lower()
+        req.user_scope_id = assistant_scope(request, req.user_scope_id)
     return _require_recommendation_service().interaction_event(req)
 
 
@@ -471,6 +495,12 @@ def stream_audio(video_id: str):
     return stream_audio_runtime(_require_server(), video_id)
 
 
+@router.post("/playback/metrics")
+def playback_metrics(metric: PlaybackMetric):
+    record_playback_metric(metric)
+    return {"ok": True}
+
+
 @router.post("/playback/resolve")
 def playback_resolve(req: PlaybackResolveRequest):
     return playback_resolve_runtime(
@@ -488,6 +518,11 @@ def playback_resolve(req: PlaybackResolveRequest):
 @router.get("/playback/stream/{track_key}")
 async def playback_stream(track_key: str, request: Request):
     return await dispatch_playback_stream(_require_server(), track_key, request)
+
+
+@router.api_route("/playback/stream/window/{token}", methods=["GET", "HEAD"])
+def playback_window(token: str, request: Request):
+    return deliver_playback_window(_require_server(), token, request)
 
 
 @router.get('/playback/diagnostics/{trace_id}')

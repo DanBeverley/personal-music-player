@@ -44,6 +44,7 @@ flutter:
       fonts:
         - asset: assets/fonts/DMSerifDisplay.ttf
   assets:
+    - assets/mix_covers/
     - path: assets/branding/neatie_3rd.png
       platforms: [android, ios, linux, macos, windows]
     - path: assets/branding/neatie_login_wave_bg.png

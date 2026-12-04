@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 import 'dart:math';
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, TargetPlatform;
@@ -13,9 +14,12 @@ import 'music_api.dart';
 import 'web_player.dart';
 import 'web_auth.dart';
 import 'web_library.dart';
+import 'web_downloads.dart';
 import 'account_screen.dart';
 import 'library_screen.dart';
 import 'catalog_screen.dart';
+import 'catalog_detail.dart' show catalogAlbumId;
+import 'discovery_shelves.dart';
 import 'home_signals.dart';
 import 'home_widgets.dart';
 import 'guest_home_state.dart';
@@ -23,11 +27,30 @@ import 'catalog_api.dart';
 import 'chart_region.dart';
 import 'design_system.dart';
 import 'playback_dock.dart';
+import 'listening_room.dart';
 import 'playback_diagnostics.dart';
 import 'ui_performance.dart';
 import 'artwork_image.dart';
 
-const webBuild = '2026-11-06-artist-home';
+const webBuild = '2026-11-30-foreground-resume';
+
+PreparationPolicy _browserPreparationPolicy() {
+  final connection = web.window.navigator.getProperty<JSObject?>('connection'.toJS);
+  final type = connection?.getProperty<JSString?>('type'.toJS)?.toDart;
+  final effectiveType =
+      connection?.getProperty<JSString?>('effectiveType'.toJS)?.toDart;
+  if (connection?.getProperty<JSBoolean?>('saveData'.toJS)?.toDart == true ||
+      const {'slow-2g', '2g', '3g'}.contains(effectiveType)) {
+    return PreparationPolicy.dataSaver;
+  }
+  if (type == 'wifi' || type == 'ethernet') return PreparationPolicy.balanced;
+  if (type == 'cellular' ||
+      defaultTargetPlatform == TargetPlatform.iOS ||
+      defaultTargetPlatform == TargetPlatform.android) {
+    return PreparationPolicy.mobile;
+  }
+  return PreparationPolicy.balanced;
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -63,22 +86,29 @@ class _PlayerPageState extends State<_PlayerPage> {
   late final CatalogApi _catalog = CatalogApi(api);
   late final BrowserAudio audio;
   late final WebPlayer player;
-  final _playerExpanded = ValueNotifier<bool>(false);
+  bool _roomOpen = false;
+  bool _roomVisited = false;
+  ListeningRoomPane _roomPane = ListeningRoomPane.sleeves;
+  ({ListeningRoomPane? pane, int revision}) _roomDestination =
+      (pane: null, revision: 0);
   final _likesRevision = ValueNotifier<int>(0);
   final _searchInputFocus = FocusNode(debugLabel: 'Search input');
   int _searchFocusRevision = 0;
   late final String storageNamespace;
+  late final WebDownloads _downloads;
   late final ChartRegion chartRegion;
   late final JSFunction _lifecycle;
   late final JSFunction _network;
   late final StreamSubscription<String> _guestPlaybackEvents;
   WebLibrary? library;
   String scope = 'guest';
+  Map<String, dynamic> _homeHypotheses = const {};
   late GuestHomeState _guestHome;
   late GuestHomeState _listeningHistory;
   final _historyTracker = PlaybackHistoryTracker();
   int _guestHomeRevision = 0;
   int _homeForegroundRevision = 0;
+  int _recommendationRevision = 0;
   bool _foreground = true;
   GuestHomeState? _historySyncing;
   Timer? _historyRetry;
@@ -89,13 +119,15 @@ class _PlayerPageState extends State<_PlayerPage> {
   var _sidebarArtists = false;
   var _shortcutRevision = 0;
   List<Map<String, dynamic>> _followedArtists = const [];
-  ({Map<String, dynamic> artist, int revision})? _artistShortcut;
-  ({String id, int revision})? _playlistShortcut;
-  static const names = ['Home', 'Search', 'Library'];
+  List<Map<String, dynamic>> _savedAlbums = const [];
+  CatalogShortcut? _catalogShortcut;
+  PlaylistShortcut? _playlistShortcut;
+  static const names = ['Home', 'Search', 'Library', 'Explore'];
   static const icons = [
     Icons.home_outlined,
     Icons.search,
     Icons.library_music_outlined,
+    Icons.explore_outlined,
   ];
 
   @override
@@ -123,10 +155,13 @@ class _PlayerPageState extends State<_PlayerPage> {
                   const String.fromEnvironment('NEATIE_AUDIO_STORAGE_ORIGIN')),
     );
     api.catalogMediaHints = true;
+    api.preparationPolicy = _browserPreparationPolicy;
     final format = Uri.base.queryParameters['audio_format'];
     api.preferredCachedVariant = format == 'opus'
         ? 'opus-v1'
-        : format == 'aac' || defaultTargetPlatform == TargetPlatform.iOS
+        : format == 'aac' || defaultTargetPlatform == TargetPlatform.iOS ||
+                const bool.fromEnvironment('NEATIE_INDEXED_AUDIO_WINDOW') &&
+                    defaultTargetPlatform == TargetPlatform.android
             ? 'aac-v1'
             : '';
     api.accessToken =
@@ -140,8 +175,19 @@ class _PlayerPageState extends State<_PlayerPage> {
     );
     scope = widget.auth.userId ?? 'guest';
     _loadFollowedArtists();
+    _loadSavedAlbums();
     api.userScopeId = scope;
     _guestHome = _loadGuestHomeState(storageNamespace);
+    api.familiarTrackIds = () => [
+      ..._listeningHistory.snapshots.reversed,
+      ..._listeningHistory.frequentSnapshots,
+    ].map(extractTrackId).whereType<String>().toList();
+    api.familiarTrackSnapshots = () => [
+      ..._listeningHistory.frequentSnapshots.take(12),
+      for (final liked in library?.likes.take(16) ?? const [])
+        {...liked, 'liked': true},
+      ..._listeningHistory.snapshots.reversed,
+    ];
     api.homeScopeId = widget.auth.userId ?? _guestHome.scopeId;
     _listeningHistory = _loadListeningHistory();
     audio =
@@ -158,6 +204,9 @@ class _PlayerPageState extends State<_PlayerPage> {
       BrowserSessionStore(storageNamespace, scope: scope),
     );
     _guestPlaybackEvents = audio.events.listen(_guestPlaybackEvent);
+    _downloads = WebDownloads(scope);
+    player.offlineSource = _downloads.source;
+    if (player.current?['offline_local'] == true) unawaited(_downloads.refresh());
     audio.diagnosticContext = () => {'build': webBuild, ...player.diagnostics};
     audio.onReconcile = (reason) {
       player.reconcile();
@@ -239,20 +288,65 @@ class _PlayerPageState extends State<_PlayerPage> {
     if (mounted) setState(() => _guestHomeRevision++);
   }
 
-  Future<void> _addToPlaylist(Map<String, dynamic> track) =>
-      showSongPlaylistPicker(context, library, player, track,
-          onSignIn: _showAccount);
+  Future<void> _addToPlaylist(Map<String, dynamic> track) async {
+    if (track['offline_local'] == true) return;
+    await showSongPlaylistPicker(context, library, player, track,
+        onSignIn: _showAccount);
+  }
+
+  Future<void> _saveDownload(Map<String, dynamic> track) async {
+    if (_downloads.busy || track['offline_local'] == true) return;
+    final owner = scope;
+    if (!WebDownloads.canDownload(track)) {
+      await showDialog<void>(context: context, builder: (dialog) => AlertDialog(
+        title: const Text('Save for offline'),
+        content: const Text(
+            'This stream has no download. Choose an audio file you own to save a copy in Library → Downloads.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialog),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              if (scope == owner) _downloads.pickFiles(track: track);
+              Navigator.pop(dialog);
+            },
+            child: const Text('Choose audio file'),
+          ),
+        ],
+      ));
+      return;
+    }
+    await _downloads.download(track);
+    if (!mounted || scope != owner) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(_downloads.error ?? 'Saved to Downloads'),
+    ));
+  }
+
+  void _openDownloads() {
+    unawaited(_downloads.refresh());
+    unawaited(showDialog<void>(
+      context: context,
+      builder: (_) => DownloadsPanel(downloads: _downloads, player: player),
+    ));
+  }
 
   void _accountChanged() {
     final next = widget.auth.userId ?? 'guest';
     api.homeScopeId = widget.auth.userId ?? _guestHome.scopeId;
     if (next != scope) {
       scope = next;
+      _homeHypotheses = const {};
       _loadFollowedArtists();
-      _artistShortcut = null;
+      _loadSavedAlbums();
+      _catalogShortcut = null;
       _playlistShortcut = null;
+      _roomOpen = false;
+      _roomVisited = false;
       api.userScopeId = next;
       player.changeAccount(BrowserSessionStore(storageNamespace, scope: next));
+      _downloads.changeScope(next);
+      if (player.current?['offline_local'] == true) unawaited(_downloads.refresh());
       audio.setDiagnosticScope(storageNamespace, next);
       _historyTracker.reset();
       _listeningHistory = _loadListeningHistory();
@@ -264,7 +358,10 @@ class _PlayerPageState extends State<_PlayerPage> {
       _openLibrary();
       unawaited(_hydrateHistory());
     }
-    if (widget.auth.passwordRecovery) tab = 2;
+    if (widget.auth.passwordRecovery) {
+      tab = 2;
+      _roomOpen = false;
+    }
     if (mounted) setState(() {});
   }
 
@@ -274,11 +371,13 @@ class _PlayerPageState extends State<_PlayerPage> {
       _showAccount();
       return;
     }
+    final refocusSearch = value == 1 && tab == 1;
     setState(() {
       tab = value;
-      if (value == 1) _searchFocusRevision++;
+      _roomOpen = false;
+      if (refocusSearch) _searchFocusRevision++;
     });
-    if (value == 1) _searchInputFocus.requestFocus();
+    if (value != 1) _searchInputFocus.unfocus();
     if (value == 0) unawaited(_hydrateHistory());
     if (value == 2) unawaited(library?.refresh());
   }
@@ -308,6 +407,62 @@ class _PlayerPageState extends State<_PlayerPage> {
     try {
       _artistStore.write(jsonEncode(_followedArtists));
     } catch (_) {/* Keep the current view usable if browser storage is blocked. */}
+  }
+
+  BrowserSessionStore get _albumStore =>
+      BrowserSessionStore('$storageNamespace::saved-albums', scope: scope);
+
+  void _loadSavedAlbums() {
+    try {
+      _savedAlbums = scope == 'guest' ? const [] :
+          (jsonDecode(_albumStore.read() ?? '[]') as List)
+              .whereType<Map<String, dynamic>>().toList();
+    } catch (_) {
+      _savedAlbums = const [];
+    }
+  }
+
+  void _toggleSavedAlbum(Map<String, dynamic> album) {
+    if (scope == 'guest') {
+      _showAccount();
+      return;
+    }
+    final id = catalogAlbumId(album);
+    if (id.isEmpty) return;
+    final saved = _savedAlbums.any((item) => catalogAlbumId(item) == id);
+    final next = [
+      if (!saved) {
+        'id': id,
+        'title': album['title'] ?? album['name'] ?? 'Album',
+        'artist': album['artist'] ?? album['channel'] ?? album['author'],
+        'thumbnail': api.artworkUrls(album, 'album').firstOrNull,
+      },
+      ..._savedAlbums.where((item) => catalogAlbumId(item) != id),
+    ];
+    try {
+      _albumStore.write(jsonEncode(next));
+      setState(() => _savedAlbums = next);
+    } catch (_) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save this album on this device.')),
+      );
+    }
+  }
+
+  void _openCatalogShortcut(String kind, Map<String, dynamic> item) {
+    final fromTab = tab;
+    final fromRoom = _roomOpen;
+    setState(() {
+      tab = 1;
+      _roomOpen = false;
+      _catalogShortcut = (
+        kind: kind, item: item, revision: ++_shortcutRevision,
+        onBack: () => setState(() {
+          tab = fromTab;
+          _roomOpen = fromRoom && player.current != null;
+        }),
+      );
+    });
   }
 
   void _showAccount() {
@@ -344,7 +499,7 @@ class _PlayerPageState extends State<_PlayerPage> {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: const Text('Playback diagnostics'),
+          title: const Text('Diagnostics'),
           content: SizedBox(
             width: 460,
             child: SingleChildScrollView(
@@ -353,6 +508,36 @@ class _PlayerPageState extends State<_PlayerPage> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   SelectableText(PlaybackDiagnostics.summary(report)),
+                  if (_homeHypotheses.isNotEmpty)
+                    ExpansionTile(
+                      title: const Text('Home hypotheses'),
+                      subtitle: Text(
+                        '${_homeHypotheses['qualified'] ?? 0} qualified · '
+                        '${_homeHypotheses['published'] ?? 0} selected',
+                      ),
+                      children: [
+                        if (_homeHypotheses['feed_outcome'] case final String outcome)
+                          Text('Refresh outcome · ${outcome.replaceAll('_', ' ')}'),
+                        for (final row in
+                            (_homeHypotheses['decisions'] as List? ?? const []).whereType<Map>())
+                          ListTile(
+                            dense: true,
+                            title: Text('${row['concept']} · ${row['decision']}'),
+                            subtitle: Text([
+                              '${row['stage']} · ${row['reason']}'.replaceAll('_', ' '),
+                              if (row['matched_concept'] case final String name) 'Matched $name',
+                              if (row['qualified'] case final num count) '$count eligible tracks',
+                              if (row['theme_matches'] case final num count) '$count theme matches',
+                              if (row['playback_verified'] case final num count) '$count verified to play',
+                              if (row['minimum'] case final num count) '$count required',
+                              if (row['fresh'] case final num count) '$count fresh',
+                              if (row['evidence'] case final Map proof)
+                                '${proof['recordings']} supporting tracks · '
+                                '${proof['artists']} artists · ${proof['repeated']} repeated',
+                            ].join('\n')),
+                          ),
+                      ],
+                    ),
                   const SizedBox(height: 14),
                   const Text(
                     'The session file contains every event in the latest listening run, including reloads and failures. Older runs remain available through Full history. Account IDs and tokens are excluded.',
@@ -482,6 +667,25 @@ class _PlayerPageState extends State<_PlayerPage> {
         ),
       ),
     );
+  }
+
+  Future<void> _excludeRecommendation(
+      Map<String, dynamic> track, bool artist) async {
+    final owner = scope;
+    if (owner == 'guest') return;
+    String message;
+    try {
+      await _catalog.excludeRecommendation(track, artist: artist);
+      if (!mounted || scope != owner) return;
+      setState(() => _recommendationRevision++);
+      message = artist
+          ? '${CatalogApi.recommendationArtist(track)} hidden from recommendations'
+          : 'Song hidden from recommendations';
+    } catch (_) {
+      if (!mounted || scope != owner) return;
+      message = 'Could not save your recommendation preference. Try again.';
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _like(Map<String, dynamic> track) async {
@@ -640,6 +844,7 @@ class _PlayerPageState extends State<_PlayerPage> {
   }
 
   void _guestPlaybackEvent(String event) {
+    if (player.current?['offline_local'] == true) return;
     if (!_historyTracker.observe(
       event,
       operation: player.listeningEpoch,
@@ -674,30 +879,126 @@ class _PlayerPageState extends State<_PlayerPage> {
     if (mounted) setState(() {});
   }
 
+  PlaybackDock _playbackDock(bool wide) => PlaybackDock(
+        player: player,
+        onAddToPlaylist: _addToPlaylist,
+        audio: audio,
+        wide: wide,
+        onOpen: _openListeningRoom,
+        queueOpen: _roomOpen && _roomPane == ListeningRoomPane.list,
+        liked: player.current != null && _isLiked(player.current!),
+        onLike: () {
+          if (player.current case final track?) unawaited(_like(track));
+        },
+        onRepeat: () => setState(player.toggleRepeatOne),
+      );
+
+  void _openListeningRoom({ListeningRoomPane? pane}) {
+    if (player.current == null) return;
+    _searchInputFocus.unfocus();
+    setState(() {
+      if (!_roomOpen) _roomPane = ListeningRoomPane.sleeves;
+      _roomOpen = true;
+      _roomVisited = true;
+      if (pane != null) _roomPane = pane;
+      _roomDestination = (pane: pane, revision: _roomDestination.revision + 1);
+    });
+  }
+
+  Widget _listeningRoom({required bool active}) => ListeningRoom(
+        player: player,
+        active: active,
+        catalog: _catalog,
+        destination: _roomDestination,
+        onPaneChanged: (pane) => setState(() => _roomPane = pane),
+        onLike: _like,
+        onAddToPlaylist: _addToPlaylist,
+        onDownload: _saveDownload,
+        onExcludeRecommendation:
+            scope == 'guest' ? null : _excludeRecommendation,
+        isLiked: _isLiked,
+        likesListenable: _likesRevision,
+        conversationStore: (scope) => BrowserSessionStore(
+            '${api.base}::song-conversations-v1',
+            scope: scope),
+        onOpenArtist: (artist) => _openCatalogShortcut('artist', artist),
+      );
+
+  bool _isLiked(Map<String, dynamic> track) =>
+      library?.likes
+          .any((item) => extractTrackId(item) == extractTrackId(track)) ??
+      false;
+
+  void _openSearch() => setState(() {
+        tab = 1;
+        _roomOpen = false;
+        _searchFocusRevision++;
+      });
+
   Widget _sidebar({required bool desktop}) => Container(
-        width: 218,
+        width: 182,
         decoration: const BoxDecoration(
           color: NeatieDesign.surface,
           border: Border(right: BorderSide(color: NeatieDesign.line)),
         ),
-        padding: const EdgeInsets.fromLTRB(20, 30, 20, 18),
+        padding: const EdgeInsets.fromLTRB(12, 22, 12, 12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Padding(
                 padding: EdgeInsets.only(left: 8), child: NeatieBrand()),
-            const SizedBox(height: 46),
+            const SizedBox(height: 20),
             NeatieNavigation(
               labels: names,
               icons: icons,
-              selected: tab,
+              selected: !_roomOpen ? tab : -1,
               onSelect: _navigate,
               vertical: true,
+            ),
+            const Divider(height: 24),
+            AnimatedBuilder(
+              animation: player,
+              builder: (context, _) => Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final (label, icon, pane) in const [
+                    ('Now Playing', Icons.graphic_eq, null),
+                    ('Vinyl', Icons.album_outlined, ListeningRoomPane.sleeves),
+                  ])
+                    Semantics(
+                      selected: _roomOpen && _roomDestination.pane == pane,
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          alignment: Alignment.centerLeft,
+                          foregroundColor: _roomOpen && _roomDestination.pane == pane
+                              ? NeatieDesign.accent
+                              : NeatieDesign.muted,
+                          backgroundColor: _roomOpen && _roomDestination.pane == pane
+                              ? NeatieDesign.accent.withValues(alpha: .12)
+                              : null,
+                          minimumSize: const Size(0, 40),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8)),
+                        ),
+                        onPressed: player.current == null
+                            ? null
+                            : () => _openListeningRoom(pane: pane),
+                        child: Row(children: [
+                          Icon(icon, size: 17),
+                          const SizedBox(width: 10),
+                          Expanded(child: Text(label)),
+                        ]),
+                      ),
+                    ),
+                ],
+              ),
             ),
             if (scope == 'guest' || !desktop)
               const Spacer()
             else ...[
-              const SizedBox(height: 20),
+              const Divider(height: 24),
+              const Text('LIBRARY SHORTCUTS', style: NeatieDesign.eyebrow),
+              const SizedBox(height: 6),
               Wrap(spacing: 6, children: [
                 ChoiceChip(label: const Text('Playlists'), selected: !_sidebarArtists,
                   onSelected: (_) => setState(() => _sidebarArtists = false)),
@@ -754,26 +1055,80 @@ class _PlayerPageState extends State<_PlayerPage> {
             ),
           ),
           title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
-          onTap: () => setState(() {
+          onTap: () {
             if (_sidebarArtists) {
-              tab = 1;
-              _artistShortcut = (artist: row, revision: ++_shortcutRevision);
+              _openCatalogShortcut('artist', row);
             } else {
-              tab = 2;
-              _playlistShortcut = (id: id, revision: ++_shortcutRevision);
+              final fromTab = tab;
+              final fromRoom = _roomOpen;
+              setState(() {
+                tab = 2;
+                _roomOpen = false;
+                _playlistShortcut = (
+                  id: id, revision: ++_shortcutRevision,
+                  onBack: () => setState(() {
+                    tab = fromTab;
+                    _roomOpen = fromRoom && player.current != null;
+                  }),
+                );
+              });
             }
-          }),
+          },
         );
       },
     );
   }
 
-  Widget _header(bool wide) => Padding(
-        padding: EdgeInsets.symmetric(horizontal: wide ? 36 : 20, vertical: 14),
+  Widget _header(bool wide) => Container(
+        decoration: const BoxDecoration(
+          border: Border(bottom: BorderSide(color: NeatieDesign.line)),
+        ),
+        padding: EdgeInsets.symmetric(horizontal: wide ? 24 : 14, vertical: 7),
         child: Row(
           children: [
-            if (!wide) const NeatieBrand(),
+            if (!wide && _roomOpen)
+              IconButton(
+                  tooltip: 'Back to ${names[tab]}',
+                  onPressed: () => setState(() => _roomOpen = false),
+                  icon: const Icon(Icons.arrow_back_rounded, size: 20)),
+            if (!wide && !_roomOpen) const NeatieBrand(),
+            if (wide && _roomOpen) ...[
+              const Text('Listening Room',
+                  style: TextStyle(color: NeatieDesign.muted, fontSize: 12)),
+              const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 6),
+                  child: Icon(Icons.chevron_right_rounded,
+                      size: 16, color: NeatieDesign.muted)),
+            ],
+            if (wide || _roomOpen)
+              Text(_roomOpen ? 'Now Playing' : names[tab],
+                  style: Theme.of(context).textTheme.titleSmall),
             const Spacer(),
+            if (wide)
+              TweenAnimationBuilder<double>(
+                tween: Tween<double>(end: tab == 1 && !_roomOpen ? 0 : 1),
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero : const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                builder: (context, width, child) {
+                  if (width == 0) return const SizedBox.shrink();
+                  return ClipRect(
+                    child: Align(
+                      widthFactor: width,
+                      alignment: Alignment.centerRight,
+                      child: Opacity(opacity: width, child: child),
+                    ),
+                  );
+                },
+                child: Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: OutlinedButton.icon(
+                          onPressed: tab == 1 && !_roomOpen ? null : _openSearch,
+                          icon: const Icon(Icons.search, size: 17),
+                          label: const Text('Search music'),
+                        ),
+                      ),
+              ),
             if (!wide)
               IconButton(
                 tooltip: 'Diagnostics',
@@ -800,8 +1155,10 @@ class _PlayerPageState extends State<_PlayerPage> {
   @override
   Widget build(BuildContext context) {
     final wide = MediaQuery.sizeOf(context).width >= 850;
+    final room = _roomOpen;
     final desktop = defaultTargetPlatform != TargetPlatform.iOS &&
         defaultTargetPlatform != TargetPlatform.android;
+    final homeScope = scope;
     final pageChildren = <Widget>[
       if (scope == 'guest')
         GuestHome(onSignIn: _showAccount, onSearch: () => _navigate(1))
@@ -811,21 +1168,33 @@ class _PlayerPageState extends State<_PlayerPage> {
           api: api,
           catalogApi: _catalog,
           home: true,
-          homeStore: BrowserSessionStore('$storageNamespace::home-feed', scope: scope),
-          motionActive: !_playerExpanded.value,
-          chartRegion: chartRegion,
-          active: tab == 0,
+          homeStore:
+              BrowserSessionStore('$storageNamespace::home-feed', scope: scope),
+          motionActive: !room,
+          active: !room && tab == 0,
           player: player,
           onLike: _like,
           onAddToPlaylist: _addToPlaylist,
+          onDownload: _saveDownload,
           homeSignals: _homeSignals,
+          listeningHistory: () => [
+            ..._listeningHistory.snapshots,
+            ..._listeningHistory.frequentSnapshots,
+          ],
           onHomePainted: () => web.window.performance.mark('neatie:home-painted'),
+          onHomeHypotheses: (report) {
+            if (scope == homeScope) _homeHypotheses = report;
+          },
           homeSignalRevision: _guestHomeRevision,
           foreground: _foreground,
           foregroundRevision: _homeForegroundRevision,
+          recommendationRevision: _recommendationRevision,
+          onExcludeRecommendation: _excludeRecommendation,
           likedTracks: library?.likes ?? const [],
           followedArtists: _followedArtists,
           onFollowArtist: _toggleArtistFollow,
+          savedAlbums: _savedAlbums,
+          onSaveAlbum: _toggleSavedAlbum,
           homeSignalsReady: library == null || !library!.loading,
         ),
       CatalogScreen(
@@ -835,7 +1204,7 @@ class _PlayerPageState extends State<_PlayerPage> {
         api: api,
         catalogApi: _catalog,
         home: false,
-        active: tab == 1,
+        active: !room && tab == 1,
         historyStore: BrowserSessionStore(
           '$storageNamespace::search-history',
           scope: scope == 'guest' ? _guestHome.scopeId : scope,
@@ -844,34 +1213,74 @@ class _PlayerPageState extends State<_PlayerPage> {
         homeSignals: _homeSignals,
         player: player,
         likedTracks: library?.likes ?? const [],
-        artistShortcut: _artistShortcut,
+        shortcut: _catalogShortcut,
         followedArtists: _followedArtists,
         onFollowArtist: scope == 'guest' ? null : _toggleArtistFollow,
+        savedAlbums: _savedAlbums,
+        onSaveAlbum: _toggleSavedAlbum,
+        onExcludeRecommendation: scope == 'guest' ? null : _excludeRecommendation,
         onLike: _like,
         onAddToPlaylist: _addToPlaylist,
+        onDownload: _saveDownload,
       ),
       LibraryScreen(
         auth: widget.auth,
+        active: !room && tab == 2,
         library: library,
         player: player,
         onSignIn: _showAccount,
+        onOpenDownloads: _openDownloads,
+        savedAlbums: _savedAlbums,
+        onOpenAlbum: (album) => _openCatalogShortcut('album', album),
+        onSaveAlbum: _toggleSavedAlbum,
         playlistShortcut: _playlistShortcut,
+        listeningHistory: _listeningHistory.snapshots.reversed.toList(),
+      ),
+      ExploreScreen(
+        key: ValueKey('explore:$scope'),
+        api: _catalog,
+        player: player,
+        active: !room && tab == 3 && _foreground,
+        region: chartRegion,
+        affinityArtists: {
+          for (final artist in _followedArtists)
+            if (artist['name'] case final String name) name.trim().toLowerCase(),
+          for (final track in _listeningHistory.frequentSnapshots)
+            if ((track['channel'] ?? track['artist']) case final String name)
+              name.trim().toLowerCase(),
+        },
+        onLike: _like,
+        onAddToPlaylist: _addToPlaylist,
+        onDownload: _saveDownload,
+        savedAlbums: _savedAlbums,
+        onSaveAlbum: _toggleSavedAlbum,
+        isLiked: (track) => library?.likes.any(
+          (item) => extractTrackId(item) == extractTrackId(track)) ?? false,
       ),
     ];
     final pages = IndexedStack(
-      index: tab,
+      index: room ? pageChildren.length : tab,
       children: [
         for (var i = 0; i < pageChildren.length; i++)
           PageEntrance(
             key: ValueKey('page:$scope:$i'),
-            active: tab == i,
+            active: !room && tab == i,
             child: pageChildren[i],
+          ),
+        if (_roomVisited && player.current != null)
+          PageEntrance(
+            key: ValueKey('room:$scope'),
+            active: room,
+            duration: const Duration(milliseconds: 260),
+            child: ExcludeFocus(excluding: !room, child: TickerMode(
+              enabled: room, child: _listeningRoom(active: room),
+            )),
           ),
       ],
     );
     return UiPerformanceProbe(
         key: _frameDiagnostics,
-        surface: _playerExpanded.value ? 'player' : names[tab].toLowerCase(),
+        surface: room ? 'player' : names[tab].toLowerCase(),
         enabled: _foreground,
         onSummary: (summary) => audio.record('ui-frame-summary', summary),
         child: ArtworkDiagnosticsScope(
@@ -887,10 +1296,7 @@ class _PlayerPageState extends State<_PlayerPage> {
                       child: Column(
                         children: [
                           _header(wide),
-                          Expanded(
-                              child: TickerMode(
-                                  enabled: !_playerExpanded.value,
-                                  child: pages)),
+                          Expanded(child: pages),
                         ],
                       ),
                     ),
@@ -900,57 +1306,19 @@ class _PlayerPageState extends State<_PlayerPage> {
               bottomNavigationBar: SafeArea(
                 top: false,
                 child: AnimatedBuilder(
-                  animation: Listenable.merge([player, _playerExpanded]),
+                  animation: player,
                   child: !wide
                       ? NeatieNavigation(
                           labels: names,
                           icons: icons,
-                          selected: tab,
+                          selected: !room ? tab : -1,
                           onSelect: _navigate,
                         )
                       : null,
                   builder: (context, navigation) => Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (player.current != null)
-                        IgnorePointer(
-                            ignoring: _playerExpanded.value,
-                            child: AnimatedOpacity(
-                                opacity: _playerExpanded.value ? 0 : 1,
-                                duration:
-                                    MediaQuery.disableAnimationsOf(context)
-                                        ? Duration.zero
-                                        : const Duration(milliseconds: 160),
-                                child: PlaybackDock(
-                                  onExpandedChanged: (value) {
-                                    if (mounted)
-                                      setState(
-                                          () => _playerExpanded.value = value);
-                                  },
-                                  player: player,
-                                  onQueueLike: _like,
-                                  onAddToPlaylist: _addToPlaylist,
-                                  likesListenable: _likesRevision,
-                                  isLiked: (track) =>
-                                      library?.likes.any(
-                                        (item) =>
-                                            extractTrackId(item) ==
-                                            extractTrackId(track),
-                                      ) ==
-                                      true,
-                                  audio: audio,
-                                  wide: wide,
-                                  liked: library?.likes.any(
-                                        (t) =>
-                                            extractTrackId(t) ==
-                                            extractTrackId(player.current),
-                                      ) ==
-                                      true,
-                                  onLike: () =>
-                                      unawaited(_like(player.current!)),
-                                  onRepeat: () => setState(
-                                      () => audio.repeatOne = !audio.repeatOne),
-                                ))),
+                      if (player.current != null) _playbackDock(wide),
                       if (navigation != null) navigation,
                     ],
                   ),
@@ -961,9 +1329,9 @@ class _PlayerPageState extends State<_PlayerPage> {
 
   @override
   void dispose() {
+    _downloads.dispose();
     _searchInputFocus.dispose();
     _likesRevision.dispose();
-    _playerExpanded.dispose();
     _historyRetry?.cancel();
     web.window.removeEventListener('online', _network);
     web.window.removeEventListener('offline', _network);

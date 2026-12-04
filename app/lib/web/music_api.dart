@@ -23,6 +23,15 @@ class PlaybackPreparationException extends StateError {
   String toString() => 'PlaybackPreparationException($code)';
 }
 
+enum PreparationPolicy { balanced, mobile, dataSaver }
+
+typedef IndexedAudioWindow = ({
+  Uri uri,
+  List<String> tracks,
+  List<double> boundaries,
+  DateTime expires,
+});
+
 class MusicApi {
   final Uri base;
   final Uri mediaBase;
@@ -32,11 +41,13 @@ class MusicApi {
   // Enabled by the browser shell; optional metadata never gates a catalog result
   // or the native Play call. Byte warming remains owned by queue preparation.
   bool catalogMediaHints = false;
+  PreparationPolicy Function() preparationPolicy = () => PreparationPolicy.balanced;
   String preferredCachedVariant = '';
   bool _loadingCachedMedia = false;
   Completer<void>? _cachedMediaAbort;
   final Set<String> _cachedMediaQueue = {};
   final Set<String> _priorityMediaQueue = {};
+  int _priorityMediaRevision = 0;
   final Set<String> _preparingMedia = {};
   final Map<(String, bool), Future<Uri>> _preparationTasks = {};
   Timer? _startupHold;
@@ -106,15 +117,19 @@ class MusicApi {
   void preloadCachedMedia(Iterable<Map<String, dynamic>> tracks,
       {bool priority = false}) {
     if (!catalogMediaHints) return;
-    final previous = priority ? _cachedMediaQueue.toList() : <String>[];
+    final previous = priority
+        ? _cachedMediaQueue.where((id) => !_priorityMediaQueue.contains(id)).toList()
+        : <String>[];
     if (priority) {
       _cachedMediaQueue.clear();
       _priorityMediaQueue.clear();
     }
-    for (final track in tracks.take(48)) {
+    for (final track in tracks.take(
+        preparationPolicy() == PreparationPolicy.balanced ? 48 : 8)) {
       final id = extractTrackId(track);
       if (id == null ||
           id.length > 256 ||
+          track['offline_local'] == true ||
           _preparingMedia.contains(id) ||
           track['playable'] == false ||
           preparedMedia(id) != null && !needsRepresentationRefresh(id) ||
@@ -128,6 +143,12 @@ class MusicApi {
       _cachedMediaQueue.add(id);
     }
     unawaited(_loadCachedMedia());
+  }
+
+  void withdrawQueueMediaHints() {
+    _priorityMediaRevision++;
+    _cachedMediaQueue.removeAll(_priorityMediaQueue);
+    _priorityMediaQueue.clear();
   }
 
   bool needsRepresentationRefresh(String id) {
@@ -182,6 +203,7 @@ class MusicApi {
             .removeWhere((id) => !_cachedMediaQueue.contains(id));
         if (_cachedMediaQueue.isEmpty) break;
         final revision = _scopeRevision;
+        final priorityRevision = _priorityMediaRevision;
         final priority = _priorityMediaQueue.isNotEmpty;
         final ids = (priority ? _priorityMediaQueue : _cachedMediaQueue)
             .take(12)
@@ -219,7 +241,8 @@ class MusicApi {
             for (final id in ids) {
               _cachedMediaRetryAfter.remove(id);
               if (_cachedMediaQueue.length < 64 &&
-                  !_preparingMedia.contains(id)) {
+                !_preparingMedia.contains(id) &&
+                (!priority || priorityRevision == _priorityMediaRevision)) {
                 _cachedMediaQueue.add(id);
                 if (priority) _priorityMediaQueue.add(id);
               }
@@ -457,16 +480,26 @@ class MusicApi {
 
   /// Only application-owned stream paths move; metadata and saved descriptors
   /// retain the canonical API origin and their existing validation.
-  Uri playbackUri(Uri uri) {
+  Uri playbackUri(Uri uri, {bool relayOnly = false}) {
     if (uri.origin != base.origin && uri.origin != mediaBase.origin ||
         !uri.path.startsWith('/playback/stream/') ||
         uri.userInfo.isNotEmpty ||
         uri.hasFragment) throw ArgumentError('Unexpected playback resource.');
     final canonical = uri.replace(scheme: base.scheme, host: base.host, port: base.port);
-    for (final media in _preparedMedia.values) {
-      if (media.uri == canonical && media.deliveryUri != null &&
-          media.deliveryUntil!.isAfter(clock().add(const Duration(seconds: 60)))) {
-        return media.deliveryUri!;
+    if (relayOnly) {
+      if ((uri.queryParameters['cache_version'] ?? '').isEmpty) {
+        throw ArgumentError('A relay retry requires a pinned cache version.');
+      }
+      if (uri.queryParameters.containsKey('direct_cached')) {
+        uri = uri.replace(
+            queryParameters: {...uri.queryParameters}..remove('direct_cached'));
+      }
+    } else {
+      for (final media in _preparedMedia.values) {
+        if (media.uri == canonical && media.deliveryUri != null &&
+            media.deliveryUntil!.isAfter(clock().add(const Duration(seconds: 60)))) {
+          return media.deliveryUri!;
+        }
       }
     }
     return uri.replace(
@@ -474,6 +507,34 @@ class MusicApi {
   }
 
   Uri endpoint(String path) => base.resolve(path);
+
+  Future<IndexedAudioWindow?> prepareIndexedAudioWindow(List<String> keys,
+      {Future<void>? cancel}) async {
+    final response = await post('/prepare_session', {
+      'indexed_window': true,
+      'track_keys': keys,
+    }, timeout: const Duration(seconds: 8), cancel: cancel);
+    final window = response['window'];
+    if (window is! Map ||
+        window['path'] is! String ||
+        window['tracks'] is! List ||
+        window['boundaries'] is! List ||
+        window['expires_at'] is! num) return null;
+    final path = window['path'] as String;
+    final tracks = (window['tracks'] as List).whereType<String>().toList();
+    final points = (window['boundaries'] as List).whereType<num>()
+        .map((n) => n.toDouble()).toList();
+    if (!RegExp(r'^/playback/stream/window/[a-f0-9]{32}$').hasMatch(path) ||
+        tracks.length < 2 || tracks.length > keys.length ||
+        points.length != tracks.length + 1 || points.first != 0 ||
+        points.last > 1200 || points.any((point) => !point.isFinite)) return null;
+    for (var i = 0; i < tracks.length; i++) {
+      if (tracks[i] != keys[i] || points[i] >= points[i + 1]) return null;
+    }
+    return (uri: mediaBase.resolve(path), tracks: tracks, boundaries: points,
+        expires: DateTime.fromMillisecondsSinceEpoch(
+            ((window['expires_at'] as num) * 1000).round()));
+  }
 
   void setManualSearchContext(String query) {
     final value = query.trim();
@@ -1194,16 +1255,124 @@ class MusicApi {
     return value['resolve_cache_hit'] == true ? 'resolved' : 'cold';
   }
 
+  List<String> Function()? familiarTrackIds;
+  List<Map<String, dynamic>> Function()? familiarTrackSnapshots;
+
+  List<Map<String, dynamic>> get knownTracks {
+    final seen = <String>{};
+    return [
+      for (final track in familiarTrackSnapshots?.call() ?? const <Map<String, dynamic>>[])
+        if (extractTrackId(track) case final String id when
+            track['playable'] != false && seen.add(id))
+          track,
+    ].take(48).toList();
+  }
+
+  Future<({List<Map<String, dynamic>> tracks, bool hasMore, Set<String> eligibleKnown})> familiar({
+    required List<Map<String, dynamic>> known,
+    Map<String, dynamic>? seed,
+    Iterable<Map<String, dynamic>> avoid = const [],
+    int limit = 24,
+    bool quickPreview = false,
+  }) async {
+    if (known.isEmpty && seed == null && userScopeId == 'guest') {
+      return (tracks: const <Map<String, dynamic>>[], hasMore: false,
+          eligibleKnown: const <String>{});
+    }
+    final likedIds = <String>{
+      if (seed != null)
+        for (final item in familiarTrackSnapshots?.call() ?? const [])
+          if (item['liked'] == true && extractTrackId(item) != null)
+            extractTrackId(item)!,
+    };
+    Map<String, dynamic> metadata(Map<String, dynamic> track) => {
+      for (final key in const [
+        'id', 'track_key', 'title', 'artist', 'channel', 'album', 'album_id',
+        'artist_id', 'provider_artist_id', 'artist_browse_id',
+        'canonical_recording_id', 'musicbrainz_recording_id', 'recording_mbid',
+        'canonical_entity_id', 'canonical_track_identity', 'isrc', 'duration',
+        'thumbnail', 'videoId', 'playable', 'source_verified', 'play_count',
+        'last_played_at', 'release_year', 'year', 'release_date', 'genre',
+        'subgenre', 'popularity', 'view_count', 'views', 'lastfm_track_listeners',
+      ])
+        if (track[key] case final String value when value.length <= 1024)
+          key: value
+        else if (track[key] is num || track[key] is bool)
+          key: track[key],
+      if (track['playback'] case final Map playback)
+        'playback': {'provider': playback['provider'], 'source_id': playback['source_id']},
+      if (track['artists'] case final List artists)
+        'artists': [
+          for (final artist in artists.whereType<Map>().take(8))
+            {'id': artist['id'] ?? artist['browseId'], 'name': artist['name']},
+        ],
+      if (track['lastfm_track_tags'] case final List tags)
+        'lastfm_track_tags': [
+          for (final tag in tags.whereType<Map>().take(12))
+            {'name': tag['name'], if (tag['weight'] is num) 'weight': tag['weight']},
+        ],
+      if (likedIds.contains(extractTrackId(track))) 'liked': true,
+    };
+    final excluded = <String>{};
+    for (final track in avoid.toList().reversed) {
+      final id = extractTrackId(track);
+      final source = extractPlaybackSourceId(track);
+      if (id != null) excluded.add(id);
+      if (source != null) excluded.add(source);
+      if (excluded.length >= 256) break;
+    }
+    final result = await post('/familiar_tracks', {
+      'user_scope_id': userScopeId,
+      'known': known.take(48).map(metadata).toList(),
+      if (seed != null) 'seed': metadata(seed),
+      'avoid_ids': excluded.take(256).toList(),
+      'limit': limit,
+      if (quickPreview) 'quick_preview': true,
+    }, timeout: Duration(seconds: quickPreview ? 3 : 6));
+    if (result['diagnostics'] case final Map timing) {
+      onDiagnostic?.call('familiar-timing', {
+        for (final key in const ['candidate_count', 'catalog_ms', 'supply_ms', 'radio_ms', 'total_ms'])
+          if (timing[key] is num) key: timing[key],
+      });
+    }
+    return (
+      tracks: tracks(result['tracks']), hasMore: result['has_more'] == true,
+      eligibleKnown: (result['eligible_known'] as List? ?? const [])
+          .whereType<String>().toSet(),
+    );
+  }
+
   Future<({List<Map<String, dynamic>> tracks, bool hasMore})> related(
       Map<String, dynamic> seed, List<Map<String, dynamic>> queue,
-      {String discoverySession = '', List<String> recentIds = const []}) async {
+      {String discoverySession = '', List<String> recentIds = const []}) {
+    final currentIndex = queue.indexWhere((track) =>
+        extractTrackId(track) == extractTrackId(seed));
+    final ahead = currentIndex < 0 ? 0 : queue.length - currentIndex - 1;
+    return _relatedPage(seed, queue,
+        limit: (24 - ahead).clamp(1, 24),
+        discoverySession: discoverySession, recentIds: recentIds);
+  }
+
+  Future<({List<Map<String, dynamic>> tracks, bool hasMore})> browseRelated(
+      Map<String, dynamic> seed, List<Map<String, dynamic>> queue,
+      {required int limit, required String discoverySession,
+      required List<String> recentIds}) =>
+      _relatedPage(seed, queue, limit: limit.clamp(1, 24),
+          discoverySession: discoverySession, recentIds: recentIds);
+
+  Future<({List<Map<String, dynamic>> tracks, bool hasMore})> _relatedPage(
+      Map<String, dynamic> seed, List<Map<String, dynamic>> queue,
+      {required int limit, required String discoverySession,
+      required List<String> recentIds}) async {
+    final familiar = {...recentIds, ...?familiarTrackIds?.call()};
     final result = await post('/related_tracks', {
       ...identity(seed),
       'avoid_ids': queue.map(extractTrackId).whereType<String>().toList(),
-      'limit': 18,
+      'limit': limit,
       'user_scope_id': userScopeId,
       if (discoverySession.isNotEmpty) 'discovery_session': discoverySession,
       'recent_ids': recentIds.take(40).toList(),
+      'familiar_ids': familiar.take(80).toList(),
     });
     if (result['status'] == 'temporarily_unavailable') {
       throw StateError(
@@ -1215,6 +1384,7 @@ class MusicApi {
           'candidate_count',
           'fresh_count',
           'repeated_count',
+          'selected_familiar_count',
           'selected_count',
           'selected_artist_count',
           'selected_album_count',

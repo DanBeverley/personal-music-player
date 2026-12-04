@@ -1,8 +1,8 @@
 [Unit]
-Description=Daily quiet-hours Neatie retention
+Description=Periodic bounded Neatie retention
 
 [Timer]
-OnCalendar=*-*-* 20:30:00 UTC
+OnCalendar=*-*-* 02,05,08,11,14,17,20,23:30:00 UTC
 RandomizedDelaySec=15m
 Persistent=true
 

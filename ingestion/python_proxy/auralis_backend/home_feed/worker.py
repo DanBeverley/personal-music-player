@@ -58,8 +58,11 @@ class HomeWorkerResult:
 HOME_WORKER_LANES: tuple[tuple[str, tuple[HomeJobType, ...]], ...] = (
     ("interactions", (HomeJobType.RECONCILE_INTERACTION,)),
     ("compose", (HomeJobType.COMPOSE_FEED,)),
-    ("candidates", (HomeJobType.RECONCILE_SUPPLY, HomeJobType.REFRESH_CANDIDATES)),
-    ("radio", (HomeJobType.REFRESH_RADIO,)),
+    ("candidates", (
+        HomeJobType.RECONCILE_SUPPLY,
+        HomeJobType.REFRESH_CANDIDATES,
+        HomeJobType.REFRESH_RADIO,  # Drain older leases without acquisition.
+    )),
     ("artwork", (HomeJobType.REPAIR_ARTWORK,)),
 )
 
@@ -110,8 +113,17 @@ class HomeFeedWorker:
                         "artifact_too_similar", "artifact_unchanged", "artifact_contract_rejected"}):
                 reason = handler_result.reason
                 details = ",".join(handler_result.failed_contracts or ())
+                trace = getattr(handler_result, "hypothesis_trace", None)
+                if trace is not None:
+                    trace = {**trace, "feed_outcome": reason, "decisions": [
+                        ({**entry, "decision": "selected"} if entry["decision"] == "published" else entry)
+                        for entry in trace["decisions"]
+                    ]}
                 self._repositories.jobs.fail(job.job_id, job.lease_token,
-                                             reason + (":" + details if details else ""))
+                                             reason + (":" + details if details else ""),
+                                             payload=({**job.payload, "home_hypothesis_attempt":
+                                                       trace}
+                                                      if trace is not None else None))
                 return HomeWorkerResult(claimed=True, job_id=job.job_id,
                                         job_type=job.job_type.value, outcome="blocked")
             self._repositories.jobs.complete(job.job_id, job.lease_token)
@@ -298,7 +310,8 @@ class HomeFeedWorker:
             if candidate is not None
             else None
         )
-        if candidate is None or candidate_inventory is None or not candidate_inventory.is_ready:
+        first_feed = state.active_version == 0 and not state.ready_artifact_ids
+        if candidate_inventory is None or not candidate_inventory.ready_for_home(first_feed=first_feed):
             active = self._repositories.jobs.has_active(
                 scope,
                 job_types=(HomeJobType.REFRESH_CANDIDATES,),
@@ -382,27 +395,11 @@ class HomeFeedWorker:
             )
         if len(state.ready_artifact_ids) >= QUEUE_TARGET_DEPTH:
             return
-        allocation_epoch = (
-            state.active_version + len(state.ready_artifact_ids) + 1
-        )
-        materialized = self._repositories.artifacts.get_by_supply(
-            scope,
-            candidate.snapshot_id,
-            "",
-            allocation_epoch=allocation_epoch,
-        )
-        state_ids = {
-            state.active_artifact_id,
-            *state.ready_artifact_ids,
-        }
-        if materialized is not None and materialized.artifact_id in state_ids:
-            return
         self._scheduler.compose(
             request,
             reason=reason,
             profile_fingerprint=profile,
             candidate_snapshot_id=candidate.snapshot_id,
-            allocation_epoch=allocation_epoch,
         )
 
     def _refresh_candidates(self, job: HomeJobRecord) -> Any:
@@ -467,7 +464,7 @@ class HomeFeedWorker:
         if not outcome.made_progress and already_materialized:
             # A maintenance attempt that added no usable identities cannot
             # create another supply revision. Existing supply is allocated by
-            # compose epochs, so do not restart provider work here. A
+            # compose epochs, so do not restart radio/provider work here. A
             # bounded retry may continue deficient acquisition, after which
             # the idle scheduler owns the next check.
             if outcome.expansion_needed and job.attempts < job.max_attempts:
@@ -544,8 +541,9 @@ class HomeFeedWorker:
                     break
 
     @staticmethod
-    def _finish_retired_radio_job(_job: HomeJobRecord) -> None:
-        """Let previously scheduled jobs complete without rebuilding the shelf."""
+    def _finish_retired_radio_job(job: HomeJobRecord) -> None:
+        # Older workers may have left leases for the retired Home shelf.
+        return None
 
     def _schedule_idle_supply_replenishment(
         self,
@@ -568,7 +566,7 @@ class HomeFeedWorker:
         generation = f"idle:{snapshot_id or job.job_id}:{int(run_after)}"
         request = self._request(job)
         # Maintenance must not inherit a completed UI refresh and promote its
-        # downstream candidate jobs as fresh interactive demand.
+        # downstream candidate/radio jobs as fresh interactive demand.
         request.force_refresh = False
         request.prefer_fresh_rows = False
         request.promote_ready_on_launch = False
@@ -583,11 +581,26 @@ class HomeFeedWorker:
         )
 
     def _repair_artwork(self, job: HomeJobRecord) -> None:
+        cover = (job.payload or {}).get("mix_image")
+        if isinstance(cover, dict):
+            from ..discovery.home_mix_artwork import prepare_mix_cover
+
+            # An old queued cover cannot consume a later hour's allowance.
+            if job.generation_key == f"mix-image:{int(time.time() // 3600)}":
+                result = prepare_mix_cover(self._server, cover)
+                print(f"[EBB:home-worker] mix_image={result}", flush=True)
+            return
+        editorial = (job.payload or {}).get("mix_editorial")
+        if isinstance(editorial, dict):
+            from ..discovery.home_collections import prepare_mix_editorial
+
+            prepare_mix_editorial(self._server, editorial)
+            return
         request = self._request(job)
         record = dict((job.payload or {}).get("artist") or {})
         outcome = self._artwork_supply.repair(record)
         if not outcome:
-            # Keep artwork retries independent from Home composition.
+            # A missing portrait keeps its own durable retry.
             retry_after = getattr(outcome, "retry_after", None)
             delay = max(float(retry_after) - time.time(), 1.0) if retry_after else 15 * 60
             payload = dict(job.payload or {})
@@ -597,14 +610,9 @@ class HomeFeedWorker:
                 delay_seconds=delay, payload=payload,
                 preserve_attempt=bool(getattr(outcome, "deferred", False)),
             )
-        # Only a persisted artwork change may trigger radio reconciliation.
-        # Coalescing includes terminal jobs, so dozens of artist repairs in
-        # one batch cannot manufacture an endless chain of radio work.
         candidate = self._repositories.candidates.latest_reference(
             job.user_scope_id,
-            profile_fingerprint=home_supply_profile_fingerprint(
-                job.user_scope_id
-            ),
+            profile_fingerprint=home_supply_profile_fingerprint(job.user_scope_id),
         )
         if candidate is not None:
             self._scheduler.compose(
@@ -704,7 +712,7 @@ class HomeFeedWorker:
             needs_candidates = any(
                 row in value
                 for value in failures
-                for row in ("featured_new_albums", "recommended_albums")
+                for row in ("featured_new_albums", "recommended_albums", "made_for_you")
             )
             if needs_candidates:
                 candidate = self._repositories.candidates.reference(
@@ -735,10 +743,7 @@ class HomeFeedWorker:
                     profile_fingerprint=stable_profile,
                 )
             )
-            if (
-                latest_candidate is not None
-                and latest_candidate.snapshot_id != outcome.candidate_snapshot_id
-            ):
+            if latest_candidate is not None and latest_candidate.snapshot_id != outcome.candidate_snapshot_id:
                 # Supply advanced while this slot was composing. Retry this
                 # same durable job once with the newer immutable inputs rather
                 # than enqueueing another compose generation.
@@ -755,6 +760,20 @@ class HomeFeedWorker:
             return outcome
         if outcome.reason == "state_commit_conflict":
             raise RetryableHomeJob(outcome.reason)
+        if outcome.stored and outcome.editorial_seed:
+            seed = outcome.editorial_seed
+            image = "styles" in seed
+            generation = (f"mix-image:{int(time.time() // 3600)}" if image else
+                          f"mix-editorial:{seed['key']}:{int(time.time() // 86400)}")
+            try:
+                self._repositories.jobs.enqueue_coalesced(
+                    "shared-home-editorial", HomeJobType.REPAIR_ARTWORK,
+                    generation, payload={"mix_image" if image else "mix_editorial": seed},
+                    priority=12, max_attempts=1,
+                )
+            except Exception as exc:
+                # A published feed stays successful if optional styling fails.
+                print(f"[EBB:home-worker] editorial_enqueue={type(exc).__name__}", flush=True)
         return outcome
 
     def _schedule_next_compose_slot(self, job: HomeJobRecord) -> None:

@@ -120,6 +120,17 @@ class CandidateInventory:
     def is_ready(self) -> bool:
         return self.coverage.get("ready") is True
 
+    def ready_for_home(self, *, first_feed: bool) -> bool:
+        from .home_hypotheses import enabled as hypotheses_enabled
+
+        if hypotheses_enabled() and self.coverage.get("failed_contracts") == ["made_for_you_tracks"]:
+            return True
+        return self.is_ready or (
+            first_feed
+            and self.coverage.get("failed_contracts") == ["made_for_you_tracks"]
+            and ((self.coverage.get("actual") or {}).get("made_for_you_mix_count") or 0) >= 1
+        )
+
 
 def candidate_inventory_track_identities(
     inventory: CandidateInventory | None,
@@ -181,7 +192,30 @@ def candidate_inventory_content_hash(
         for candidate in (inventory.pools.get("album") or [] if inventory else [])
         if candidate.item_type == "album"
     )
-    encoded = json.dumps([sorted(candidate_inventory_content_identities(inventory)), album_details], ensure_ascii=False)
+    contents = [sorted(candidate_inventory_content_identities(inventory)), album_details]
+    if inventory:
+        discovery_evidence = {
+            name: [
+                [_candidate_identity(candidate), candidate.item.get("structured_tag"),
+                 int(candidate.item.get("recommendation_chart_observed_at") or 0) // 86400,
+                 *([candidate.item["recommendation_chart_rank_gain"]]
+                   if "recommendation_chart_rank_gain" in candidate.item else [])]
+                for candidate in candidates
+            ]
+            for name, candidates in sorted(inventory.pools.items())
+            if candidates and (name.startswith("lane_") or name in {"trending", "popular"})
+        }
+        if discovery_evidence:
+            contents.append(discovery_evidence)
+        track_tags = {
+            _candidate_identity(candidate): candidate.item['lastfm_track_tags']
+            for candidates in inventory.pools.values()
+            for candidate in candidates
+            if candidate.item.get('lastfm_track_tags')
+        }
+        if track_tags:
+            contents.append(sorted(track_tags.items()))
+    encoded = json.dumps(contents, ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -296,6 +330,14 @@ def _candidate_from_dict(payload: Dict[str, Any]) -> DiscoveryCandidate:
 
 
 def _to_payload(inventory: CandidateInventory) -> Dict[str, Any]:
+    from .enrichment import acquisition_progress_metadata
+
+    ledger = dict(inventory.acquisition_ledger or {})
+    if isinstance(ledger.get("request_progress"), dict):
+        ledger["request_progress"] = {
+            key: acquisition_progress_metadata(value) if isinstance(value, dict) else value
+            for key, value in ledger["request_progress"].items()
+        }
     return {
         "inventory_version": INVENTORY_MODEL_VERSION,
         "user_scope_id": inventory.user_scope_id,
@@ -312,7 +354,7 @@ def _to_payload(inventory: CandidateInventory) -> Dict[str, Any]:
         "base_generation_id": str(inventory.base_generation_id or ""),
         "intent_version": max(int(inventory.intent_version or 0), 0),
         "coverage": dict(inventory.coverage or {}),
-        "acquisition_ledger": dict(inventory.acquisition_ledger or {}),
+        "acquisition_ledger": ledger,
         "row_coverage": dict(inventory.row_coverage or {}),
         "canonical_stats": dict(inventory.canonical_stats or {}),
     }
@@ -481,7 +523,9 @@ def store_candidate_inventory(
     try:
         encoded_payload = json.dumps(encode_inventory_payload(payload, "candidate"), ensure_ascii=False)
         album_rows = _playable_album_catalog_rows(inventory, updated_at=time.time())
-    except Exception:
+    except Exception as error:
+        print(f"[EBB:candidate-store] phase=encode_or_project error={type(error).__name__}",
+              flush=True)
         return False
     with _inventory_lock(inventory.user_scope_id):
         try:
@@ -798,7 +842,10 @@ def canonicalize_candidate_pools(
                 if key.startswith("recommendation_")
                 or key.startswith("related_")
                 or key.startswith("radio_")
-                or key in {"relation_type", "relation_strength", "radio_partition", "profile_spine"}
+                or key in {
+                    "relation_type", "relation_strength", "radio_partition",
+                    "profile_spine", "structured_tag",
+                }
             }
             item = {**dict(best.item or {}), **relation_fields}
             item["canonical_entity_id"] = identity.removeprefix(f"{candidate.item_type}:")
@@ -953,7 +1000,9 @@ def candidate_inventory_coverage(
     # published rows. Raw album identities previously reported 147 available
     # while both visible shelves admitted zero.
     from .config import ROW_RECIPES
-    from .ranking import admitted_artist_candidates, build_personal_mixes, rank_albums, _album_identity_keys
+    from .home_collections import build_rotation_mixes
+    from .home_hypotheses import enabled as hypotheses_enabled
+    from .ranking import admitted_artist_candidates, rank_albums, _album_identity_keys
 
     featured_albums, _ = rank_albums(
         pools,
@@ -968,7 +1017,10 @@ def candidate_inventory_coverage(
         ROW_RECIPES["recommended_albums"],
         exclude_album_keys=featured_album_keys,
     )
-    personal_mixes, personal_mix_diagnostics = build_personal_mixes(pools, taste)
+    use_hypotheses = hypotheses_enabled()
+    personal_mixes, personal_mix_diagnostics = (
+        ([], {}) if use_hypotheses else build_rotation_mixes(pools, taste)
+    )
     complete_personal_mixes = [
         mix
         for mix in personal_mixes
@@ -1006,6 +1058,8 @@ def candidate_inventory_coverage(
         "recommended_artists": 10,
         "quiet_picks": 20,
     }
+    if use_hypotheses:
+        minimums.pop("made_for_you_tracks")
     actual = {
         "unique_tracks": len(all_track_ids),
         "unplayed_tracks": len(unplayed_ids),

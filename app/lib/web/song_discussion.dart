@@ -17,9 +17,13 @@ class SongDiscussion extends StatefulWidget {
       {super.key,
       required this.player,
       required this.onClose,
+      this.active = true,
+      this.lyricAnchor,
       this.storeForScope});
   final WebPlayer player;
   final VoidCallback onClose;
+  final bool active;
+  final ({String trackId, String text})? lyricAnchor;
   final SessionStore? Function(String scope)? storeForScope;
   @override
   State<SongDiscussion> createState() => _SongDiscussionState();
@@ -35,12 +39,24 @@ class _SongDiscussionState extends State<SongDiscussion>
   late String _selection;
   late SongConversations _saved;
   late String _song;
+  final _recentTracks = <Map<String, dynamic>>[];
+  Map<String, dynamic>? _threadTrack;
+  String? _playingId;
+  double _slideFrom = .08;
   String? _error, _pendingQuestion;
   Map<String, dynamic>? _freshReply;
-  static const _ink = Color(0xffdedfca), _muted = Color(0xff97a79f);
+  double _dismissDistance = 0;
+
+  void _close() {
+    _cancel(restore: true);
+    _saveConversation();
+    _focus.unfocus();
+    widget.onClose();
+  }
+  static const _ink = NeatieDesign.ink, _muted = NeatieDesign.muted;
   bool get _reduced => MediaQuery.disableAnimationsOf(context);
   String get _identity =>
-      '${widget.player.api.userScopeId}|${extractTrackId(widget.player.current)}';
+      '${widget.player.api.userScopeId}|${extractTrackId(_threadTrack)}';
   bool get _busy => _abort != null;
   String _short(Object? value, int limit) {
     final text = '${value ?? ''}';
@@ -62,6 +78,8 @@ class _SongDiscussionState extends State<SongDiscussion>
   @override
   void initState() {
     super.initState();
+    _capturePlayingTrack();
+    _threadTrack = widget.player.current;
     _selection = _identity;
     final scope = widget.player.api.userScopeId;
     _saved = SongConversations(scope, widget.storeForScope?.call(scope));
@@ -75,7 +93,7 @@ class _SongDiscussionState extends State<SongDiscussion>
     if (_saved.scope != scope) {
       _saved = SongConversations(scope, widget.storeForScope?.call(scope));
     }
-    _song = extractTrackId(widget.player.current) ?? '';
+    _song = extractTrackId(_threadTrack) ?? '';
     _freshReply = null;
     final saved = _saved.read(_song);
     _turns
@@ -98,15 +116,49 @@ class _SongDiscussionState extends State<SongDiscussion>
     if (abort != null && !abort.isCompleted) abort.complete();
   }
 
-  void _changed() {
-    if (_selection == _identity) return; // Position ticks do no UI work.
+  bool _capturePlayingTrack() {
+    final track = widget.player.current;
+    final id = extractTrackId(track);
+    if (id == _playingId) return false;
+    _playingId = id;
+    if (track != null && id != null) {
+      _recentTracks.removeWhere((item) => extractTrackId(item) == id);
+      _recentTracks.add(track);
+      if (_recentTracks.length > 8) _recentTracks.removeAt(0);
+    }
+    return true;
+  }
+
+  Map<String, dynamic>? get _previousTrack {
+    final index = _recentTracks.indexWhere((item) => extractTrackId(item) == _song);
+    return index > 0 ? _recentTracks[index - 1] : null;
+  }
+
+  void _openThread(Map<String, dynamic>? track, {required bool previous}) {
     _cancel(restore: true);
     _saveConversation();
-    _selection = _identity;
     setState(() {
+      _threadTrack = track;
+      _selection = _identity;
+      _slideFrom = previous ? -.08 : .08;
       _restoreConversation();
       _error = null;
     });
+  }
+
+  void _changed() {
+    if (_saved.scope != widget.player.api.userScopeId) {
+      _recentTracks.clear();
+      _playingId = null;
+      _capturePlayingTrack();
+      _openThread(widget.player.current, previous: false);
+    } else if (_capturePlayingTrack()) {
+      if (_threadTrack == null) {
+        _openThread(widget.player.current, previous: false);
+      } else {
+        setState(() {});
+      }
+    }
   }
 
   @override
@@ -116,6 +168,9 @@ class _SongDiscussionState extends State<SongDiscussion>
       oldWidget.player.removeListener(_changed);
       widget.player.addListener(_changed);
       _changed();
+    }
+    if (widget.active && !oldWidget.active && _playingId != _song) {
+      _openThread(widget.player.current, previous: false);
     }
   }
 
@@ -286,7 +341,7 @@ class _SongDiscussionState extends State<SongDiscussion>
 
   Future<void> _send([String? suggestion]) async {
     final text = (suggestion ?? _input.text).trim(),
-        track = widget.player.current;
+        track = _threadTrack;
     if (_busy || text.isEmpty || text.length > 2000 || track == null) return;
     final selection = _identity, api = widget.player.api;
     final queueReply = _queueCommand(text);
@@ -434,23 +489,6 @@ class _SongDiscussionState extends State<SongDiscussion>
   Widget _opening() => Padding(
       padding: const EdgeInsets.fromLTRB(0, 10, 0, 16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: _ink.withValues(alpha: .3))),
-            child:
-                const Icon(Icons.auto_awesome_outlined, size: 20, color: _ink)),
-        const SizedBox(height: 20),
-        Text('Listen closer.',
-            style:
-                NeatieDesign.display(42).copyWith(color: _ink, height: 1.08)),
-        const SizedBox(height: 14),
-        const Text(
-            'The words, the feeling, the story behind it.\nWhere shall we begin?',
-            style: TextStyle(color: _muted, height: 1.6, fontSize: 13)),
-        const SizedBox(height: 28),
         _suggestion(
             'Between the lines',
             'What might this song mean beyond its literal story?',
@@ -733,7 +771,39 @@ class _SongDiscussionState extends State<SongDiscussion>
 
   @override
   Widget build(BuildContext context) {
-    final track = widget.player.current ?? {};
+    return GestureDetector(
+        onHorizontalDragStart: (_) => _dismissDistance = 0,
+        onHorizontalDragUpdate: (details) =>
+            _dismissDistance += details.delta.dx,
+        onHorizontalDragEnd: (details) {
+          if (_dismissDistance >= 90 && (details.primaryVelocity ?? 0) >= 0) {
+            final previous = _previousTrack;
+            if (previous == null) {
+              _close();
+            } else {
+              _openThread(previous, previous: true);
+            }
+          } else if (_dismissDistance <= -90 &&
+              (details.primaryVelocity ?? 0) <= 0 &&
+              _playingId != null &&
+              _playingId != _song) {
+            _openThread(widget.player.current, previous: false);
+          }
+          _dismissDistance = 0;
+        },
+        onHorizontalDragCancel: () => _dismissDistance = 0,
+        child: TweenAnimationBuilder<double>(
+          key: ValueKey(_selection),
+          duration: _reduced ? Duration.zero : const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          tween: Tween(begin: _slideFrom, end: 0),
+          child: _panel(context, _threadTrack ?? {}),
+          builder: (_, offset, child) =>
+              FractionalTranslation(translation: Offset(offset, 0), child: child),
+        ));
+  }
+
+  Widget _panel(BuildContext context, Map<String, dynamic> track) {
     return RepaintBoundary(
         child: DecoratedBox(
             decoration: BoxDecoration(
@@ -743,9 +813,9 @@ class _SongDiscussionState extends State<SongDiscussion>
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                     colors: [
-                      Color(0xff1c2a22),
-                      Color(0xff111a16),
-                      Color(0xff131916)
+                      NeatieDesign.raised,
+                      NeatieDesign.surface,
+                      NeatieDesign.background
                     ])),
             child: Padding(
                 padding: const EdgeInsets.fromLTRB(20, 14, 20, 15),
@@ -757,15 +827,25 @@ class _SongDiscussionState extends State<SongDiscussion>
                             child: Text('Behind the lyrics',
                                 style: NeatieDesign.display(23)
                                     .copyWith(color: _ink))),
+                        if (_previousTrack case final previous?)
+                          IconButton(
+                              tooltip: 'Previous song conversation',
+                              iconSize: 17,
+                              onPressed: () => _openThread(previous, previous: true),
+                              color: _muted,
+                              icon: const Icon(Icons.chevron_left_rounded)),
+                        if (_playingId != null && _playingId != _song)
+                          IconButton(
+                              tooltip: 'Open now playing conversation',
+                              iconSize: 17,
+                              onPressed: () => _openThread(
+                                  widget.player.current, previous: false),
+                              color: _ink,
+                              icon: const Icon(Icons.arrow_forward_rounded)),
                         IconButton(
                             tooltip: 'Close song conversation',
                             iconSize: 17,
-                            onPressed: () {
-                              _cancel(restore: true);
-                              _saveConversation();
-                              _focus.unfocus();
-                              widget.onClose();
-                            },
+                            onPressed: _close,
                             color: _muted,
                             icon: const Icon(Icons.arrow_back_rounded))
                       ]),
@@ -799,22 +879,36 @@ class _SongDiscussionState extends State<SongDiscussion>
                                       style: const TextStyle(
                                           color: _muted, fontSize: 10))
                                 ])),
-                            AnimatedBuilder(
+                            if (_playingId == _song) AnimatedBuilder(
                                 animation: widget.player,
-                                builder: (_, __) => IconButton(
-                                    tooltip: widget.player.playing
+                                builder: (_, __) => NeatiePlayButton(
+                                    label: widget.player.playing
                                         ? 'Pause'
                                         : 'Play',
                                     iconSize: 17,
-                                    color: _ink,
                                     onPressed: () => widget.player.canPause
                                         ? widget.player.pause()
                                         : unawaited(widget.player.play()),
-                                    icon: Icon(widget.player.playing
-                                        ? Icons.pause_rounded
-                                        : Icons.play_arrow_rounded))),
+                                    playing: widget.player.playing)),
                           ])),
-                      const Divider(height: 1, color: Color(0xff344138)),
+                      if (widget.lyricAnchor case final anchor?
+                          when anchor.trackId == extractTrackId(track))
+                        Container(
+                          padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+                          margin: const EdgeInsets.only(bottom: 10),
+                          decoration: BoxDecoration(
+                            color: NeatieDesign.accent.withValues(alpha: .08),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Text('“${_short(anchor.text, 260)}”', maxLines: 3,
+                              overflow: TextOverflow.ellipsis, style: NeatieDesign.display(21)),
+                            _suggestion('What does this line mean?',
+                              'What does this line mean? “${_short(anchor.text, 260)}”',
+                              Icons.format_quote_outlined),
+                          ]),
+                        ),
+                      const Divider(height: 1, color: NeatieDesign.line),
                       Expanded(
                           child: ListView(
                               controller: _scroll,

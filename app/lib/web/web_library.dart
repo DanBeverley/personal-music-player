@@ -18,6 +18,9 @@ class _LikeWrite {
 /// This class deliberately works only on individual records. In particular,
 /// playlist changes never use the native client's replace-all sync strategy.
 class WebLibrary extends ChangeNotifier {
+  static const playlistWritesOffMessage =
+      'Playlist editing is not enabled in this version. '
+      'You can still open and play your saved playlists.';
   WebLibrary(
     this._client,
     this._userId, {
@@ -329,16 +332,17 @@ class WebLibrary extends ChangeNotifier {
               : request.setHeader('Authorization', 'Bearer $token'))
           .timeout(const Duration(seconds: 15));
       if (_disposed || _scopeIsCurrent?.call() == false) return;
+      final appendedTrack = payload['track_id'];
       if (result is! Map ||
           result['id'] != playlistId ||
           (result['deleted'] != true &&
               (result['revision'] is! num || result['tracks'] is! List)) ||
-          (action == 'create' &&
-              payload['track_id'] != null &&
-              (result['tracks'] is! List ||
+          (appendedTrack != null &&
+              (result['deleted'] == true ||
+                  result['tracks'] is! List ||
                   !(result['tracks'] as List)
                       .whereType<Map>()
-                      .any((row) => row['track_id'] == payload['track_id'])))) {
+                      .any((row) => row['track_id'] == appendedTrack)))) {
         throw StateError(
             'Could not confirm the saved playlist. Refresh before retrying.');
       }
@@ -394,7 +398,7 @@ class WebLibrary extends ChangeNotifier {
 
   void _requirePlaylistWrites() {
     if (_playlistWritesEnabled) return;
-    throw StateError('Playlist edits are not enabled for web yet.');
+    throw StateError(playlistWritesOffMessage);
   }
 
   String _validateName(String name) {

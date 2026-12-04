@@ -52,6 +52,9 @@ def with_feed_bundle_manifest(payload: Mapping[str, Any]) -> dict[str, Any]:
         **(dict(diagnostics) if isinstance(diagnostics, Mapping) else {}),
         "feed_bundle": build_feed_bundle_manifest(materialized),
     }
+    optional = output.get("optional_discovery_rows")
+    if isinstance(optional, list) and optional:
+        output["optional_discovery_bundle"] = build_feed_bundle_manifest(optional)
     return output
 
 
@@ -88,5 +91,16 @@ def is_complete_feed_bundle_payload(payload: Mapping[str, Any]) -> bool:
         "content_hash",
     ):
         if manifest.get(key) != expected.get(key):
+            return False
+    optional = payload.get("optional_discovery_rows")
+    if optional is not None:
+        if not isinstance(optional, list) or not all(isinstance(row, Mapping) for row in optional):
+            return False
+        extra = build_feed_bundle_manifest(optional)
+        if (
+            not extra["complete"]
+            or payload.get("optional_discovery_bundle") != extra
+            or set(expected["row_ids"]) & set(extra["row_ids"])
+        ):
             return False
     return payload.get("accepted") is True

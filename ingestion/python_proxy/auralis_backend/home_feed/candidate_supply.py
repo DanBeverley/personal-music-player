@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .listening_mix import listening_mix_shortage
+
 from dataclasses import dataclass, replace
 from collections import Counter
 from typing import Any, Mapping
@@ -12,6 +14,7 @@ from ..discovery.enrichment import (
     complete_inventory_release_metadata,
     materialize_enrichment_plan,
     profile_artist_demand,
+    rotation_refill_requests,
 )
 from ..discovery.inventory import (
     CandidateInventory,
@@ -32,6 +35,13 @@ from ..discovery.inventory import (
     store_candidate_inventory,
 )
 from ..discovery.source_registry import verify_materialized_supply
+from ..discovery.home_collections import has_home_playback_proof, home_theme_shortages
+from ..discovery.home_hypotheses import enabled as hypotheses_enabled
+from ..discovery.rotation_library import prepare_rotation_library
+from ..discovery.track_tags import (
+    TAG_LOOKUP_BUDGET, enrich_recording_tags, recording_tag_refresh_due,
+)
+from .composer import current_feed_artifacts, rotation_exposure_taste
 from .contracts import (
     ALBUM_UNEXPOSED_ARTIST_RESERVE_TARGET,
     CANDIDATE_SNAPSHOT_TTL_SECONDS,
@@ -46,6 +56,7 @@ from .repositories import HomeRepositorySet
 from ..discovery.schema import DiscoveryCandidate, TasteProfile, composition_facts
 from ..discovery.ranking import _album_taste_relation, _history_track_ids, _taste_artist_keys, artist_name
 from ..domain.catalog import normalize_artist_name
+from ..discovery.config import HOME_THEME_SEEDS
 
 
 GENERAL_CANDIDATE_POOLS = {
@@ -56,7 +67,33 @@ GENERAL_CANDIDATE_POOLS = {
     "collaborative",
     "popularity",
     "album",
+    *(pool for pool, _ in HOME_THEME_SEEDS),
 }
+
+
+def _rotation_matches_to_verify(inventory, plan):
+    if inventory is None:
+        return None, {}
+    request = next((request for request in plan.requests if request.metadata.get('rotation_refill_id')), None)
+    if request is None:
+        return None, {}
+    ledger = inventory.acquisition_ledger
+    refill = next((item for item in ledger.get('rotation_theme_refills', ())
+                   if item['id'] == request.metadata['rotation_refill_id']), {})
+    wanted = set(refill.get('verify_ids', ())) - set(ledger.get('rotation_checked_recordings', ()))
+    if not wanted:
+        return None, {}
+    matches = {}
+    for candidates in inventory.pools.values():
+        for candidate in candidates:
+            if candidate.item_type != 'track':
+                continue
+            key = canonical_item_identity(candidate.item)
+            if key in wanted:
+                matches.setdefault(key, candidate.item)
+                if len(matches) == 8:
+                    return request, matches
+    return (request, matches) if matches else (None, {})
 
 
 def _artifact_artist_aliases(
@@ -470,9 +507,11 @@ def exposure_aware_candidate_supply_status(
         repositories=repositories,
         taste=_ExposureTaste(user_scope_id),
     )
+    now = time.time()
     exposed = repositories.exposures.recent_track_exposures(
-        user_scope_id, since=time.time() - 7 * 24 * 60 * 60)
+        user_scope_id, since=now - 7 * 24 * 60 * 60)
     available = set()
+    related_tracks = {}
     for source, values in inventory.pools.items():
         if source in {'history', 'profile_spine'}:
             continue
@@ -481,12 +520,36 @@ def exposure_aware_candidate_supply_status(
                 continue
             aliases = recommendation_track_identities(candidate.item)
             if aliases and not aliases & exposed.keys():
-                available.add(canonical_item_identity(candidate.item, item_type='track'))
+                identity = canonical_item_identity(candidate.item, item_type="track")
+                available.add(identity)
+                if (source == "artist_graph" and candidate.item.get("related_to_artist")
+                        and has_home_playback_proof(candidate, now)):
+                    artist = normalize_artist_name(artist_name(candidate.item))
+                    if artist:
+                        related_tracks[identity] = artist
     status = _exposure_aware_supply_status(evaluated)
     # Count unoffered recordings, not a large inventory of exhausted facts.
     status.update(unexposed_track_count=len(available), unexposed_track_target=144,
                   unexposed_track_deficit=max(144-len(available), 0))
-    status['expansion_needed'] = status['expansion_needed'] or len(available) < 144
+    if hypotheses_enabled():
+        shortages = dict(inventory.acquisition_ledger.get('theme_shortages') or {})
+        status["rotation_artist_shortages"] = list(inventory.acquisition_ledger.get("rotation_artist_shortages") or [])
+        status["recording_tag_refresh_due"] = recording_tag_refresh_due(inventory, now)
+        status["recording_tag_enrichment"] = inventory.acquisition_ledger.get("recording_tag_enrichment") or {}
+    else:
+        shortages = home_theme_shortages(inventory.pools, now=now, exposed=set(exposed))
+    status["theme_shortages"] = shortages
+    related_capacity = sum(min(count, 4) for count in Counter(related_tracks.values()).values())
+    status["related_artist_track_deficit"] = max(24 - related_capacity, 0)
+    status["listening_mix_shortage"] = int(inventory.acquisition_ledger.get("listening_mix_shortage") or 0)
+    status["expansion_needed"] = (
+        status["expansion_needed"] or len(available) < 144
+        or status["listening_mix_shortage"] > 0
+        or status["related_artist_track_deficit"] > 0 or any(shortages.values())
+        or bool(status.get("rotation_artist_shortages"))
+        or status.get("recording_tag_refresh_due", False)
+        or status.get("recording_tag_enrichment", {}).get("retry_at") is not None
+    )
     return status
 
 
@@ -712,6 +775,57 @@ class CandidateSupplyService:
         max_cycles: int = 1,
     ) -> CandidateSupplyOutcome:
         taste = with_home_supply_profile(taste)
+        state = self._repositories.state.get(taste.user_scope_id)
+        first_feed = state is None or (state.active_version == 0 and not state.ready_artifact_ids)
+        targeted_themes = hypotheses_enabled()
+        now = time.time()
+        if targeted_themes:
+            prior_artifacts = current_feed_artifacts(self._repositories, state)
+            prior_rows = tuple(row for artifact in prior_artifacts for row in artifact.rows)
+            theme_taste, _exposure_count = rotation_exposure_taste(
+                taste, prior_artifacts, now=now,
+                active_artifact_id=state.active_artifact_id if state else "",
+                exposure_times=self._repositories.exposures.recent_exposures(
+                    taste.user_scope_id, since=now - HOME_DISCOVERY_EXPOSURE_COOLDOWN_SECONDS),
+            )
+
+            def plan_rotation(inventory, preferred_refill=None):
+                revision, library = self._repositories.rotation.get(taste.user_scope_id)
+                previous_refills = (library.get('trace') or {}).get('theme_refills', ())
+                if preferred_refill:
+                    previous_refills = sorted(previous_refills, key=lambda row: row['id'] != preferred_refill)
+                with composition_facts():
+                    saved, trace = prepare_rotation_library(
+                        inventory.pools, theme_taste, now=time.time(),
+                        prior_rows=prior_rows, previous=library.get('cards', ()),
+                        previous_refills=previous_refills,
+                    )
+                next_library = {'cards': saved, 'trace': trace}
+                pending = (revision, next_library) if next_library != library else None
+                progress = inventory.acquisition_ledger.get('request_progress') or {}
+                refills = trace['theme_refills']
+                active = rotation_refill_requests({
+                    'rotation_theme_refills': refills, 'request_progress': progress,
+                })
+                active_ids = {request.metadata['rotation_refill_id'] for request in active}
+                theme_shortages = {}
+                for refill in refills:
+                    if refill['id'] in active_ids:
+                        theme_shortages.setdefault(refill['tag'], refill['remaining'])
+                return pending, {
+                    'rotation_theme_refills': refills,
+                    'theme_shortages': theme_shortages,
+                    'rotation_artist_shortages': [
+                        name for _, name in trace['artist_shortages']
+                        if not (progress.get(f'artist_catalog:rotation_refill:{name.casefold()}') or {}).get('exhausted')
+                    ][:3],
+                }
+
+            def save_rotation(pending):
+                if pending is not None:
+                    revision, library = pending
+                    self._repositories.rotation.put(taste.user_scope_id, library, expected_revision=revision)
+
         current, consolidation_changed = self._consolidate_inventory(taste)
         if current is not None:
             current = _apply_exposure_aware_album_reserve(
@@ -719,12 +833,21 @@ class CandidateSupplyService:
                 repositories=self._repositories,
                 taste=taste,
             )
+            if targeted_themes:
+                pending, rotation_supply = plan_rotation(current)
+                save_rotation(pending)
+                current = replace(current, acquisition_ledger={
+                    **current.acquisition_ledger, **rotation_supply,
+                })
             exposure_status = exposure_aware_candidate_supply_status(
                 current, repositories=self._repositories, user_scope_id=taste.user_scope_id)
             current = replace(current, acquisition_ledger={
                 **dict(current.acquisition_ledger or {}),
+                'listening_mix_shortage': listening_mix_shortage(
+                    current.pools, taste, time.time()),
                 **{key: exposure_status[key] for key in
-                   ('unexposed_track_count', 'unexposed_track_target', 'unexposed_track_deficit')},
+                   ('unexposed_track_count', 'unexposed_track_target', 'unexposed_track_deficit',
+                    'related_artist_track_deficit', 'theme_shortages')},
             })
             if force and current.is_ready and exposure_status['unexposed_track_deficit']:
                 current = candidate_inventory_refresh_seed(current, reason='recommendation_exposure_exhausted')
@@ -732,12 +855,17 @@ class CandidateSupplyService:
         artist_demand = profile_artist_demand(taste, current.acquisition_ledger if current else {})
         if (
             current is not None
-            and current.is_ready
+            and current.ready_for_home(first_feed=first_feed)
             and float(current.expires_at or 0.0) > now
             and not force
             and not artist_demand
+            and not current.acquisition_ledger["listening_mix_shortage"]
+            and not (targeted_themes and (
+                exposure_status['theme_shortages'] or exposure_status.get('recording_tag_refresh_due')
+                or current.acquisition_ledger.get('rotation_artist_shortages')
+            ))
         ):
-            supply_status = _exposure_aware_supply_status(current)
+            supply_status = exposure_status
             snapshot_id = self._publish_snapshot(current)
             return CandidateSupplyOutcome(
                 snapshot_id=snapshot_id,
@@ -756,8 +884,12 @@ class CandidateSupplyService:
         # Profile cutover or fragment consolidation already produced a new
         # immutable, ready supply revision. Publish it immediately; provider
         # expansion is maintenance and must not delay its first composition.
-        if current is not None and current.is_ready and consolidation_changed and not force and not artist_demand:
-            supply_status = _exposure_aware_supply_status(current)
+        if (current is not None and current.is_ready and consolidation_changed and not force
+                and not artist_demand and not current.acquisition_ledger["listening_mix_shortage"]
+                and not exposure_status.get('recording_tag_refresh_due')
+                and not (targeted_themes and (exposure_status['theme_shortages']
+                                             or current.acquisition_ledger.get('rotation_artist_shortages')))):
+            supply_status = exposure_status
             return CandidateSupplyOutcome(
                 snapshot_id=self._publish_snapshot(current),
                 ready=True,
@@ -789,13 +921,33 @@ class CandidateSupplyService:
         made_progress = False
         verification_deferred = False
         proof_progress = False
+        tag_progress = False
+        from ..charts.service import get_charts_service
 
+        try:
+            chart_supply = get_charts_service(self._server).home_track_supply(now=time.time())
+        except Exception as exc:
+            print(f"[EBB:home-supply] chart_supply={type(exc).__name__}", flush=True)
+            chart_supply = {}
+
+        remaining_tag_lookups = TAG_LOOKUP_BUDGET
         for _cycle in range(max(1, min(int(max_cycles or 1), 4))):
             plan = build_enrichment_plan(
                 taste,
                 acquisition_ledger=(built.acquisition_ledger if built is not None else {}),
                 allowed_pools=GENERAL_CANDIDATE_POOLS,
+                include_home_themes=not first_feed or targeted_themes,
             )
+            planned_refill = next((request.metadata['rotation_refill_id'] for request in plan.requests
+                                  if request.metadata.get('rotation_refill_id')), None)
+            refill_request, known_matches = _rotation_matches_to_verify(built, plan) if targeted_themes else (None, {})
+            known_verified = None
+            if refill_request is not None:
+                plan = replace(plan, requests=[request for request in plan.requests if request is not refill_request])
+                known_verified = verify_materialized_supply(
+                    self._server, MaterializedCandidateSupply(pools={'genre_mood': list(known_matches.values())}),
+                    taste, max_new_verifications=len(known_matches), max_workers=4, hydrate_artist_artwork=False,
+                )
             supply = materialize_enrichment_plan(
                 self._server,
                 plan,
@@ -814,6 +966,7 @@ class CandidateSupplyService:
             if (
                 scheduled <= 0
                 and not supply.pools
+                and not known_matches
                 and not any((built.pools or {}).values() if built is not None else ())
             ):
                 # There is no retained material to rerank and no completed
@@ -828,10 +981,22 @@ class CandidateSupplyService:
                     self._server,
                     supply,
                     taste,
-                    max_new_verifications=16,
+                    max_new_verifications=16 - len(known_matches),
                     max_workers=4,
                     hydrate_artist_artwork=False,
                 )
+            if known_verified is not None:
+                combined = dict(verified.diagnostics or {})
+                earlier = known_verified.diagnostics or {}
+                combined['source_verification_verified'] = sum(int(metrics.get('source_verification_verified') or 0)
+                                                               for metrics in (combined, earlier))
+                combined['source_verification_deferred'] = bool(combined.get('source_verification_deferred')
+                                                                or earlier.get('source_verification_deferred'))
+                verified = replace(verified, diagnostics=combined, pools={
+                    **verified.pools, 'genre_mood': [
+                        *known_verified.pools.get('genre_mood', ()), *verified.pools.get('genre_mood', ()),
+                    ],
+                })
             verification_deferred = bool(
                 (verified.diagnostics or {}).get("source_verification_deferred")
             )
@@ -842,6 +1007,44 @@ class CandidateSupplyService:
                 previous=built,
                 materialized_supply=verified,
             )
+            market = {
+                kind: [DiscoveryCandidate(item, kind) for item in chart_supply.get(kind, [])]
+                for kind in ("trending",)
+            }
+            candidate = replace(candidate, pools={**candidate.pools, **market},
+                                candidate_counts={**candidate.candidate_counts,
+                                                  **{kind: len(items) for kind, items in market.items()}})
+            if not first_feed or targeted_themes:
+                tags_before = (built.acquisition_ledger.get("recording_tag_enrichment") or {}) if built else {}
+                tag_now = time.time()
+                tag_retry_at = tags_before.get("retry_at")
+                tag_budget = (0 if targeted_themes and tag_retry_at and tag_retry_at > tag_now
+                              else remaining_tag_lookups)
+                candidate, lookups = enrich_recording_tags(
+                    self._server, candidate, now=tag_now, budget=tag_budget,
+                    **({
+                        "include_charts": True,
+                        "taste": theme_taste,
+                        "previous": built,
+                        "priority_tags": (built.acquisition_ledger.get("theme_shortages") or {}) if built else (),
+                    } if targeted_themes else {}),
+                )
+                remaining_tag_lookups -= lookups
+                tags_after = candidate.acquisition_ledger.get("recording_tag_enrichment") or {}
+                if targeted_themes and tag_budget == 0 and tags_after.get("retry_at") and tag_retry_at:
+                    tags_after["retry_at"] = min(tags_after["retry_at"], tag_retry_at)
+                if targeted_themes and tag_budget and (lookups or tags_after.get("cache_errors")):
+                    print("[EBB:home-tags] " + " ".join(
+                        f"{key}={tags_after.get(key, 0)}" for key in (
+                            "anchors", "tagged_anchors", "anchor_artists", "tagged_anchor_artists",
+                            "tagged_supply", "lookups",
+                            "not_found", "lookup_errors", "mbid_fallbacks", "cache_errors", "pending",
+                        )
+                    ), flush=True)
+                tag_progress = tag_progress or any(
+                    tags_after.get(key, 0) > tags_before.get(key, 0)
+                    for key in ("tagged_anchors", "tagged_supply")
+                )
             if raw_albums:
                 # Keep incomplete metadata outside ranked pools; source proofs
                 # accumulate across bounded worker batches without refetching.
@@ -870,10 +1073,11 @@ class CandidateSupplyService:
                 )
                 or 0
             )
-            no_progress_count = (0 if added_ids or proof_progress else prior_no_progress
+            no_progress_count = (0 if added_ids or proof_progress or tag_progress else prior_no_progress
                                  if verification_deferred else prior_no_progress + 1)
             ledger = {
                 **dict(candidate.acquisition_ledger or {}),
+                "listening_mix_shortage": listening_mix_shortage(candidate.pools, taste, time.time()),
                 "profile_artist_demand_count": len(profile_artist_demand(taste, candidate.acquisition_ledger)),
                 "candidate_content_hash": candidate_inventory_content_hash(candidate),
                 "last_added_identity_count": len(added_ids),
@@ -898,6 +1102,11 @@ class CandidateSupplyService:
                     )
                 ),
             }
+            if targeted_themes:
+                pending, rotation_supply = plan_rotation(candidate, preferred_refill=planned_refill)
+                ledger.update(rotation_supply)
+                previously_checked = (built.acquisition_ledger if built else {}).get('rotation_checked_recordings', ())
+                ledger['rotation_checked_recordings'] = list(dict.fromkeys([*previously_checked, *known_matches]))[-128:]
             candidate = replace(candidate, acquisition_ledger=ledger)
             if built is not None and not content_changed:
                 # Persist cursor/backoff progress in the mutable working
@@ -911,11 +1120,12 @@ class CandidateSupplyService:
                     expires_at=built.expires_at,
                 )
             expected = str(built.generation_id or "") if built is not None else None
-            if not store_candidate_inventory(
+            committed = store_candidate_inventory(
                 self._server,
                 candidate,
                 expected_ready_generation_id=expected,
-            ):
+            )
+            if not committed:
                 concurrent = load_candidate_inventory(
                     self._server,
                     taste.user_scope_id,
@@ -932,10 +1142,15 @@ class CandidateSupplyService:
                 built = concurrent
             else:
                 built = candidate
+                if targeted_themes:
+                    save_rotation(pending)
             after_ids = candidate_inventory_content_identities(built)
-            made_progress = made_progress or bool(added_ids)
+            made_progress = (
+                made_progress or bool(after_ids - before_ids)
+                or (committed and tag_progress and content_changed)
+            )
             before_ids = after_ids
-            if built.is_ready or verification_deferred:
+            if built.ready_for_home(first_feed=first_feed) or verification_deferred:
                 break
             # A zero-request pass still publishes a new ranked generation
             # from retained verified facts. Do not spin on the same empty plan.
@@ -953,7 +1168,8 @@ class CandidateSupplyService:
         # Expiry means acquisition must continue; it does not invalidate
         # already verified facts. Keep the usable snapshot available while
         # the bounded background lane replenishes its unseen reserve.
-        snapshot_id = self._publish_snapshot(built) if built.is_ready else ""
+        ready = built.ready_for_home(first_feed=first_feed)
+        snapshot_id = self._publish_snapshot(built) if ready else ""
         count = len(candidate_inventory_track_identities(built))
         supply_status = exposure_aware_candidate_supply_status(
             built, repositories=self._repositories, user_scope_id=taste.user_scope_id)
@@ -962,9 +1178,14 @@ class CandidateSupplyService:
             or 0
         )
         retry_after = min(300 * (2 ** max(no_progress_count - 1, 0)), 3600)
+        tag_retry_at = supply_status.get("recording_tag_enrichment", {}).get("retry_at")
+        if tag_retry_at and tag_retry_at > time.time():
+            # Preserve the supply lane's ordinary cadence while evidence
+            # requests wait for their own due time.
+            retry_after = max(retry_after, min(int(tag_retry_at - time.time()) + 1, 900))
         return CandidateSupplyOutcome(
             snapshot_id=snapshot_id,
-            ready=bool(built.is_ready),
+            ready=ready,
             made_progress=made_progress,
             scheduled_requests=total_scheduled,
             candidate_count=count,
@@ -974,8 +1195,8 @@ class CandidateSupplyService:
             # minimum coverage. Keep its bounded job moving without claiming
             # new usable content, changing a snapshot or escalating backoff.
             retry_after_seconds=(30 if verification_deferred or (proof_progress and not made_progress)
-                                 else retry_after if not made_progress else 0),
-            retryable=verification_deferred or (not built.is_ready and (made_progress or proof_progress)),
+                                 else retry_after if not made_progress or tag_retry_at else 0),
+            retryable=verification_deferred or (not ready and (made_progress or proof_progress)),
             reason=(
                 "candidate_verification_deferred"
                 if verification_deferred
@@ -986,9 +1207,9 @@ class CandidateSupplyService:
                 if refresh_incomplete
                 else
                 "candidate_snapshot_ready"
-                if built.is_ready and made_progress
+                if ready and made_progress
                 else "candidate_snapshot_reused"
-                if built.is_ready
+                if ready
                 else "candidate_no_progress"
                 if not made_progress
                 else "candidate_contract_incomplete"

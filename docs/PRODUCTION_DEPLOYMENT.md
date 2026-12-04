@@ -29,3 +29,12 @@ The deployment helper validates environment/identity, installs required Docker/s
 Daily runtime backups use SQLite's online API; individual DB consistency is not a simultaneous transaction across stores. Keep off-host copies and verify hash/path/SQLite integrity. An archive containing config/cookies/certificates is private. Refer to OPERATIONS for exact archives and exclusions.
 
 An isolated restore test remains open for the newer AWS archive. A live restore needs a maintenance window and the same project/env/overlays, validated ownership/state and rollback; avoid old single-overlay down/up snippets. No Oracle retirement, ARM migration, new cloud instance or IP move is implied by this guide.
+## Build a release from one commit
+
+Use Git, Python 3.11, and Flutter 3.44.0. From the repository root, run:
+
+```text
+python tools/build_release.py --ref HEAD --output artifacts/neatie-release.tar.gz
+```
+
+The archive contains the committed source, production deployment files, and the matching compiled client at `app/build/web`. The manifest records the source commit, Flutter revisions, configuration fingerprint, and web asset checksums. Keep the previous archive and its database recovery receipt together. CI publishes a guest-mode rehearsal archive. To build an authenticated client, supply `--public-web-config` with a JSON file containing the public `SUPABASE_URL` and `SUPABASE_ANON_KEY`. Supply backend credentials through the host environment and secret mounts.

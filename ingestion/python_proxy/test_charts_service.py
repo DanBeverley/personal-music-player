@@ -100,6 +100,7 @@ def test_refresh_persists_playable_chart_and_reports_rank_history(
         range_key="week",
         source="listenbrainz",
         limit=10,
+        history_tracks=10,
     )
     assert payload["status"] == "ready"
     assert len(payload["entries"]) == 10

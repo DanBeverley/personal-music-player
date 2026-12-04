@@ -37,7 +37,7 @@
     }
     @apiPost {
         method POST
-        path /search /suggest /search_interaction /related_tracks /playback/resolve /prepare_session /recommend /interaction_event /history_seed
+        path /search /suggest /search_interaction /related_tracks /familiar_tracks /playback/resolve /playback/metrics /prepare_session /recommend /interaction_event /history_seed
     }
     handle @apiPost {
         header Cache-Control "no-store"

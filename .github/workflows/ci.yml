@@ -50,6 +50,7 @@ jobs:
           test_api_contracts.py test_catalog_normalization.py test_details_reliability.py
           test_search_latency.py test_home_feed_contracts_v2.py
           test_cached_aac.py test_direct_cached_delivery.py test_initial_cached_redirect.py
+          test_home_storage_maintenance.py test_charts_service.py test_lyrics_service.py
 
   flutter:
     name: Flutter checks and web build
@@ -62,6 +63,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.44.0"
@@ -89,8 +93,13 @@ jobs:
           test/catalog_detail_test.dart test/catalog_api_test.dart
           test/search_results_layout_test.dart
           test/web_player_test.dart test/web_library_test.dart test/chart_region_test.dart
-      - name: Build web release
-        run: |
-          flutter build web --release --no-pub --no-web-resources-cdn --target lib/web/web_app.dart
-          test -s build/web/main.dart.js
-          test -s build/web/index.html
+          test/playback_metrics_test.dart test/web_mix_cover_test.dart
+          test/web_lyrics_navigation_test.dart test/listening_mix_pager_test.dart
+      - name: Package host rehearsal release from the tested commit
+        working-directory: .
+        run: python tools/build_release.py --output "${{ runner.temp }}/neatie-release.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neatie-release
+          path: "${{ runner.temp }}/neatie-release.tar.gz*"
+          if-no-files-found: error

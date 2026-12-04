@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import (
     ThreadPoolExecutor,
     TimeoutError as FuturesTimeoutError,
@@ -1290,8 +1291,28 @@ def _shortlist(
             rank = verification_rank(item, key)
             if rank is not None:
                 queue.append((rank, key, item))
-    for queue in queues.values():
+    for pool, queue in queues.items():
         queue.sort(key=lambda row: row[0])
+        if not pool.startswith("lane_"):
+            continue
+
+        def artist_in_theme(item: Dict[str, Any]) -> tuple[str, str]:
+            return (_text(item.get("structured_tag")).casefold(), normalize_artist_name(_artist(item)))
+
+        verified_items = {
+            _recording_key(item): item for item in supply.pools[pool]
+            if isinstance(item, dict) and _recording_key(item) in verified_by_key
+        }
+        artist_counts = Counter(artist_in_theme(item) for item in verified_items.values())
+        diversified = []
+        for row in queue:
+            artist = artist_in_theme(row[2])
+            diversified.append((artist_counts[artist], row))
+            artist_counts[artist] += 1
+        # Keep the existing rank within each pass across artists. Reused
+        # proofs count towards the same artist's share on the next batch.
+        diversified.sort(key=lambda entry: entry[0])
+        queue[:] = [row for _, row in diversified]
 
     if album_groups:
         required_rows = []
@@ -1397,7 +1418,7 @@ def _shortlist(
     special_pools = {"album", "radio_artist_catalog"}
     core_pools = sorted(
         (pool for pool in queues if pool not in special_pools),
-        key=lambda pool: (_POOL_PRIORITY.get(pool, 8), pool),
+        key=lambda pool: (-1 if pool.startswith("lane_") else _POOL_PRIORITY.get(pool, 8), pool),
     )
     positions = {pool: 0 for pool in queues}
     output: List[Tuple[str, str, Dict[str, Any]]] = []

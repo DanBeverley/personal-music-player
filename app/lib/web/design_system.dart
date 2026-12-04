@@ -17,33 +17,42 @@ class NeatieNavigation extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => SizedBox(
-      height: vertical ? labels.length * 58.0 : 68,
+      height: vertical ? labels.length * 46.0 : 58,
       child: LayoutBuilder(builder: (context, constraints) {
         final slot = constraints.maxWidth / labels.length;
         final duration = MediaQuery.disableAnimationsOf(context)
             ? Duration.zero
             : const Duration(milliseconds: 300);
         return Stack(children: [
-          AnimatedPositioned(
-              key: const ValueKey('navigation-highlight'),
-              duration: duration,
-              curve: Curves.easeInOutCubic,
-              left: vertical ? 0 : selected * slot + 4,
-              top: vertical ? selected * 58.0 : 6,
-              width: vertical ? constraints.maxWidth : slot - 8,
-              height: vertical ? 52 : 56,
-              child: IgnorePointer(
-                  child: DecoratedBox(
-                      decoration: BoxDecoration(
-                          color: NeatieDesign.accent.withValues(alpha: .12),
-                          borderRadius:
-                              BorderRadius.circular(vertical ? 14 : 24))))),
+          if (selected >= 0)
+            AnimatedPositioned(
+                key: const ValueKey('navigation-highlight'),
+                duration: duration,
+                curve: Curves.easeInOutCubic,
+                left: vertical ? 0 : selected * slot + 4,
+                top: vertical ? selected * 46.0 : 4,
+                width: vertical ? constraints.maxWidth : slot - 8,
+                height: vertical ? 41 : 50,
+                child: IgnorePointer(
+                    child: DecoratedBox(
+                        decoration: BoxDecoration(
+                            color: NeatieDesign.accent.withValues(alpha: .12),
+                            borderRadius: BorderRadius.circular(8)),
+                        child: vertical
+                            ? const Align(
+                                alignment: Alignment.centerLeft,
+                                child: SizedBox(
+                                    width: 2,
+                                    height: 18,
+                                    child:
+                                        ColoredBox(color: NeatieDesign.accent)))
+                            : null))),
           for (var i = 0; i < labels.length; i++)
             Positioned(
                 left: vertical ? 0 : i * slot,
-                top: vertical ? i * 58.0 : 0,
+                top: vertical ? i * 46.0 : 0,
                 width: vertical ? constraints.maxWidth : slot,
-                height: vertical ? 52 : 68,
+                height: vertical ? 44 : 58,
                 child: Semantics(
                     selected: selected == i,
                     button: true,
@@ -92,21 +101,21 @@ class NeatieNavigation extends StatelessWidget {
 }
 
 abstract final class NeatieDesign {
-  static const background = Color(0xff0d1010);
-  static const surface = Color(0xff171c1b);
-  static const raised = Color(0xff202725);
-  static const ink = Color(0xfff3f0e8);
-  static const muted = Color(0xffa6b2aa);
-  static const accent = Color(0xffceddbb);
-  static const line = Color(0xff2b3430);
+  static const background = Color(0xff161715);
+  static const surface = Color(0xff1b1c19);
+  static const raised = Color(0xff252620);
+  static const ink = Color(0xfff4f0e7);
+  static const muted = Color(0xffc3bfb2);
+  static const accent = Color(0xffffc293);
+  static const line = Color(0xff34362e);
 
   static TextStyle display(double size) => TextStyle(
-      fontFamily: 'NeatieDisplay',
+      fontFamily: 'NeatieSans',
       fontSize: size,
       height: 1.08,
       letterSpacing: -.8,
       color: ink,
-      fontWeight: FontWeight.w400);
+      fontWeight: FontWeight.w700);
   static const eyebrow = TextStyle(
       fontSize: 10,
       fontWeight: FontWeight.w700,
@@ -170,6 +179,22 @@ abstract final class NeatieDesign {
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(18))),
       dividerTheme: const DividerThemeData(color: line, thickness: 1),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: surface,
+        modalBackgroundColor: surface,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        ),
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: raised,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: line),
+        ),
+      ),
       listTileTheme: const ListTileThemeData(
           contentPadding: EdgeInsets.symmetric(horizontal: 14, vertical: 4),
           iconColor: muted,
@@ -179,28 +204,28 @@ abstract final class NeatieDesign {
           filled: true,
           fillColor: surface,
           contentPadding:
-              const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+              const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
           border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(9),
               borderSide: const BorderSide(color: line)),
           enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(9),
               borderSide: const BorderSide(color: line)),
           focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(9),
               borderSide: const BorderSide(color: accent))),
       filledButtonTheme: FilledButtonThemeData(
           style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               textStyle: const TextStyle(
                   fontFamily: 'NeatieSans', fontWeight: FontWeight.w700),
-              shape: const StadiumBorder())),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)))),
       outlinedButtonTheme: OutlinedButtonThemeData(
           style: OutlinedButton.styleFrom(
               foregroundColor: ink,
               side: const BorderSide(color: line),
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-              shape: const StadiumBorder())),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)))),
       chipTheme: base.chipTheme.copyWith(
           backgroundColor: surface,
           selectedColor: raised,
@@ -238,10 +263,12 @@ class NeatieBrand extends StatelessWidget {
             height: 30,
             decoration: const BoxDecoration(
                 shape: BoxShape.circle, color: NeatieDesign.accent),
-            child: const Icon(Icons.graphic_eq_rounded,
+            child: const Icon(Icons.album_outlined,
                 size: 19, color: NeatieDesign.background)),
         const SizedBox(width: 10),
-        Text('neatie', style: NeatieDesign.display(size)),
+        Text.rich(TextSpan(text: 'neatie', children: [
+          TextSpan(text: '.', style: TextStyle(color: NeatieDesign.accent)),
+        ]), style: NeatieDesign.display(size)),
       ]);
 }
 
@@ -434,6 +461,65 @@ class BrowseMoreButton extends StatelessWidget {
       icon: const Icon(Icons.arrow_forward_rounded, size: 19));
 }
 
+class NeatiePlayGlyph extends StatelessWidget {
+  const NeatiePlayGlyph({super.key, this.size = 20, this.playing = false});
+
+  final double size;
+  final bool playing;
+
+  @override
+  Widget build(BuildContext context) =>
+      Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+          size: size, color: NeatieDesign.muted);
+}
+
+class NeatiePlayButton extends StatelessWidget {
+  const NeatiePlayButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    this.size = 44,
+    this.iconSize = 20,
+    this.playing = false,
+    this.loading = false,
+    this.onArtwork = false,
+  });
+
+  final String label;
+  final VoidCallback? onPressed;
+  final double size, iconSize;
+  final bool playing, loading, onArtwork;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: label,
+        onPressed: onPressed,
+        style: IconButton.styleFrom(
+          backgroundColor: onArtwork ? const Color(0xe8161715) : Colors.transparent,
+          foregroundColor: NeatieDesign.muted,
+          fixedSize: Size.square(size),
+          minimumSize: Size.square(size),
+          padding: EdgeInsets.zero,
+          visualDensity: VisualDensity.standard,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          shape: const CircleBorder(),
+        ),
+        icon: AnimatedSwitcher(
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 160),
+          child: loading
+              ? const NeatieLoading(
+                  key: ValueKey('loading'), label: 'Loading song', size: 19)
+              : Opacity(
+                  key: ValueKey(playing),
+                  opacity: onPressed == null ? .38 : 1,
+                  child: NeatiePlayGlyph(size: iconSize, playing: playing),
+                ),
+        ),
+      );
+}
+
 /// Morph the submit arrow into a clear cross without swapping hit targets.
 class SearchFieldActionIcon extends StatelessWidget {
   const SearchFieldActionIcon({super.key, required this.clear});
@@ -487,9 +573,11 @@ class PageEntrance extends StatefulWidget {
       {super.key,
       required this.active,
       required this.child,
+      this.animateInitial = true,
       this.duration = const Duration(milliseconds: 420)});
   final bool active;
   final Widget child;
+  final bool animateInitial;
   final Duration duration;
   @override
   State<PageEntrance> createState() => _PageEntranceState();
@@ -497,8 +585,11 @@ class PageEntrance extends StatefulWidget {
 
 class _PageEntranceState extends State<PageEntrance>
     with SingleTickerProviderStateMixin {
-  late final animation =
-      AnimationController(vsync: this, duration: widget.duration);
+  late final animation = AnimationController(
+    vsync: this,
+    duration: widget.duration,
+    value: widget.animateInitial ? 0 : 1,
+  );
   bool reduced = false;
   @override
   void didChangeDependencies() {

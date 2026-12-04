@@ -302,7 +302,7 @@ class _LibraryAssistantState extends State<LibraryAssistant> {
             title: Text('${card.track['title']}'),
             subtitle:
                 Text('${card.track['artist'] ?? card.track['channel'] ?? ''}'),
-            trailing: const Icon(Icons.play_arrow_rounded),
+            trailing: const NeatiePlayGlyph(),
             onTap: () {
               if (_current) unawaited(widget.player.start(card.track));
             },

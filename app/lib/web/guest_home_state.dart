@@ -41,7 +41,7 @@ class GuestHomeState {
     return items.take(maxSnapshots).toList();
   }
 
-  static String _identity(Map<String, dynamic> track) {
+  static String recordingIdentity(Map<String, dynamic> track) {
     for (final key in const [
       'musicbrainz_recording_id',
       'canonical_recording_id',
@@ -72,11 +72,34 @@ class GuestHomeState {
     return 'source:${extractTrackId(track)}';
   }
 
+  static List<Map<String, dynamic>> jumpBackIn(
+      List<Map<String, dynamic>> recent, List<Map<String, dynamic>> frequent) {
+    final seen = <String>{};
+    final sources = <String>{};
+    final tracks = <Map<String, dynamic>>[];
+    void add(Iterable<Map<String, dynamic>> candidates, int limit) {
+      for (final track in candidates) {
+        if (tracks.length >= limit) break;
+        final source = extractTrackId(track);
+        final recording = recordingIdentity(track);
+        if (source == null || track['playable'] == false ||
+            sources.contains(source) || seen.contains(recording)) continue;
+        sources.add(source);
+        seen.add(recording);
+        tracks.add(track);
+      }
+    }
+    add(recent, 4);
+    add(frequent, tracks.length + 2);
+    add(recent, 6);
+    return tracks;
+  }
+
   List<Map<String, dynamic>> _accountItems() {
     final items = <String, Map<String, dynamic>>{};
     final identityBySource = <String, String>{};
     for (final item in [..._serverFrequent, ..._snapshots]) {
-      final key = _identity(item), old = items[_identity(item)];
+      final key = recordingIdentity(item), old = items[recordingIdentity(item)];
       final source = extractTrackId(item);
       if (source != null) identityBySource[source] = key;
       items[key] = {
@@ -90,7 +113,7 @@ class GuestHomeState {
       final track = Map<String, dynamic>.from(event['track'] as Map);
       // Server hydration can add identity after this play was queued. Exact
       // source ownership joins its pending overlay without guessing by title.
-      final key = identityBySource[extractTrackId(track)] ?? _identity(track);
+      final key = identityBySource[extractTrackId(track)] ?? recordingIdentity(track);
       final old = items[key];
       final newer = (event['occurred_at'] as num) >=
           (old?['last_played_at'] as num? ?? 0);
@@ -180,12 +203,24 @@ class GuestHomeState {
         'canonical_entity_id',
         'canonical_track_identity',
         'isrc',
+        'artist_id',
+        'provider_artist_id',
+        'artist_browse_id',
         'videoId',
         'source_id',
         'playable',
         'source_verified'
       ])
         if (normalized[key] != null) key: normalized[key],
+      if (normalized['artists'] case final List artists)
+        'artists': [
+          for (final artist in artists.whereType<Map>().take(8))
+            {'id': artist['id'] ?? artist['browseId'], 'name': artist['name']},
+        ],
+      if (normalized['lastfm_track_tags'] case final List tags)
+        'lastfm_track_tags': [
+          for (final tag in tags.whereType<Map>().take(12)) {'name': tag['name']},
+        ],
       if (normalized['playback'] is Map)
         'playback': {
           for (final key in const ['provider', 'source_id'])

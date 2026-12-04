@@ -359,7 +359,7 @@ class _QuietYtDlpLogger:
 def _ytdlp_opts(server: Any) -> dict:
     client = (_direct_client_override.get()
               or os.environ.get('NEATIE_DIRECT_CLIENT', 'web_music')).lower()
-    if client not in {'web_music', 'mweb'}:
+    if client not in {'web_music', 'web_creator'}:
         client = 'web_music'
     opts = {
         "format": ("bestaudio[ext=webm][acodec=opus][protocol=https]/" if opus_playback_enabled() else "")
@@ -373,6 +373,7 @@ def _ytdlp_opts(server: Any) -> dict:
             os.environ.get('NEATIE_FAST_ACQUISITION', '0'))).lower() in {'1', 'true'},
         "extractor_args": {"youtube": {
             "player_client": [client],
+            "player_js_variant": ["tv"],
             "skip": ["hls", "dash", "translated_subs"],
             "player_skip": ["configs", "initial_data"],
         }},
@@ -531,7 +532,7 @@ def _ytdlp_extractor(options: dict):
         trace['cookieSessionState'] = ('rejected' if configured_cookies and cookie_path is None
                                        else 'loaded' if cookie_path else 'anonymous')
         clients = options.get('extractor_args', {}).get('youtube', {}).get('player_client', [])
-        if clients and clients[0] in {'mweb', 'web_music'}:
+        if clients and clients[0] in {'web_music', 'web_creator'}:
             trace['directClient'] = clients[0]
     fast = options.pop('neatie_fast_acquisition', False)
     refresh_bootstrap = options.pop('neatie_refresh_bootstrap', False)
@@ -979,17 +980,24 @@ def _get_primary_stream_info(server: Any, video_id: str):
                 invalid_auth = 'cookies_invalid' in flags
                 if invalid_auth and request_trace is not None:
                     request_trace['providerSessionInvalid'] = True
-                expired_context = (info or {}).get('acquisition_path') == 'direct_fast' and status in {401, 403}
-                if attempt or not (invalid_auth or expired_context and not retrying):
+                if attempt:
                     raise
-                if expired_context:
-                    # A new bootstrap of the same client still returns denied
-                    # media for some sources. Use the other direct client in
-                    # the existing, pre-publication retry; never add a third.
-                    client = info.get('direct_client') or _ytdlp_opts(server)['extractor_args']['youtube']['player_client'][0]
-                    retry_client = 'web_music' if client == 'mweb' else 'mweb'
+                missing_audio_format = (
+                    info is None and classify_stream_failure(exc)['code'] == 'format_unavailable'
+                )
+                expired_context = (info or {}).get('acquisition_path') == 'direct_fast' and status in {401, 403}
+                if not (invalid_auth or missing_audio_format or expired_context and not retrying):
+                    raise
+                if missing_audio_format or expired_context:
+                    # Try the same recording with the other client before
+                    # publishing audio or caching a failure.
+                    client = (info or {}).get('direct_client') or _ytdlp_opts(server)['extractor_args']['youtube']['player_client'][0]
+                    retry_client = 'web_creator' if client == 'web_music' else 'web_music'
                 if request_trace is not None:
-                    request_trace['freshRetryReason'] = 'invalid_session' if invalid_auth else 'media_denied'
+                    request_trace['freshRetryReason'] = (
+                        'invalid_session' if invalid_auth else
+                        'format_unavailable' if missing_audio_format else 'media_denied'
+                    )
                     if retry_client:
                         request_trace['freshRetryClient'] = retry_client
                 # One fresh attempt before publication. An explicitly rejected

@@ -9,11 +9,21 @@ import uuid
 from fastapi import HTTPException
 
 from ..discovery.adapters import (
+    apply_recommendation_exclusions,
     artifact_to_session,
     home_response_from_artifact,
     row_page_response_from_artifact,
 )
-from .composer import artifact_exposure_entries, artifact_from_record, _attach_inventory_portraits
+from ..recommend.feature_store import load_negative_feedback
+from ..discovery.home_mix_artwork import attach_mix_covers
+from ..discovery.inventory import recommendation_track_identities
+from .composer import (
+    _attach_inventory_portraits,
+    artifact_exposure_entries,
+    artifact_from_record,
+    qualify_home_artist_rows,
+    restore_home_artist_reserve,
+)
 from .bundles import is_complete_feed_bundle_payload
 from .contracts import (
     HomeJobType,
@@ -56,6 +66,12 @@ class HomeFeedApi:
     ) -> dict[str, Any]:
         request_id = str((trace or {}).get("request_id") or uuid.uuid4())
         scope = str(getattr(request, "user_scope_id", "") or "guest").strip() or "guest"
+        if getattr(request, "rotation_mix_impression_id", ""):
+            recorded = self._record_rotation_open(
+                scope, getattr(request, "known_home_artifact_id", ""),
+                request.rotation_mix_impression_id,
+            )
+            return {"status": "success", "request_id": request_id, "recorded": recorded}
         if request_mode == "row_page":
             return self._row_page(request, scope=scope, request_id=request_id)
         if request_mode == "queue_status" or bool(
@@ -168,6 +184,23 @@ class HomeFeedApi:
             trace=trace,
         )
 
+    def _record_rotation_open(self, scope: str, artifact_id: str, mix_id: str) -> int:
+        record = self._repositories.artifacts.get(artifact_id) if artifact_id else None
+        if record is None or record.user_scope_id != scope:
+            return 0
+        artifact = artifact_from_record(record)
+        if artifact is None:
+            return 0
+        artifact = self._visible_artifact(artifact)
+        card = next((item for row in artifact.rows if row.kind == "made_for_you" and row.item_type == "mix"
+                     for item in row.items if item.get("id") == mix_id and item.get("mix_library_version")), None)
+        if card is None:
+            return 0
+        return self._repositories.exposures.record(scope, {
+            ("rotation_mix_open", "track", key)
+            for track in card["tracks"][:8] for key in recommendation_track_identities(track)
+        })
+
     def _replenish_after_delivery(
         self, request: Any, state: HomeStateRecord, *, reason: str,
         background_tasks: Any = None,
@@ -181,8 +214,8 @@ class HomeFeedApi:
             # its first HTTP response. Existing jobs remain the only owner.
             if not self._repositories.jobs.has_active(
                 state.user_scope_id,
-                job_types=(HomeJobType.REFRESH_CANDIDATES, HomeJobType.COMPOSE_FEED),
-                ignore_delayed_idle=True,
+                job_types=(HomeJobType.REFRESH_CANDIDATES, HomeJobType.REFRESH_RADIO,
+                           HomeJobType.COMPOSE_FEED), ignore_delayed_idle=True,
             ):
                 self._scheduler.candidates(
                     request, reason="candidate_inventory_refresh",
@@ -247,6 +280,7 @@ class HomeFeedApi:
             state.user_scope_id,
             job_types=(
                 HomeJobType.REFRESH_CANDIDATES,
+                HomeJobType.REFRESH_RADIO,
                 HomeJobType.COMPOSE_FEED,
                 HomeJobType.RECONCILE_SUPPLY,
             ),
@@ -260,11 +294,13 @@ class HomeFeedApi:
         latest_compose = self._repositories.jobs.latest_for_type(
             state.user_scope_id, HomeJobType.COMPOSE_FEED)
         blocked_reason = ""
+        hypothesis_attempt = None
         if (latest_compose is not None and latest_compose.status is HomeJobStatus.FAILED
                 and latest_compose.updated_at >= state.active_since):
             code = latest_compose.last_error.split(":", 1)[0]
             if code in {"artifact_too_similar", "artifact_unchanged", "artifact_contract_rejected"}:
                 blocked_reason = code
+                hypothesis_attempt = latest_compose.payload.get("home_hypothesis_attempt")
         phase = (
             "ready"
             if depth
@@ -293,7 +329,7 @@ class HomeFeedApi:
             "ready_feed_session_ids": complete_bundle_ids,
             "queue_build_inflight": phase == "building",
             "background_supply_inflight": active_jobs,
-            "preparation_blocked_reason": blocked_reason if phase == "blocked" else "",
+            "preparation_blocked_reason": blocked_reason if not depth else "",
             "queue_phase": phase,
             "preparation_state": phase,
             "prepared_candidate_available": bool(state.ready_artifact_ids),
@@ -306,6 +342,7 @@ class HomeFeedApi:
             "feed_readiness_contract": "complete_immutable_bundle_v1",
             "active_artifact_id": state.active_artifact_id,
             "home_repository_cutover": True,
+            **({"home_hypothesis_attempt": hypothesis_attempt} if hypothesis_attempt is not None else {}),
         }
 
     def _queue_status(
@@ -379,6 +416,27 @@ class HomeFeedApi:
         reason: str = "",
         trace: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if (not changed and state.active_artifact_id
+                and state.active_artifact_id == getattr(request, 'known_home_artifact_id', '')
+                and state.active_version == getattr(request, 'known_home_version', None)):
+            # The active reference was validated by reconcile. Promotion and
+            # replenishment already ran, so only the unchanged payload is skipped.
+            diagnostics = {
+                'engine': 'discovery_engine',
+                'feed_action': action,
+                'feed_action_reason': reason,
+                **self._queue_diagnostics(state),
+            }
+            return {
+                'status': 'success',
+                'request_id': request_id,
+                'session_id': state.active_artifact_id,
+                'feed_version': state.active_version,
+                'feed_action': action,
+                'feed_unchanged': True,
+                'preparation_state': diagnostics['preparation_state'],
+                'diagnostics': diagnostics,
+            }
         artifact_started = time.perf_counter()
         record = (
             self._repositories.artifacts.get(state.active_artifact_id)
@@ -448,6 +506,10 @@ class HomeFeedApi:
             if action == "served_active"
             else action
         )
+        restore_home_artist_reserve(artifact)
+        artifact = self._visible_artifact(artifact)
+        _attach_inventory_portraits(artifact.rows, None, self._server)
+        artifact.rows = qualify_home_artist_rows(artifact.rows)
         if not stale_fallback:
             exposure_started = time.perf_counter()
             self._record_impressions_once(
@@ -458,10 +520,10 @@ class HomeFeedApi:
             )
             _home_stage(trace, 'exposures', exposure_started)
         projection_started = time.perf_counter()
+        attach_mix_covers(self._server, artifact.rows)
         # Refresh presentation metadata from the same persisted artist record
         # used by artist details. Feed identity, order and promotion stay owned
         # by the durable artifact; this performs no external artwork lookup.
-        _attach_inventory_portraits(artifact.rows, None, self._server)
         response = home_response_from_artifact(
             artifact,
             request_id=request_id,
@@ -484,10 +546,18 @@ class HomeFeedApi:
         artifact_id = str(getattr(request, "session_id", "") or "").strip()
         if not artifact_id:
             artifact_id = state.active_artifact_id
-        artifact = artifact_from_record(self._repositories.artifacts.get(artifact_id))
+        record = self._repositories.artifacts.get(artifact_id)
+        if (artifact_id and artifact_id != state.active_artifact_id
+                and (record is None or record.user_scope_id != scope)):
+            return {"status": "success", "row_page_expired": True, "request_id": request_id}
+        artifact = artifact_from_record(record)
         if artifact is None or artifact.user_scope_id != scope:
             raise HTTPException(status_code=404, detail="Discovery row is not available")
+        restore_home_artist_reserve(artifact)
+        artifact = self._visible_artifact(artifact)
         _attach_inventory_portraits(artifact.rows, None, self._server)
+        artifact.rows = qualify_home_artist_rows(artifact.rows)
+        attach_mix_covers(self._server, artifact.rows)
         response = row_page_response_from_artifact(
             artifact,
             row_id=str(getattr(request, "row_id", "") or "").strip(),
@@ -498,6 +568,15 @@ class HomeFeedApi:
         if response is None:
             raise HTTPException(status_code=404, detail="Discovery row is not available")
         return response
+
+    def _visible_artifact(self, artifact):
+        if artifact.user_scope_id.startswith("guest") or not getattr(
+            self._server, "RECOMMENDATION_STORE_DB_PATH", None
+        ):
+            return artifact
+        return apply_recommendation_exclusions(
+            artifact, load_negative_feedback(self._server, user_scope_id=artifact.user_scope_id)
+        )
 
     def _record_impressions_once(
         self,

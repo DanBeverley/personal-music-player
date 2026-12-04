@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "ingestion" / "python_proxy"))
 from auralis_backend.storage.inventory_codec import (  # noqa: E402
     MAX_LOGICAL_BYTES, _json_digest, decode_inventory_payload, encode_inventory_payload,
 )
+from auralis_backend.home_feed.artifact_storage import expand_payload, store_payload  # noqa: E402
 
 OWNERS = (
     ("candidate", "home_candidate_snapshots", None),
@@ -31,6 +32,41 @@ OWNERS = (
 
 def digest(value):
     return _json_digest(value, MAX_LOGICAL_BYTES + 4096)[1]
+
+
+def maintain_home_feeds(path: Path, mode: str, *, dry_run: bool, limit: int = 0) -> dict:
+    write = mode != "audit" and not dry_run
+    uri = path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro")
+    report = {"owner": "home_feed_artifacts", "mode": mode, "rows": 0,
+              "changed": 0, "bytes_before": 0, "bytes_after": 0}
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        keys = db.execute("SELECT artifact_id FROM home_feed_artifacts ORDER BY artifact_id LIMIT ?",
+                          (limit or -1,)).fetchall()
+        for (key,) in keys:
+            before, = db.execute("SELECT payload_json FROM home_feed_artifacts WHERE artifact_id=?",
+                                 (key,)).fetchone()
+            plain = expand_payload(before)
+            after = before
+            if mode == "compact":
+                after = store_payload(plain, enabled=True)
+            elif mode == "expand":
+                after = plain
+            if expand_payload(after) != plain:
+                raise ValueError("Home feed conversion changed the original JSON")
+            report["rows"] += 1
+            report["bytes_before"] += len(before.encode("utf-8") if isinstance(before, str) else before)
+            report["bytes_after"] += len(after.encode("utf-8") if isinstance(after, str) else after)
+            if after != before:
+                report["changed"] += 1
+                if write:
+                    with db:
+                        changed = db.execute("""
+                            UPDATE home_feed_artifacts SET payload_json=?
+                            WHERE artifact_id=? AND payload_json=?
+                        """, (after, key, before)).rowcount
+                        if changed != 1:
+                            raise ValueError("Home feed changed during conversion")
+    return report
 
 
 def maintain(path: Path, mode: str = "audit", *, limit: int = 0, minimum_bytes: int = 0,
@@ -111,11 +147,16 @@ def main():
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument('--minimum-bytes', type=int, default=0)
     parser.add_argument('--dry-run', action='store_true', help='Verify conversion and report sizes without writing')
+    parser.add_argument('--home-feeds-only', action='store_true')
     args = parser.parse_args()
     if args.mode != "audit" and not args.apply and not args.dry_run:
         parser.error("compact/expand requires --apply and compatible readers/backup")
     if args.dry_run and args.apply:
         parser.error('--dry-run and --apply are mutually exclusive')
+    if args.home_feeds_only:
+        print(json.dumps(maintain_home_feeds(args.db, args.mode, dry_run=args.dry_run,
+                                            limit=max(args.limit, 0)), sort_keys=True))
+        return
     maintain(args.db, args.mode, limit=max(args.limit, 0), minimum_bytes=max(args.minimum_bytes,0), dry_run=args.dry_run)
 
 

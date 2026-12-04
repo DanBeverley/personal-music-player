@@ -96,6 +96,7 @@ class TasteProfile:
     source_profile: JsonDict = field(default_factory=dict)
     taste_mode: str = "neatie"
     listenbrainz_username: str = ""
+    rotation_active_track_ids: List[str] = field(default_factory=list)
 
     @property
     def is_cold_start(self) -> bool:

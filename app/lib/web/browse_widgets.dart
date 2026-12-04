@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 import 'design_system.dart';
 
 abstract final class BrowsePalette {
-  static const paper = Color(0xff19221f);
-  static const ink = Color(0xfff0eee5);
-  static const muted = Color(0xffb5beb6);
-  static const signal = Color(0xffd6ec9a);
+  static const paper = NeatieDesign.background;
+  static const ink = NeatieDesign.ink;
+  static const muted = NeatieDesign.muted;
+  static const signal = NeatieDesign.accent;
 }
 
 /// Reuses the displayed cover, without palette decoding or a live blur layer.
@@ -38,7 +38,7 @@ class ArtworkSurface extends StatelessWidget {
                     child: DecoratedBox(
                         decoration: BoxDecoration(
                             gradient: LinearGradient(
-                                colors: [Color(0xf20b1412), Color(0x9e0b1412)],
+                                colors: [Color(0xf2161715), Color(0x8f161715)],
                                 begin: Alignment.centerLeft,
                                 end: Alignment.bottomRight))))),
             child,
@@ -99,25 +99,31 @@ class BrowseHero extends StatelessWidget {
       required this.eyebrow,
       required this.artwork,
       required this.actions,
+      this.backgroundArtwork,
       this.subtitle,
       this.metadata = '',
       this.artist = false,
-      this.compact = false});
+      this.compact = false,
+      this.spotlight = false});
   final String title, eyebrow, metadata;
   final Widget? subtitle;
   final Widget Function(double size) artwork;
+  final Widget Function(double size)? backgroundArtwork;
   final List<Widget> actions;
-  final bool artist, compact;
+  final bool artist, compact, spotlight;
 
   @override
   Widget build(BuildContext context) =>
       LayoutBuilder(builder: (context, bounds) {
         final narrow = bounds.maxWidth < 640;
-        final size = artist
+        final compactRow = compact && bounds.maxWidth >= 270;
+        final size = spotlight && !artist
+            ? (narrow ? 88.0 : 120.0)
+            : artist
             ? (narrow ? bounds.maxWidth : 420.0)
             : narrow
-                ? (compact ? 106.0 : 230.0)
-                : (compact ? 240.0 : 316.0);
+                ? (compact ? (bounds.maxWidth < 400 ? 76.0 : 106.0) : 190.0)
+                : (compact ? 148.0 : 216.0);
         final ink = artist ? NeatieDesign.ink : BrowsePalette.ink;
         final muted = artist ? NeatieDesign.muted : BrowsePalette.muted;
         final copy =
@@ -126,33 +132,33 @@ class BrowseHero extends StatelessWidget {
             Container(
                 width: 18,
                 height: 2,
-                color: artist ? BrowsePalette.signal : ink),
+                color: BrowsePalette.signal),
             const SizedBox(width: 10),
             Flexible(
                 child: Text(eyebrow,
                     style: NeatieDesign.eyebrow
                         .copyWith(color: muted, fontSize: 9)))
           ]),
-          const SizedBox(height: 22),
+          SizedBox(height: spotlight ? 8 : 12),
           Text(title,
               maxLines: artist ? 2 : 3,
               overflow: TextOverflow.ellipsis,
               style: NeatieDesign.display(narrow
                       ? (compact ? 30 : 44)
                       : (artist
-                          ? 82
+                          ? (spotlight ? 42 : 82)
                           : compact
                               ? 46
                               : 64))
                   .copyWith(color: ink)),
-          if (subtitle != null) ...[const SizedBox(height: 12), subtitle!],
+          if (subtitle != null) ...[SizedBox(height: spotlight ? 4 : 12), subtitle!],
           if (metadata.isNotEmpty) ...[
-            const SizedBox(height: 12),
+            SizedBox(height: spotlight ? 4 : 12),
             Text(metadata,
                 style: TextStyle(fontSize: 12, color: muted, height: 1.6))
           ],
           if (actions.isNotEmpty) ...[
-            const SizedBox(height: 24),
+            SizedBox(height: spotlight ? 10 : 24),
             Wrap(
                 spacing: 12,
                 runSpacing: 10,
@@ -184,21 +190,21 @@ class BrowseHero extends StatelessWidget {
                 style: TextButton.styleFrom(foregroundColor: ink)),
             filledButtonTheme: FilledButtonThemeData(
                 style: FilledButton.styleFrom(
-                    backgroundColor:
-                        artist ? BrowsePalette.signal : BrowsePalette.ink,
+                    backgroundColor: BrowsePalette.signal,
                     foregroundColor:
                         BrowsePalette.paper,
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 24, vertical: 22))),
+                    padding: EdgeInsets.symmetric(
+                        horizontal: spotlight ? 18 : 24,
+                        vertical: spotlight ? 10 : 12))),
           ),
           child: ArtworkSurface(
-              artwork: artist ? null : artwork,
+              artwork: artist ? null : backgroundArtwork ?? artwork,
               child: Container(
                 key: const ValueKey('browse-hero'),
                 decoration: BoxDecoration(
                     color:
-                        artist ? const Color(0xff18251e) : Colors.transparent,
-                    borderRadius: BorderRadius.circular(artist ? 10 : 4)),
+                        artist ? NeatieDesign.surface : Colors.transparent,
+                    borderRadius: BorderRadius.circular(12)),
                 clipBehavior: Clip.antiAlias,
                 child: artist
                     ? Stack(children: [
@@ -225,8 +231,8 @@ class BrowseHero extends StatelessWidget {
                                             begin: Alignment.centerLeft,
                                             end: Alignment.centerRight,
                                             colors: [
-                              const Color(0xff101913),
-                              const Color(0xff101913)
+                              NeatieDesign.background,
+                              NeatieDesign.background
                                   .withValues(alpha: narrow ? .25 : .85),
                               Colors.transparent
                             ],
@@ -244,18 +250,18 @@ class BrowseHero extends StatelessWidget {
                                             end: Alignment.bottomCenter,
                                             colors: [
                               Colors.transparent,
-                              const Color(0xff101913).withValues(alpha: .98)
+                              NeatieDesign.background.withValues(alpha: .98)
                             ],
                                             stops: const [
                               .3,
                               1
                             ]))))),
                         Padding(
-                            padding: EdgeInsets.all(narrow ? 24 : 40),
+                            padding: EdgeInsets.all(spotlight ? 16 : narrow ? 24 : 40),
                             child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  SizedBox(height: narrow ? size * .52 : 70),
+                                  SizedBox(height: spotlight ? 20 : narrow ? size * .27 : 55),
                                   SizedBox(
                                       width: narrow
                                           ? double.infinity
@@ -264,8 +270,8 @@ class BrowseHero extends StatelessWidget {
                                 ])),
                       ])
                     : Padding(
-                        padding: EdgeInsets.all(narrow ? 24 : 40),
-                        child: narrow && compact && bounds.maxWidth >= 400
+                        padding: EdgeInsets.all(spotlight || narrow ? 14 : 24),
+                        child: compactRow
                             ? Row(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
@@ -281,7 +287,7 @@ class BrowseHero extends StatelessWidget {
                                         Align(
                                             alignment: Alignment.centerLeft,
                                             child: art),
-                                        const SizedBox(height: 38),
+                                        SizedBox(height: spotlight ? 12 : 38),
                                         copy,
                                       ])
                                 : Row(children: [
@@ -410,25 +416,30 @@ class BrowseSectionHeading extends StatelessWidget {
       ]));
 }
 
-class SearchMasthead extends StatelessWidget {
-  const SearchMasthead({super.key});
+class BrowsePageStack extends StatelessWidget {
+  const BrowsePageStack({super.key, required this.children});
+
+  final List<Widget> children;
+
   @override
-  Widget build(BuildContext context) =>
-      LayoutBuilder(builder: (context, bounds) {
-        final narrow = bounds.maxWidth < 640;
-        return Padding(
-            padding: const EdgeInsets.only(top: 30, bottom: 30),
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                const Text('NEATIE / DISCOVER', style: NeatieDesign.eyebrow),
-                const Spacer(),
-                if (!narrow)
-                  const Text('SONGS  /  ARTISTS  /  ALBUMS',
-                      style: NeatieDesign.eyebrow)
-              ]),
-            ]));
-      });
+  Widget build(BuildContext context) => Stack(
+        fit: StackFit.expand,
+        children: [
+          for (final (index, child) in children.indexed)
+            Offstage(
+              offstage: index != children.length - 1,
+              child: ExcludeFocus(
+                excluding: index != children.length - 1,
+                child: PageEntrance(
+                  active: index == children.length - 1,
+                  animateInitial: index != 0,
+                  duration: const Duration(milliseconds: 220),
+                  child: child,
+                ),
+              ),
+            ),
+        ],
+      );
 }
 
 class BrowseFact extends StatelessWidget {

@@ -651,8 +651,34 @@ class LastFmClient(JsonHttpClient):
             )
         return output
 
-    def tag_tracks(self, tag: str, *, limit: int = 30) -> List[Dict[str, Any]]:
-        payload = self._call("tag.gettoptracks", tag=tag, limit=max(int(limit), 1))
+    def track_top_tags(self, *, title: str, artist: str, mbid: str = "") -> list[dict[str, Any]]:
+        params = {"mbid": mbid} if mbid else {"track": title, "artist": artist}
+        block = self._call("track.gettoptags", autocorrect=0, **params).get("toptags") or {}
+        if not isinstance(block, dict):
+            return []
+        identity = block.get("@attr") or {}
+        key = lambda value: " ".join(_text(value).casefold().split())
+        if not mbid and (
+            not isinstance(identity, dict)
+            or key(identity.get("track")) != key(title)
+            or key(identity.get("artist")) != key(artist)
+        ):
+            return []
+        tags = block.get("tag") or []
+        result = []
+        for tag in tags if isinstance(tags, list) else [tags]:
+            if not isinstance(tag, dict) or not (name := key(tag.get("name"))):
+                continue
+            try:
+                weight = int(tag.get("count") or 0)
+            except (TypeError, ValueError):
+                continue
+            if weight > 0:
+                result.append({"name": name, "weight": weight})
+        return sorted(result, key=lambda tag: (-tag["weight"], tag["name"]))[:16]
+
+    def tag_tracks(self, tag: str, *, limit: int = 30, page: int = 1) -> List[Dict[str, Any]]:
+        payload = self._call("tag.gettoptracks", tag=tag, limit=max(int(limit), 1), page=page)
         rows = (payload.get("tracks") or {}).get("track") or []
         return [
             {

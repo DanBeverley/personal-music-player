@@ -29,6 +29,8 @@ class SearchRequest(BaseModel):
     # remains explicit so ordinary full-feed polls never rotate the queue.
     promote_ready_on_launch: bool = False
     launch_token: str = ""
+    known_home_artifact_id: str = ""
+    rotation_mix_impression_id: str = Field(default="", max_length=128)
     known_home_version: Optional[int] = None
     feed_queue_status_only: bool = False
     # Metadata-only queue long poll. The server waits on the per-scope
@@ -131,6 +133,7 @@ class DownloadRequest(BaseModel):
 
 class PrepareSessionRequest(BaseModel):
     preferred_cached_variant: Literal['', 'opus-v1', 'aac-v1'] = ''
+    indexed_window: bool = False
     queue_cache_id: str = Field(default="", max_length=128)
     queue_cache_revision: int = Field(default=0, ge=0)
     cancel_queue_cache: bool = False
@@ -167,8 +170,18 @@ class RelatedTracksRequest(BaseModel):
     avoid_ids: List[str] = Field(default_factory=list)
     discovery_session: str = Field(default="", max_length=128)
     recent_ids: List[str] = Field(default_factory=list, max_length=100)
+    familiar_ids: List[str] = Field(default_factory=list, max_length=100)
     offset: int = 0
-    limit: int = 18
+    limit: int = 24
+
+
+class FamiliarTracksRequest(BaseModel):
+    user_scope_id: str = Field(default="guest", max_length=128)
+    known: List[Dict[str, Any]] = Field(default_factory=list, max_length=48)
+    seed: Dict[str, Any] = Field(default_factory=dict)
+    avoid_ids: List[str] = Field(default_factory=list, max_length=256)
+    limit: int = Field(default=24, ge=1, le=64)
+    quick_preview: bool = False
 
 
 class LyricsMeaningRequest(BaseModel):

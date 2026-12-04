@@ -16,6 +16,30 @@ def recommended_artists(server: Any, req: Any):
 
 
 def interaction_event(server: Any, req: Any):
+    if req.event_type in {"exclude_track", "exclude_artist"}:
+        from ..discovery.candidates import recommendation_exclusion_keys
+        from ..domain.catalog import normalize_artist_name
+        from .feature_store import delete_taste_profile, upsert_negative_feedback
+        from .profile_runtime import invalidate_profile_cache
+
+        if req.event_type == "exclude_artist":
+            keys = {normalize_artist_name(req.artist_name)} - {""}
+        else:
+            keys = recommendation_exclusion_keys({
+                "id": req.track_id, "title": req.metadata.get("title"),
+                "artist": req.artist_name,
+            }, "track")["exclude_track"]
+        if not keys:
+            raise HTTPException(422, detail="Recommendation identity is missing")
+        for key in keys:
+            upsert_negative_feedback(
+                server, user_scope_id=req.user_scope_id,
+                feedback_type=req.event_type, feedback_key=key,
+                strength=1.0, ttl_seconds=None,
+            )
+        delete_taste_profile(server, user_scope_id=req.user_scope_id)
+        invalidate_profile_cache()
+        return {"status": "success", "stored": True}
     try:
         stored = server._recommendation_store_interaction_event(req)
         return {"status": "success", "stored": bool(stored)}

@@ -9,14 +9,19 @@ import json
 import sqlite3
 import time
 
-from .contracts import (STALE_ACTIVE_FALLBACK_TTL_SECONDS, CandidateSnapshotRecord, FeedArtifactRecord, RadioSnapshotRecord, evaluate_feed_contract)
+from .contracts import (
+    READY_ARTIFACT_TTL_SECONDS, STALE_ACTIVE_FALLBACK_TTL_SECONDS,
+    CandidateSnapshotRecord, FeedArtifactRecord, RadioSnapshotRecord, evaluate_feed_contract,
+)
 from .bundles import is_complete_feed_bundle_payload
+from .artifact_storage import ensure_previous_feed_schema, read_payload, store_payload
+from ..discovery.config import OPTIONAL_DISCOVERY_ROW_KINDS
 from ..storage.inventory_codec import decode_inventory_payload, encode_inventory_payload
 
 
 
 ConnectionFactory = Callable[[], sqlite3.Connection]
-HOME_FEED_SCHEMA_VERSION = 7
+HOME_FEED_SCHEMA_VERSION = 9
 
 class HomeRepositoryConflict(RuntimeError):
     pass
@@ -74,7 +79,15 @@ def _feed_payload_accepted(payload: Mapping[str, Any]) -> bool:
     rows = payload.get("rows")
     if not isinstance(rows, list) or not rows:
         return False
-    return evaluate_feed_contract(rows).accepted
+    optional = payload.get("optional_discovery_rows", [])
+    if not isinstance(optional, list) or any(
+        not isinstance(row, Mapping) or row.get("kind") not in OPTIONAL_DISCOVERY_ROW_KINDS
+        for row in optional
+    ):
+        return False
+    diagnostics = payload.get("diagnostics")
+    first_feed = isinstance(diagnostics, Mapping) and diagnostics.get("first_feed") is True
+    return evaluate_feed_contract([*rows, *optional], first_feed=first_feed).accepted
 
 
 def ensure_home_feed_schema(connection_factory: ConnectionFactory) -> None:
@@ -196,6 +209,7 @@ def ensure_home_feed_schema(connection_factory: ConnectionFactory) -> None:
                 "PRAGMA table_info(home_feed_artifacts)"
             ).fetchall()
         }
+        ensure_previous_feed_schema(connection)
         if "allocation_epoch" not in artifact_columns:
             connection.execute(
                 "ALTER TABLE home_feed_artifacts "
@@ -237,6 +251,16 @@ def ensure_home_feed_schema(connection_factory: ConnectionFactory) -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS home_rotation_library (
+                user_scope_id TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL,
+                updated_at REAL NOT NULL,
+                payload_json TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
             INSERT INTO home_feed_schema_meta(singleton, version, updated_at)
             VALUES (1, ?, ?)
             ON CONFLICT(singleton) DO UPDATE SET
@@ -268,6 +292,41 @@ class _Repository:
 
     def _connect(self) -> sqlite3.Connection:
         return self._connection_factory()
+
+
+class HomeRotationRepository(_Repository):
+    """A small, private collection of saved mix cards per listener."""
+
+    def get(self, user_scope_id: str) -> tuple[int, dict]:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT revision, payload_json FROM home_rotation_library WHERE user_scope_id = ?",
+                [_scope(user_scope_id)],
+            ).fetchone()
+            return (int(row[0]), json.loads(row[1])) if row else (0, {})
+        finally:
+            connection.close()
+
+    def put(self, user_scope_id: str, library: dict, *, expected_revision: int) -> bool:
+        connection = self._connect()
+        try:
+            with connection:
+                if expected_revision == 0:
+                    cursor = connection.execute(
+                        "INSERT INTO home_rotation_library VALUES (?, 1, ?, ?) "
+                        "ON CONFLICT (user_scope_id) DO NOTHING",
+                        [_scope(user_scope_id), time.time(), _canonical_json(library)],
+                    )
+                else:
+                    cursor = connection.execute(
+                        "UPDATE home_rotation_library SET revision = revision+1, updated_at = ?, payload_json = ? "
+                        "WHERE user_scope_id = ? AND revision = ?",
+                        [time.time(), _canonical_json(library), _scope(user_scope_id), expected_revision],
+                    )
+                return cursor.rowcount == 1
+        finally:
+            connection.close()
 
 
 @dataclass(frozen=True)
@@ -580,15 +639,18 @@ class HomeExposureRepository(_Repository):
         return self.recent_exposures(user_scope_id, since=since, item_kind='track')
 
     def recent_exposures(self, user_scope_id: str, *, since: float,
-                         item_kind: str | None = None) -> dict[str, float]:
+                         item_kind: str | None = None,
+                         row_kind: str | None = None) -> dict[str, float]:
         connection = self._connect()
         try:
             rows = connection.execute(
                 """SELECT item_identity, MAX(last_exposed_at) AS last_at
                    FROM home_feed_exposures WHERE user_scope_id = ?
                    AND (? IS NULL OR item_kind = ?) AND last_exposed_at >= ?
+                   AND (? IS NULL OR row_kind = ?)
                    AND row_kind NOT IN ('last_played', 'frequently_listened')
-                   GROUP BY item_identity""", [_scope(user_scope_id), item_kind, item_kind, float(since)],
+                   GROUP BY item_identity""",
+                [_scope(user_scope_id), item_kind, item_kind, float(since), row_kind, row_kind],
             ).fetchall()
             return {str(row['item_identity']): float(row['last_at']) for row in rows}
         finally:
@@ -663,7 +725,7 @@ class FeedArtifactRepository(_Repository):
     @staticmethod
     def _from_row(row: sqlite3.Row, payload=None) -> FeedArtifactRecord:
         if payload is None:
-            payload = json.loads(row["payload_json"] or "{}")
+            payload = read_payload(row["payload_json"] or "{}")
         return FeedArtifactRecord(
             artifact_id=str(row["artifact_id"]),
             user_scope_id=str(row["user_scope_id"]),
@@ -675,6 +737,53 @@ class FeedArtifactRepository(_Repository):
             expires_at=float(row["expires_at"]),
             payload=payload if isinstance(payload, dict) else {},
         )
+
+    def allocation_for_slot(
+        self,
+        user_scope_id: str,
+        candidate_snapshot_id: str,
+        *,
+        first_epoch: int,
+        referenced_ids: set[str],
+        require_promotable: bool,
+        now: float,
+    ) -> tuple[int, FeedArtifactRecord | None]:
+        """Find a free allocation or a still-valid unattached feed for this slot."""
+
+        connection = self._connect()
+        epoch = first_epoch
+        try:
+            for row in connection.execute(
+                """
+                SELECT allocation_epoch, artifact_id, created_at, expires_at
+                FROM home_feed_artifacts
+                WHERE user_scope_id = ? AND candidate_snapshot_id = ?
+                  AND radio_snapshot_id = '' AND allocation_epoch >= ?
+                ORDER BY allocation_epoch
+                """,
+                [_scope(user_scope_id), candidate_snapshot_id, first_epoch],
+            ):
+                if row["allocation_epoch"] > epoch:
+                    break
+                if (
+                    row["artifact_id"] not in referenced_ids
+                    and row["created_at"] <= now < row["expires_at"]
+                    and (not require_promotable
+                         or now - row["created_at"] <= READY_ARTIFACT_TTL_SECONDS)
+                ):
+                    stored = connection.execute(
+                        "SELECT * FROM home_feed_artifacts WHERE artifact_id = ?",
+                        [row["artifact_id"]],
+                    ).fetchone()
+                    if stored is not None:
+                        record = self._from_row(stored)
+                        if (is_complete_feed_bundle_payload(record.payload)
+                                and _feed_payload_accepted(record.payload)):
+                            return epoch, record
+                epoch += 1
+            return epoch, None
+        finally:
+            connection.close()
 
     def get_by_supply(
         self,
@@ -725,7 +834,7 @@ class FeedArtifactRepository(_Repository):
             "payload": dict(record.payload),
         }
         digest = _content_hash(envelope)
-        encoded = _canonical_json(dict(record.payload))
+        encoded = store_payload(_canonical_json(dict(record.payload)))
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -842,12 +951,29 @@ class FeedArtifactRepository(_Repository):
         timestamp = time.time() if now is None else float(now)
         connection = self._connect()
         try:
+            previous = connection.execute(
+                "SELECT artifact_id FROM home_feed_previous WHERE user_scope_id = ?", (scope,),
+            ).fetchone()
+            if previous is not None:
+                row = connection.execute("""
+                    SELECT * FROM home_feed_artifacts
+                    WHERE artifact_id = ? AND user_scope_id = ? AND created_at <= ?
+                      AND expires_at > ?
+                """, (previous["artifact_id"], scope, timestamp,
+                      timestamp - STALE_ACTIVE_FALLBACK_TTL_SECONDS)).fetchone()
+                if row is None:
+                    return None
+                try:
+                    payload = read_payload(row["payload_json"] or "{}")
+                except (TypeError, ValueError):
+                    return None
+                return self._from_row(row, payload) if _feed_payload_accepted(payload) else None
             rows = connection.execute(
                 """
                 SELECT * FROM home_feed_artifacts
                 WHERE user_scope_id = ? AND created_at <= ?
                   AND expires_at <= ? AND expires_at > ?
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, artifact_id DESC
                 LIMIT 8
                 """,
                 [
@@ -859,8 +985,8 @@ class FeedArtifactRepository(_Repository):
             ).fetchall()
             for row in rows:
                 try:
-                    payload = json.loads(row["payload_json"] or "{}")
-                except (TypeError, json.JSONDecodeError):
+                    payload = read_payload(row["payload_json"] or "{}")
+                except (TypeError, ValueError):
                     continue
                 if not isinstance(payload, dict) or not _feed_payload_accepted(payload):
                     continue

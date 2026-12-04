@@ -37,7 +37,7 @@ def digest(path):
 def write_archive(tree, path, timestamp):
     files = sorted(item for item in tree.rglob("*") if item.is_file())
     with path.open("xb") as file, gzip.GzipFile(
-        fileobj=file, filename="", mtime=0,
+        fileobj=file, mode="wb", filename="", mtime=0,
     ) as compressed, tarfile.open(fileobj=compressed, mode="w|") as archive:
         for item in files:
             relative = item.relative_to(tree).as_posix()

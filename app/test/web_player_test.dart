@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:auralis_engine/web/catalog_api.dart';
 import 'package:auralis_engine/web/music_api.dart';
 import 'package:auralis_engine/web/playback_port.dart';
 import 'package:auralis_engine/web/web_player.dart';
@@ -217,7 +218,8 @@ class StagedAudio extends FakeAudio {
   Completer<void>? delayedCommit;
   int commits = 0, cancellations = 0;
   @override
-  Future<void> stage(Uri uri, Map<String, dynamic> track, {String? mimeType}) {
+  Future<void> stage(Uri uri, Map<String, dynamic> track,
+      {String? mimeType, bool requireRunway = false}) {
     candidate = track;
     staged = Completer<void>();
     return staged!.future;
@@ -251,6 +253,115 @@ class StagedAudio extends FakeAudio {
 }
 
 void main() {
+  test('queue tabs warm once and survive a track change and removal', () async {
+    final requests = <String>[];
+    final firstTrack = {
+      ...first,
+      'artist_id': 'UC-fixture-band',
+      'artist': 'Band'
+    };
+    Map<String, dynamic> song(String id) => {
+          'id': id,
+          'title': id,
+          'artist_id': 'UC-fixture-band',
+          'artist': 'Band'
+        };
+    final api = MusicApi(Uri.parse('https://music.test'),
+        client: MockClient((request) async {
+      final path = request.url.path;
+      final body = switch (path) {
+        '/related_tracks' => {
+            'tracks': [song('a1'), song('a2')],
+            'has_more': false
+          },
+        '/familiar_tracks' => {
+            'tracks': [song('f1'), song('f2')],
+            'has_more': false
+          },
+        '/artist/UC-fixture-band' => {
+            'items': [song('art1'), song('art2')]
+          },
+        _ => <String, Object>{},
+      };
+      if (body.isNotEmpty) requests.add(path);
+      return http.Response(jsonEncode(body), 200);
+    }));
+    final audio = FakeAudio();
+    final player = WebPlayer(api, audio, MemoryStore());
+    addTearDown(api.client.close);
+    addTearDown(player.dispose);
+    addTearDown(audio.changes.close);
+
+    await player.startQueue([firstTrack], 0, 'Queue');
+    await Future<void>.delayed(Duration.zero);
+    api.preparationPolicy = () => PreparationPolicy.dataSaver;
+    await player.warmQueueModes();
+    expect(requests, ['/related_tracks']);
+    api.preparationPolicy = () => PreparationPolicy.balanced;
+    await player.warmQueueModes();
+    expect(requests,
+        ['/related_tracks', '/familiar_tracks', '/artist/UC-fixture-band']);
+    expect(player.queue.map((track) => track['id']),
+        [firstTrack['id'], 'a1', 'a2']);
+
+    await player.selectQueueMode(QueueMode.familiar);
+    expect(player.queue.map((track) => track['id']),
+        [firstTrack['id'], 'f1', 'f2']);
+    player.removeQueueItem(2);
+    await player.selectQueueMode(QueueMode.artist);
+    expect(player.queue.map((track) => track['id']),
+        [firstTrack['id'], 'art1', 'art2']);
+    await player.selectQueueMode(QueueMode.all);
+    await player.next();
+    final plays = audio.plays;
+    for (var i = 0; i < 5; i++) {
+      await player.selectQueueMode(QueueMode.familiar);
+      expect(player.queue.map((track) => track['id']),
+          [firstTrack['id'], 'a1', 'f1']);
+      await player.selectQueueMode(QueueMode.all);
+      expect(player.queue.map((track) => track['id']),
+          [firstTrack['id'], 'a1', 'a2']);
+    }
+    expect(audio.plays, plays);
+    expect(requests,
+        ['/related_tracks', '/familiar_tracks', '/artist/UC-fixture-band']);
+  });
+
+  test('selecting a queue tab joins its in-flight warm request', () async {
+    final response = Completer<http.Response>();
+    var requests = 0;
+    final api = MusicApi(Uri.parse('https://music.test'),
+        client: MockClient((request) async {
+      if (request.url.path == '/familiar_tracks') {
+        requests++;
+        return response.future;
+      }
+      return http.Response('{}', 200);
+    }));
+    final audio = FakeAudio();
+    final player = WebPlayer(api, audio, MemoryStore());
+    addTearDown(api.client.close);
+    addTearDown(player.dispose);
+    addTearDown(audio.changes.close);
+    await player.startQueue([first], 0, 'Queue');
+    await Future<void>.delayed(Duration.zero);
+    final warming = player.warmQueueModes();
+    final opening = player.selectQueueMode(QueueMode.familiar);
+    await Future<void>.delayed(Duration.zero);
+    expect(requests, 1);
+    response.complete(http.Response(
+        jsonEncode({
+          'tracks': [second],
+          'has_more': false
+        }),
+        200));
+    await Future.wait([opening, warming]);
+    expect(
+        player.queue.map((track) => track['id']), [first['id'], second['id']]);
+    expect(requests, 1);
+    expect(audio.plays, 1);
+  });
+
   test('artist queues start immediately and use the full provider song order',
       () async {
     final audio = FakeAudio();
@@ -272,15 +383,92 @@ void main() {
     full.complete(songs);
     await Future<void>.delayed(Duration.zero);
     expect(player.queue.map((item) => item['title']),
-        ['Song 5', 'Song 6', 'Song 7', 'Song 1', 'Song 2', 'Song 3', 'Song 4']);
-
-    final search = Completer<List<Map<String, dynamic>>>();
-    await player.startArtistQueue(songs[4], [], 'Artist',
-        wrap: false, loadSongs: () => search.future);
-    search.complete(songs);
-    await Future<void>.delayed(Duration.zero);
-    expect(player.queue.map((item) => item['title']),
         ['Song 5', 'Song 1', 'Song 2', 'Song 3', 'Song 4', 'Song 6', 'Song 7']);
+  });
+
+  test('list start plays the selection first and keeps remaining row order',
+      () async {
+    final audio = FakeAudio();
+    final player = WebPlayer(FakeApi(), audio, MemoryStore());
+    addTearDown(player.dispose);
+    final tracks = [
+      for (var i = 1; i <= 5; i++) {'id': 'recording:$i', 'title': 'Song $i'},
+    ];
+    await player.startQueue(tracks, 3, 'Liked songs', allowRelated: false);
+    expect(player.index, 0);
+    expect(player.queue.map((track) => track['title']),
+        ['Song 4', 'Song 1', 'Song 2', 'Song 3', 'Song 5']);
+    expect(tracks[0]['title'], 'Song 1');
+    expect(audio.plays, 1);
+    await player.next();
+    expect(player.current?['title'], 'Song 1');
+  });
+
+  test('legacy like can recover its exact artist without reloading audio',
+      () async {
+    final audio = FakeAudio();
+    var lookups = 0;
+    final api = MusicApi(Uri.parse('https://music.test'),
+        client: MockClient((request) async {
+      if (request.url.path != '/search') return http.Response('{}', 200);
+      lookups++;
+      return http.Response(
+          jsonEncode({
+            'tracks': [
+              {...second, 'title': 'First', 'artist_id': 'UC-unrelated'},
+              {
+                ...first,
+                'artist': 'The credited artist',
+                'artist_id': 'UC-confirmed'
+              },
+            ],
+          }),
+          200);
+    }));
+    final player = WebPlayer(api, audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.startQueue([
+      {...first, 'artist': 'The credited artist'}
+    ], 0, 'Liked songs');
+    audio.position = 17;
+    final uri = audio.uri;
+    expect(player.queueArtist, isNull);
+    expect(lookups, 0);
+    final catalog = CatalogApi(api);
+    await player.resolveCurrentArtist(catalog);
+    await player.resolveCurrentArtist(catalog);
+    expect(lookups, 1);
+    expect(player.canChooseQueueMode, isTrue);
+    expect(player.queueArtist?.id, 'UC-confirmed');
+    expect(player.queueArtist?.name, 'The credited artist');
+    expect(audio.plays, 1);
+    expect(audio.position, 17);
+    expect(audio.uri, uri);
+  });
+
+  test('an artist response for an earlier song cannot update the current song',
+      () async {
+    final response = Completer<http.Response>();
+    final api = MusicApi(Uri.parse('https://music.test'),
+        client: MockClient((request) async => request.url.path == '/search'
+            ? response.future
+            : http.Response('{}', 200)));
+    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    addTearDown(player.dispose);
+    await player
+        .startQueue([first, second], 0, 'Liked songs', allowRelated: false);
+    final resolving = player.resolveCurrentArtist(CatalogApi(api));
+    await player.next();
+    response.complete(http.Response(
+        jsonEncode({
+          'tracks': [
+            {...first, 'artist_id': 'UC-previous', 'artist': 'Earlier band'}
+          ],
+        }),
+        200));
+    await resolving;
+    expect(player.current?['id'], second['id']);
+    expect(player.queueArtist, isNull);
   });
 
   group('selected-track handoff', () {
@@ -434,25 +622,29 @@ void main() {
       expect(player.playing, isFalse);
     });
 
-    test('A ending followed by B failing reports the ended state', () async {
+    test('A ending retries B directly and reports a direct start failure',
+        () async {
       final b = player.playIndex(1);
       audio.reportedPhase = PlaybackPhase.ended;
+      audio.startFailure = const PlaybackStartException(
+          PlaybackStartFailure.failed, 'direct-media-error');
       audio.changes.add('ended');
-      audio.staged!.completeError(const PlaybackStartException(
-          PlaybackStartFailure.failed, 'stage-media-error'));
       await b;
-      expect(player.current!['id'], first['id']);
-      expect(player.selectionError, contains('previous song has ended'));
+      expect(player.current!['id'], second['id']);
+      expect(player.error, isNotNull);
+      expect(audio.records, contains('handoff-direct-after-end'));
       expect(audio.commits, 0);
     });
 
     test('A ending does not auto-next over pending C', () async {
       final c = player.playIndex(2);
+      audio.reportedPhase = PlaybackPhase.ended;
       audio.changes.add('ended');
-      expect(audio.candidate!['id'], third['id']);
-      audio.staged!.complete();
       await c;
       expect(player.current!['id'], third['id']);
+      expect(audio.loadedTrackId, third['id']);
+      expect(audio.records, contains('handoff-direct-after-end'));
+      expect(audio.commits, 0);
     });
 
     test('remote Play after A ends does not abandon pending B', () async {
@@ -461,14 +653,12 @@ void main() {
       audio.changes.add('ended');
       expect(player.busy, isTrue);
       expect(player.canPause, isTrue);
-      await player.play();
-      expect(player.preparingSelection, isTrue);
-      expect(audio.candidate!['id'], second['id']);
-      audio.reportedPhase = null;
-      audio.staged!.complete();
-      await b;
+      await Future.wait([player.play(), b]);
       expect(player.current!['id'], second['id']);
-      expect(audio.commits, 1);
+      expect(audio.loadedTrackId, second['id']);
+      expect(audio.records, contains('handoff-direct-after-end'));
+      expect(audio.plays, 2);
+      expect(audio.commits, 0);
     });
 
     test('new queue becomes authoritative only after B can start', () async {
@@ -1211,7 +1401,8 @@ void main() {
     final audio = FakeAudio(), api = FakeApi();
     final player = WebPlayer(api, audio, MemoryStore());
     addTearDown(player.dispose);
-    await player.startQueue([first, second, third, fourth], 1, 'Playlist');
+    await player.startQueue([first, second, third, fourth], 0, 'Playlist');
+    await player.playIndex(1);
     audio.position = 23;
     final uri = audio.uri, epoch = player.listeningEpoch, plays = audio.plays;
     expect(player.removeQueueItem(0), true);
@@ -1238,7 +1429,8 @@ void main() {
       () async {
     final player = WebPlayer(FakeApi(), FakeAudio(), MemoryStore());
     addTearDown(player.dispose);
-    await player.startQueue([first, second, third, fourth], 1, 'Test');
+    await player.startQueue([first, second, third, fourth], 0, 'Test');
+    await player.playIndex(1);
     expect(player.moveQueueItem(3, 0), true);
     expect(player.index, 2);
     expect(player.current?['id'], 'recording:second');
@@ -1283,7 +1475,7 @@ void main() {
     final player = WebPlayer(FakeApi(), audio, MemoryStore());
     addTearDown(player.dispose);
     final starting = player.startQueue([first, second, third], 1, 'Test');
-    player.removeQueueItem(0);
+    player.removeQueueItem(1);
     audio.delayedPlay!.complete();
     await starting;
     expect(player.current?['id'], 'recording:second');
@@ -1297,7 +1489,8 @@ void main() {
       () async {
     final store = MemoryStore(), audio = FakeAudio();
     final player = WebPlayer(FakeApi(), audio, store);
-    await player.startQueue([first, second, first], 2, 'Repeats');
+    await player.startQueue([first, second, first], 0, 'Repeats');
+    await player.playIndex(2);
     audio.position = 19;
     player.save();
     expect(identical(player.queue[0], player.queue[2]), false);
@@ -1461,6 +1654,72 @@ void main() {
     expect(audio.position, 37);
     expect(audio.records, contains('resume-new-session'));
   });
+  test('mobile primes one cached successor before a locked seek to the end',
+      () async {
+    final now = DateTime.utc(2026, 10, 29, 12);
+    const next = {'id': 'generated01', 'title': 'Cached successor'};
+    final version = 'v1-${'a' * 32}';
+    final disposition =
+        Uri.encodeQueryComponent('inline; filename="$version.aac-v1"');
+    final reports = <Map<String, dynamic>>[];
+    final api = MusicApi(Uri.parse('https://music.test'),
+        storageBase: Uri.parse('https://storage.test'),
+        client: MockClient((request) async {
+      if (request.url.path != '/prepare_session')
+        return http.Response('{}', 200);
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      reports.add(body);
+      if (body['cached_only'] != true) return http.Response('{}', 200);
+      return http.Response(
+          jsonEncode({
+            'prepared': {
+              'generated01': {
+                'playback_path':
+                    '/playback/stream/generated01?cache_variant=aac-v1&cache_version=$version',
+                'cache_tier': 'r2_full',
+                'mime_type': 'audio/mp4',
+                'expires_at':
+                    now.add(const Duration(hours: 10)).millisecondsSinceEpoch /
+                        1000,
+                'delivery_version': version,
+                'delivery_expires_at':
+                    now.add(const Duration(hours: 1)).millisecondsSinceEpoch /
+                        1000,
+                'delivery_url':
+                    'https://storage.test/tracks/generated01.bin.aac-v1?'
+                        'X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261029T120000Z&'
+                        'X-Amz-Expires=3600&X-Amz-Signature=${'b' * 64}&'
+                        'response-content-disposition=$disposition',
+              }
+            }
+          }),
+          200);
+    }))
+      ..clock = (() => now)
+      ..preparationPolicy = (() => PreparationPolicy.mobile)
+      ..catalogMediaHints = true;
+    final audio = FakeAudio();
+    final player = WebPlayer(api, audio, MemoryStore());
+    addTearDown(api.client.close);
+    addTearDown(player.dispose);
+    addTearDown(audio.changes.close);
+    await player.startQueue([first, next], 0, 'Fixture', allowRelated: false);
+    await Future<void>.delayed(Duration.zero);
+    expect(reports.single['track_keys'], ['generated01']);
+    expect(reports.single['cached_only'], true);
+    expect(api.startupPrepared('generated01'), true);
+    expect(audio.plays, 1);
+
+    player.lifecycle('visibilitychange', visible: false);
+    audio.position = 100;
+    audio.reportedPhase = PlaybackPhase.ended;
+    audio.changes.add('ended');
+    await Future<void>.delayed(Duration.zero);
+    expect(audio.uri!.origin, 'https://storage.test');
+    expect(player.current?['id'], 'generated01');
+    expect(audio.plays, 2);
+  });
+
   test(
       'expired direct storage resumes through canonical relay at retained position',
       () async {
@@ -2465,7 +2724,8 @@ void main() {
     final epoch = player.listeningEpoch;
     final plays = audio.plays;
     await player.startQueue([second, first], 1, 'New collection');
-    expect(player.index, 1);
+    expect(player.index, 0);
+    expect(player.queue[1]['id'], second['id']);
     expect(player.title, 'New collection');
     expect(audio.position, 37);
     expect(audio.uri, uri);

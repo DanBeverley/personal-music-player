@@ -162,9 +162,9 @@ void main() {
                   onBack: () {}))));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      await tester.scrollUntilVisible(find.text('Play album'), 200,
+      await tester.scrollUntilVisible(find.byTooltip('Play album'), 200,
           scrollable: find.byType(Scrollable).first);
-      expect(find.text('Play album'), findsOneWidget);
+      expect(find.byTooltip('Play album'), findsOneWidget);
       await tester.scrollUntilVisible(
           find.text('A song with a long title'), 200,
           scrollable: find.byType(Scrollable).first);

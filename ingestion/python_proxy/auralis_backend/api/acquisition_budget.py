@@ -37,7 +37,7 @@ def _update(path, *, challenge=False, discovery=False, recovered=False):
         db.execute("CREATE TABLE IF NOT EXISTS events(kind TEXT, at REAL)")
         db.execute("DELETE FROM events WHERE kind='discovery' AND at <= ?", (now - 3600,))
         if challenge:
-            db.execute("DELETE FROM events WHERE kind IN ('challenge','cooldown')")
+            db.execute("DELETE FROM events WHERE kind IN ('challenge','cooldown','probe')")
             db.execute("INSERT INTO events VALUES ('challenge', ?)", (now,))
             return False
         if recovered:
@@ -68,3 +68,65 @@ def shared_admission(*, discovery=False, challenge=False, recovered=False):
     except sqlite3.Error as exc:
         logging.getLogger(__name__).warning('Acquisition budget unavailable (%s)', type(exc).__name__)
         return False
+
+
+# A challenge is provider-wide. A missing/private song or a media 403 is not.
+QUIET_SECONDS = 6 * 3600 + 1800
+PROBE_SECONDS = 300
+
+
+def _reserve(path, foreground):
+    with closing(sqlite3.connect(path, timeout=.5)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS events(kind TEXT, at REAL)")
+        now = time.time()
+        challenge, probe = db.execute("""
+            SELECT max(at) FILTER (WHERE kind='challenge'),
+                   max(at) FILTER (WHERE kind='probe') FROM events
+        """).fetchone()
+        if challenge is None:
+            return None
+        if (not foreground or now < challenge + QUIET_SECONDS
+                or (probe is not None and now < probe + PROBE_SECONDS)):
+            raise RuntimeError('audio_resolver_busy')
+        # A crash or an inconclusive result backs off for five minutes.
+        db.execute("DELETE FROM events WHERE kind='probe'")
+        db.execute("INSERT INTO events VALUES ('probe', ?)", (now,))
+        return now
+
+
+def _accept(path, token):
+    with closing(sqlite3.connect(path, timeout=.5)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        if now >= token + PROBE_SECONDS:
+            return
+        if db.execute("DELETE FROM events WHERE kind='probe' AND at=?", (token,)).rowcount:
+            db.execute("UPDATE events SET kind='cooldown', at=? WHERE kind='challenge'", (now,))
+
+
+@contextmanager
+def acquisition(*, foreground):
+    """Gate only fresh upstream work, never local playback. No I/O under DB lock."""
+    path = os.getenv('NEATIE_ACQUISITION_BUDGET')
+    if not path or not demand_driven():
+        yield
+        return
+    try:
+        token = _reserve(path, foreground)
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).warning('Admission unavailable (%s)', type(exc).__name__)
+        raise RuntimeError('audio_resolver_busy') from None
+    try:
+        yield
+    except Exception as exc:
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        if status == 429 or 'not a bot' in str(exc).casefold():
+            shared_admission(challenge=True)
+        raise
+    else:
+        if token is not None:
+            try:
+                _accept(path, token)
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning('Recovery deferred (%s)', type(exc).__name__)

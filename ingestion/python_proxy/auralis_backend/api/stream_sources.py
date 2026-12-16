@@ -22,7 +22,8 @@ import yt_dlp.plugins
 from yt_dlp.cookies import YoutubeDLCookieJar
 
 from .stream_cache import (opus_playback_enabled)
-from .acquisition_budget import allow_background_lookup, shared_admission
+from ..playback_policy import demand_driven
+from .acquisition_budget import acquisition, allow_background_lookup, shared_admission
 from .music_health import for_server, generation_for
 
 
@@ -1380,13 +1381,16 @@ def _get_primary_stream_info(server: Any, video_id: str, *, allow_takeover=True)
                 # Rejection invalidates that client's context, not a separately
                 # keyed alternate client's still-valid generic setup.
                 refresh = retrying or retry_standard or (attempt and retry_client is None)
-                info = (measured('extraction', extract_stream_info, server, video_id, True)
-                        if refresh else measured('extraction', extract_stream_info, server, video_id))
-                record_resolution_metrics(observed, info)
-                if retry_standard and stream_representation_key(info) == denied_standard_key:
-                    raise denied_standard_error
-                validation = measured('validation', validate_stream_info, server, video_id, info)
-                if (not background and request_trace and request_trace.get('trackKey')
+                listener = (not background and bool(request_trace and request_trace.get('trackKey'))
+                            and (retry_client or primary_client) == 'default')
+                with acquisition(foreground=listener):
+                    info = (measured('extraction', extract_stream_info, server, video_id, True)
+                            if refresh else measured('extraction', extract_stream_info, server, video_id))
+                    record_resolution_metrics(observed, info)
+                    if retry_standard and stream_representation_key(info) == denied_standard_key:
+                        raise denied_standard_error
+                    validation = measured('validation', validate_stream_info, server, video_id, info)
+                if (not demand_driven() and not background and request_trace and request_trace.get('trackKey')
                         and info.get('direct_client') == 'default'):
                     shared_admission(recovered=True)
                 if info.get('direct_client') == 'web_music' and _music_proof_media(info):
@@ -1395,6 +1399,10 @@ def _get_primary_stream_info(server: Any, video_id: str, *, allow_takeover=True)
                 return validation
             except Exception as exc:
                 previous_error = exc
+                if demand_driven() and (str(exc) == 'audio_resolver_busy'
+                        or 'not a bot' in str(exc).casefold()
+                        or getattr(getattr(exc, 'response', None), 'status_code', None) == 429):
+                    raise
                 facts = stream_failure_diagnostics(exc)
                 outcome.update(failureStage=facts['stage'], exceptionType=facts['exception_type'])
                 if 'http_status' in facts:
@@ -1581,7 +1589,8 @@ def _get_primary_stream_info(server: Any, video_id: str, *, allow_takeover=True)
     except Exception as exc:
         failed = _store_stream_failure(server, video_id, exc)
         if _bot_challenge(failed):
-            shared_admission(challenge=True)
+            if not demand_driven():
+                shared_admission(challenge=True)
             if request_trace is not None:
                 request_trace['verificationRequired'] = True
         facts = failed.get('diagnostics') or {}

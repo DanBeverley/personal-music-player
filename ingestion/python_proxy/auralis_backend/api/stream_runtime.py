@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sys
+import subprocess
 import time
 import urllib.parse
 import uuid
@@ -1120,7 +1121,7 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
                     return response
             if ready is not None and (verify_audio or not _duration_mismatch(expected_duration, ready.duration)):
                 if mse:
-                    return Response(status_code=204)
+                    return Response(status_code=204, headers={'X-Neatie-Cached-Audio': '1'})
                 return _verified_audio_response(
                     server, video_id, request, session, selected, expected_duration, ready=ready)
         from .stream_core_runtime import preferred_cached_audio
@@ -1131,6 +1132,31 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
             prepared_cached_object(server, video_id, variant)
             or (stream_cache.head_variant(video_id, variant) if variant and stream_cache.backend_name == 'r2'
                 else stream_cache.head(video_id))))
+        background = request.query_params.get('background', '').lower() in {'1', 'true', 'yes'}
+        if (session and not selected and not variant and not source_version
+                and stream_cache.backend_name == 'r2' and demand_driven()
+                and (verify_audio or preferred == 'aac-v1')
+                and (not stream_cache_meta or cached_variant(stream_cache_meta) == 'opus-v1')):
+            # The default R2 lookup can deliberately exclude Opus. Check its
+            # exact key before spending a fresh provider request.
+            opus = stream_cache_meta or stream_cache.head_variant(video_id, 'opus-v1')
+            if (opus and cached_variant(opus) == 'opus-v1' and current_audio_index(opus)
+                    and cached_resource_version(opus)
+                    and not _duration_mismatch(expected_duration, cached_audio_duration(opus))):
+                if not verify_audio and request.query_params.get('accept_opus') == '1':
+                    stream_cache_meta = opus
+                elif int(opus['content_length']) <= MAX_AUDIO_BYTES:
+                    if mse:
+                        return Response(status_code=204, headers={'X-Neatie-Cached-Audio': '1'})
+                    try:
+                        item = verified_audio.from_cached_opus(video_id, stream_cache, opus,
+                                                               background=background)
+                    except VerifiedAudioBusy as exc:
+                        raise _preparation_busy() from exc
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        raise HTTPException(502, detail={'code': 'cached_conversion_failed'}) from exc
+                    return _verified_audio_response(server, video_id, request, session,
+                                                    selected, expected_duration, ready=item)
         if verify_audio and stream_cache_meta and not (
                 cached_variant(stream_cache_meta) == 'aac-v1' and current_audio_index(stream_cache_meta)):
             if variant or selected:
@@ -1158,7 +1184,7 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
             if actual_variant != variant:
                 raise PlaybackSourceExpired('Cached playback representation changed')
         if mse and stream_cache_meta:
-            return Response(status_code=204)
+            return Response(status_code=204, headers={'X-Neatie-Cached-Audio': '1'})
         if stream_cache_meta:
             # Initial browser selection already reaches this owner within the
             # Play gesture. Hand off the verified immutable object here rather
@@ -1302,7 +1328,8 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
                 f"range={range_header or 'full'}"
             )
 
-        background = request.query_params.get('background', '').lower() in {'1', 'true', 'yes'}
+        if getattr(request, 'scope', {}).get('neatie_cache_only') or request.query_params.get('cache_only') == '1':
+            raise _preparation_busy()
         if use_hls:
             playlist = stream_hls.start(server, video_id, session, background,
                                         expected_duration, _duration_mismatch, inline=mse)
@@ -1737,11 +1764,16 @@ def _playback_stream(server: Any, track_key: str, request: Request):
                         if trace is not None:
                             trace['nextTrackDuringCooldown'] = True
                         return proxy_stream(server, source['source_id'], request)
+                    if re.fullmatch(r'next-\d+-\d+', session):
+                        # The provider pause applies only to acquisition. A saved
+                        # recording can still be staged without a provider call.
+                        request.scope['neatie_cache_only'] = True
+                        return proxy_stream(server, source['source_id'], request)
                 failures.append("youtube_temporarily_blocked")
                 continue
             return proxy_stream(server, source["source_id"], request)
         except HTTPException as exc:
-            if request.query_params.get('hls') and exc.status_code in {403, 410, 422, 429}:
+            if exc.status_code == 429 or (request.query_params.get('hls') and exc.status_code in {403, 410, 422}):
                 # Preserve explicit restrictions so the browser does not retry AAC.
                 raise
             if (request.query_params.get('cache_version')

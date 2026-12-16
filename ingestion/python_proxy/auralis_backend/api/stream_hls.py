@@ -21,6 +21,10 @@ from .acquisition_budget import acquisition, allow_background_lookup, shared_adm
 PART = re.compile(r'hls-([a-f0-9]{32})-(index\.m3u8|[0-9]{1,5}\.(?:ts|aac))')
 _HEADERS = {'Cache-Control': 'private, no-store', 'X-Auralis-Stream-Cache': 'hls'}
 _sessions = OrderedDict()
+# Native media may open the same URL twice. Never carry a provider denial
+# across playback sessions or from speculative queue work into a real play.
+_rejected_opens = OrderedDict()
+_DUPLICATE_SECONDS = 3.0
 _window = SegmentWindow()
 _lock = threading.Lock()
 # Serialize duplicate opens without holding the session registry during I/O.
@@ -175,6 +179,28 @@ class Session:
             return data
 
 
+def _remember_denial(key, background, status):
+    if background or not key[1]:
+        return
+    with _lock:
+        _rejected_opens[key] = (time.monotonic() + _DUPLICATE_SECONDS, status)
+        _rejected_opens.move_to_end(key)
+        while len(_rejected_opens) > 128:
+            _rejected_opens.popitem(last=False)
+
+
+def _denial(status):
+    trace = sources.playback_trace_context.get()
+    if trace is not None:
+        if status == 429:
+            trace['providerHttpStatus'] = 429
+            trace.setdefault('rateLimitStage', 'hls_open')
+        else:
+            trace['verificationRequired'] = True
+    code = 'provider_rate_limited' if status == 429 else 'provider_restricted'
+    return HTTPException(status, detail={'code': code}, headers={'Cache-Control': 'no-store'})
+
+
 def start(server, video_id, session, background, expected, mismatch, *, inline=False):
     key = (video_id, session)
     with _slots[hash(video_id) % len(_slots)]:
@@ -196,6 +222,12 @@ def start(server, video_id, session, background, expected, mismatch, *, inline=F
                             and not mismatch(expected, sum(other.durations))):
                         _sessions.move_to_end(other_key)
                         return _response(other, inline)
+            rejected = _rejected_opens.get(key)
+            if session and not background and rejected and rejected[0] > time.monotonic():
+                trace = sources.playback_trace_context.get()
+                if trace is not None:
+                    trace['duplicateOpen'] = True
+                raise _denial(rejected[1]) from None
         if background and allow_background_lookup(False) is False:
             raise HTTPException(503, detail={'code': 'preparation_busy'})
         try:
@@ -209,17 +241,20 @@ def start(server, video_id, session, background, expected, mismatch, *, inline=F
             raise
         except Exception as exc:
             flags = getattr(exc, '_auralis_extractor_flags', ())
-            status = getattr(getattr(exc, 'response', None), 'status_code', None)
+            status = sources.provider_status(exc)
+            if status == 429:
+                _remember_denial(key, background, 429)
+                raise _denial(429) from None
             failure = sources.classify_stream_failure(exc)
             reason = str(exc).casefold()
             verification = 'not a bot' in reason
-            if (verification or 'sign_in_required' in flags or status == 429
+            if (verification or 'sign_in_required' in flags
                     or 'sign in to confirm' in reason):
                 if not demand_driven() and 'confirm your age' not in str(exc).lower():
                     shared_admission(challenge=True)
-                trace = sources.playback_trace_context.get()
-                if trace is not None and verification:
-                    trace['verificationRequired'] = True
+                if verification:
+                    _remember_denial(key, background, 403)
+                    raise _denial(403) from None
                 raise HTTPException(403, detail={'code': 'provider_restricted'}) from None
             if failure['code'] in ('video_unavailable', 'preparation_busy'):
                 raise HTTPException(failure['status_code'], detail={'code': failure['code']}) from None
@@ -257,8 +292,11 @@ def serve(server, token, name):
     except HTTPException:
         raise
     except Exception as exc:
-        if getattr(getattr(exc, 'response', None), 'status_code', None) == 429:
+        if sources.provider_status(exc) == 429:
             shared_admission(challenge=True)
+            observe('rate_limit')
+            raise HTTPException(429, detail={'code': 'provider_rate_limited'},
+                                headers={'Cache-Control': 'no-store'}) from None
         # Existing listeners can still retry, but a fresh play must resolve again.
         with _lock:
             item.shareable = False

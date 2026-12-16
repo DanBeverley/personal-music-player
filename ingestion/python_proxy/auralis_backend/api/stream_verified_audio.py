@@ -140,7 +140,7 @@ class VerifiedAudioCache:
         except RuntimeError:  # The process is shutting down.
             self.publish_slot.release()
 
-    def prepare(self, key, source, recover, *, background=False, allow_takeover=True):
+    def prepare(self, key, source, recover, *, background=False, allow_takeover=True, expected_seconds=0):
         with self.lock:
             self._prune()
             if key in self.ready:
@@ -161,7 +161,8 @@ class VerifiedAudioCache:
                         or not can_retry_background_failure(
                             classify_stream_failure(exc)['code'], stream_failure_diagnostics(exc))):
                     raise
-                return self.prepare(key, source, recover, allow_takeover=False)
+                return self.prepare(key, source, recover, allow_takeover=False,
+                                    expected_seconds=expected_seconds)
         reserved = background and self.background_slot.acquire(blocking=False)
         try:
             if background and not reserved:
@@ -175,6 +176,9 @@ class VerifiedAudioCache:
                     # No response has opened this file. Discard the partial
                     # transfer before trying the renewed lease from byte zero.
                     item = self._prepare(lambda: recover(exc))
+                if expected_seconds and abs(item.duration - expected_seconds) > 2:
+                    item.path.unlink(missing_ok=True)
+                    raise ValueError('Converted recording duration mismatch')
                 with self.lock:
                     self._prune(reserve=item.size)
                     self.ready[key] = item
@@ -193,6 +197,37 @@ class VerifiedAudioCache:
             with self.lock:
                 if self.pending.get(key, (None,))[0] is pending:
                     self.pending.pop(key)
+
+    def from_cached_opus(self, key, cache, head, *, background=False):
+        """Convert only a pinned local object, sharing the normal verification limits."""
+        def encode():
+            expected = int(head['content_length'])
+            with tempfile.TemporaryDirectory(dir=self._directory()) as tmp:
+                source = Path(tmp) / 'recording.webm'
+                target = Path(tmp) / 'recording.m4a'
+                with source.open('wb') as output:
+                    for chunk in cache.iter_object(key, expected=head):
+                        if output.tell() + len(chunk) > expected:
+                            raise ValueError('Oversized cached recording')
+                        output.write(chunk)
+                    if output.tell() != expected:
+                        raise ValueError('Incomplete cached recording')
+                subprocess.run([
+                    'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-threads', '1',
+                    '-protocol_whitelist', 'file', '-f', 'matroska', '-i', str(source),
+                    '-map', '0:a:0', '-vn', '-c:a', 'aac', '-threads', '1',
+                    '-aac_coder', 'fast', '-b:a', '128k', '-fs', str(MAX_AUDIO_BYTES), str(target),
+                ], check=True, capture_output=True, timeout=VERIFY_SECONDS)
+                if target.stat().st_size >= MAX_AUDIO_BYTES:
+                    raise ValueError('Converted recording exceeds replay limit')
+                with target.open('rb') as audio:
+                    yield from iter(lambda: audio.read(65536), b'')
+
+        def expired(exc):
+            raise exc
+
+        return self.prepare(key, encode, expired, background=background,
+                            expected_seconds=float(head.get('metadata', {}).get('duration') or 0))
 
     def _directory(self):
         with self.lock:

@@ -15,7 +15,7 @@
     const q = url.searchParams;
     if (!url.pathname.startsWith('/playback/stream/') ||
         url.pathname.includes('/window/') || !q.has('playback_session') ||
-        ['cache_version', 'stream_version', 'cache_variant', 'retry_source'].some(k => q.has(k))) {
+        ['cache_version', 'stream_version', 'cache_variant', 'retry_source', 'cache_only'].some(k => q.has(k))) {
       return false;
     }
     const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
@@ -27,7 +27,19 @@
     }
     if (!window.Hls?.isSupported()) return false;
 
+    // Advertise native WebM support only for clients that can decode it.
+    if (audio.canPlayType('audio/webm; codecs="opus"')) {
+      q.set('accept_opus', '1');
+      source = url.href;
+    }
+    let cached = false;
     const player = new Hls({
+      xhrSetup(xhr) {
+        xhr.addEventListener('readystatechange', () => {
+          if (xhr.readyState === 2 && xhr.status === 204 &&
+              xhr.getResponseHeader('X-Neatie-Cached-Audio') === '1') cached = true;
+        });
+      },
       enableWorker: false,
       preferManagedMediaSource: false,
       maxBufferLength: 16,
@@ -60,6 +72,12 @@
       const position = audio.currentTime;
       state.player = null;
       player.destroy();
+      if (cached) {
+        // A cache handoff must never re-enter acquisition after eviction.
+        const saved = new URL(source, document.baseURI);
+        saved.searchParams.set('cache_only', '1');
+        source = saved.href;
+      }
       audio.src = source;
       changed(audio.src);
       if (position > 0) {

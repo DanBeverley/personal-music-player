@@ -584,6 +584,7 @@ class BrowserAudio extends PlaybackPort {
           if (rejected &&
               const {
                 'source_blocked',
+                'provider_rate_limited',
                 'provider_restricted',
                 'provider_verification',
                 'video_unavailable',
@@ -1191,7 +1192,7 @@ class BrowserAudio extends PlaybackPort {
 
   @override
   Future<void> stage(Uri uri, Map<String, dynamic> track,
-      {String? mimeType, bool requireRunway = false}) {
+      {String? mimeType, bool requireRunway = false}) async {
     cancelStaged();
     final trace = web.window.crypto.randomUUID().replaceAll('-', '');
     if (uri.path.startsWith('/playback/stream/') &&
@@ -1225,7 +1226,6 @@ class BrowserAudio extends PlaybackPort {
               'candidateMetadataMs': candidate.metadataMs,
               'candidateElapsedMs': candidate.watch.elapsedMilliseconds});
         ready.completeError(failure);
-        if (identical(_staged, candidate)) cancelStaged();
       }
     }
 
@@ -1271,7 +1271,23 @@ class BrowserAudio extends PlaybackPort {
     record('stage-start', {'candidateTraceId': trace,
       'requestedTrack': extractTrackId(track),
       'candidateMediaType': candidate.declaredMediaType});
-    return ready.future;
+    try {
+      await ready.future;
+    } on PlaybackStartException catch (error) {
+      // Retry a failed saved-file handoff once. Never revive a cancelled
+      // selection or turn this into another provider request.
+      final saved = Uri.tryParse(audio.src);
+      if (error.cause != 'stage-media-error' ||
+          !identical(_staged, candidate) ||
+          uri.queryParameters['cache_only'] == '1' ||
+          saved == null || !saved.hasAuthority || saved.origin != Uri.base.origin ||
+          saved.path != uri.path || saved.queryParameters['cache_only'] != '1') {
+        if (identical(_staged, candidate)) cancelStaged();
+        rethrow;
+      }
+      record('stage-cache-retry');
+      return stage(saved, track, mimeType: mimeType, requireRunway: requireRunway);
+    }
   }
 
   @override

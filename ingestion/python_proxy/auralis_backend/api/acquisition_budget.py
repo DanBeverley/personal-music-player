@@ -110,7 +110,7 @@ def acquisition(*, foreground):
     try:
         yield
     except Exception as exc:
-        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        status = getattr(getattr(exc, 'response', None), 'status_code', None) or getattr(exc, 'status', None)
         if status == 429 or 'not a bot' in str(exc).casefold():
             shared_admission(challenge=True)
             observe('rate_limit' if status == 429 else 'verification')

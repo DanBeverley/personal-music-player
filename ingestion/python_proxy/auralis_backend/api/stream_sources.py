@@ -408,6 +408,21 @@ def _clear_stream_failure(server: Any, video_id: str) -> None:
         server.stream_failure_cache.pop(video_id, None)
 
 
+class ProviderRateLimit(RuntimeError):
+    """Preserve a 429 even if the extractor subsequently wraps its HTTP error."""
+    def __init__(self, stage, response):
+        super().__init__('provider_rate_limited')
+        self.stage = stage
+        self.response = response
+        self.status = 429
+
+
+def provider_status(exc):
+    response = getattr(exc, 'response', None)
+    return (getattr(response, 'status_code', None) or getattr(response, 'status', None)
+            or getattr(exc, 'status', None))
+
+
 class _QuietYtDlpLogger:
     """Keep fixed failure categories, never provider messages or credentials."""
 
@@ -416,6 +431,7 @@ class _QuietYtDlpLogger:
         self.request_headers_ms = {}
         self.request_body_ms = {}
         self.request_counts = {}
+        self.rate_limit = None
         self.stages_ms = {}
 
     def debug(self, message: str) -> None:
@@ -528,7 +544,7 @@ def stream_failure_diagnostics(exc: Exception) -> dict:
     errno = getattr(exc, "errno", None)
     if isinstance(errno, int):
         diagnostics["errno"] = errno
-    status = getattr(getattr(exc, "response", None), "status_code", None)
+    status = provider_status(exc)
     if isinstance(status, int) and 400 <= status <= 599:
         diagnostics["http_status"] = status
     flags = getattr(exc, '_auralis_extractor_flags', None)
@@ -675,12 +691,27 @@ def _new_ytdlp(options, cookie_path, fast, refresh_bootstrap):
                     stage = ('token' if path == '/get_pot' else
                              'player' if path.endswith('/player') else
                              'watch' if path == '/watch' else
-                             'player_script' if path.endswith('.js') else 'other')
+                             'player_script' if path.endswith('.js') else
+                             'playlist' if 'm3u8' in path or 'manifest/' in path else 'other')
+                    if isinstance(logger, _QuietYtDlpLogger) and logger.rate_limit is not None:
+                        raise logger.rate_limit
                     started = time.perf_counter()
                     if path == '/get_pot':
                         request.extensions['timeout'] = 8
                     try:
-                        response = original_open(request)
+                        try:
+                            response = original_open(request)
+                        except Exception as exc:
+                            if (demand_driven() and provider_status(exc) == 429
+                                    and isinstance(logger, _QuietYtDlpLogger)):
+                                # One logger per play, even with pooled extractors.
+                                # Stop alternate requests in this attempt only.
+                                logger.rate_limit = ProviderRateLimit(stage, getattr(exc, 'response', None))
+                                trace = playback_trace_context.get()
+                                if trace is not None:
+                                    trace.update(rateLimitStage=stage, providerHttpStatus=429)
+                                raise logger.rate_limit from exc
+                            raise
                         read = response.read
                         def timed_read(*args, **kwargs):
                             reading = time.perf_counter()
@@ -754,7 +785,11 @@ def _ytdlp_extractor(options: dict):
             from ..memory_runtime import memory_operation
             ydl._neatie_resolution_id = (trace or {}).get('resolutionId')
             with memory_operation('extractor', correlation=ydl._neatie_resolution_id):
-                yield ydl
+                try:
+                    yield ydl
+                finally:
+                    if isinstance(logger, _QuietYtDlpLogger) and logger.rate_limit is not None:
+                        raise logger.rate_limit
             if 'cookies_invalid' in getattr(logger, 'flags', set()):
                 reject_cookie_session(cookie_fingerprint)
     except Exception as exc:
@@ -1126,6 +1161,9 @@ def classify_stream_failure(exc: Exception):
     lowered = message.lower()
     response = getattr(exc, "response", None)
     status_code = getattr(response, "status_code", None)
+    if provider_status(exc) == 429:
+        return {'code': 'provider_rate_limited', 'status_code': 429,
+                'message': 'Audio provider rate limit reached'}
     if _is_private_video_error(exc) or any(phrase in lowered for phrase in (
         "video unavailable", "this video is not available", "this video is unavailable",
     )):
@@ -1402,7 +1440,7 @@ def _get_primary_stream_info(server: Any, video_id: str, *, allow_takeover=True)
                 previous_error = exc
                 if demand_driven() and (str(exc) == 'audio_resolver_busy'
                         or 'not a bot' in str(exc).casefold()
-                        or getattr(getattr(exc, 'response', None), 'status_code', None) == 429):
+                        or provider_status(exc) == 429):
                     raise
                 facts = stream_failure_diagnostics(exc)
                 outcome.update(failureStage=facts['stage'], exceptionType=facts['exception_type'])
@@ -1558,7 +1596,9 @@ def _get_primary_stream_info(server: Any, video_id: str, *, allow_takeover=True)
             payload, expires_at = persisted
             try:
                 payload = measured('validation', validate_stream_info, server, video_id, payload)
-            except Exception:
+            except Exception as exc:
+                if provider_status(exc) == 429:
+                    raise
                 if request_trace is not None:
                     request_trace['resolutionOrigin'] = 'persisted_refresh'
                 _delete_persisted_stream_info(server, video_id)

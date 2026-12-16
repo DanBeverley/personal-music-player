@@ -3203,6 +3203,20 @@ void main() {
     api.forgetPreparedMedia(first['id'] as String);
     expect(api.preparedMedia(first['id'] as String), isNull);
   });
+  test('rate limits are distinct from verification and never auto-replay', () async {
+    final audio = FakeAudio()
+      ..startFailure =
+          const PlaybackStartException(PlaybackStartFailure.failed, 'network');
+    final player = WebPlayer(FakeApi(), audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.start(first);
+    audio.sourceFailureCode = 'provider_rate_limited';
+    audio.changes.add('source-failure');
+    expect(player.error, contains('limiting new plays'));
+    expect(player.phase, PlaybackPhase.failed);
+    expect(player.diagnostics['playRequested'], isFalse);
+  });
+
   test('verification does not promise a recovery time or replay automatically', () async {
     final audio = FakeAudio()
       ..startFailure =

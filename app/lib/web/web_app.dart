@@ -33,7 +33,7 @@ import 'playback_diagnostics.dart';
 import 'ui_performance.dart';
 import 'artwork_image.dart';
 
-const webBuild = '2026-12-16-on-demand-rc';
+const webBuild = '2026-12-16-reliability24';
 
 PreparationPolicy _browserPreparationPolicy() {
   final connection = web.window.navigator.getProperty<JSObject?>('connection'.toJS);

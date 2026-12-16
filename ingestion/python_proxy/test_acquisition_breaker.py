@@ -166,3 +166,32 @@ def test_verification_without_login_flag_is_terminal(monkeypatch):
         assert trace['verificationRequired']
     finally:
         stream_sources.playback_trace_context.reset(token)
+
+
+def test_verification_deduplicated_only_within_one_foreground_play(monkeypatch):
+    clock = SimpleNamespace(now=1000)
+    monkeypatch.setattr(stream_hls, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(stream_hls, '_rejected_opens', stream_hls.OrderedDict())
+    monkeypatch.setattr(stream_hls, 'allow_background_lookup', lambda *_: True)
+    calls = []
+
+    def challenge(server, key, background):
+        calls.append((key, background))
+        raise ValueError('Please confirm you are not a bot')
+
+    monkeypatch.setattr(stream_hls, '_load', challenge)
+    def attempt(key='recording1', session='tap1', background=False):
+        with pytest.raises(HTTPException) as denied:
+            stream_hls.start(None, key, session, background, 0, lambda *_: False)
+        assert denied.value.status_code == 403
+
+    attempt(background=True)
+    attempt()
+    attempt()
+    assert len(calls) == 2
+    attempt(session='tap2')
+    attempt(key='recording2')
+    assert len(calls) == 4
+    clock.now += 4
+    attempt()
+    assert len(calls) == 5

@@ -2760,6 +2760,7 @@ class WebPlayer extends ChangeNotifier {
     }
     final providerDenied = const {
       'provider_verification',
+      'provider_rate_limited',
       'provider_restricted',
       'source_blocked',
       'video_unavailable',
@@ -2798,6 +2799,8 @@ class WebPlayer extends ChangeNotifier {
       error = switch (audio.sourceFailureCode) {
         'provider_verification' =>
           'YouTube requested verification for this play. You can still play saved audio.',
+        'provider_rate_limited' =>
+          'YouTube is limiting new plays. Saved songs are still available.',
         'provider_restricted' =>
           'YouTube restricted access to this recording.',
         'source_blocked' =>

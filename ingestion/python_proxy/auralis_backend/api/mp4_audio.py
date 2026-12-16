@@ -501,3 +501,82 @@ def rechunk_aac(path: str) -> bool:
     finally:
         if created:
             target.unlink(missing_ok=True)
+
+
+def _replay_description(moov):
+    for step in (b'trak', b'mdia', b'minf', b'stbl', b'stsd'):
+        moov, = [body for kind, body in _atoms(moov) if kind == step]
+    return moov
+
+
+def check_replay_header(prefix):
+    # A successful FFmpeg decode alone does not guarantee a browser can
+    # initialize the AAC decoder. Require the actual AudioSpecificConfig.
+    boxes = _atoms(prefix)
+    for kind, body in boxes:
+        if kind == b'moov':
+            return _audio_specific_config(_replay_description(body))
+    raise ValueError('Missing replay header')
+
+
+def _legacy_movie(movie):
+    """Repair only the known single-track FFmpeg empty AAC-LC descriptor."""
+    desc = _replay_description(movie)
+    (kind, entry), = _atoms(desc[8:])
+    if kind != b'mp4a' or len(entry) < 28:
+        raise ValueError('Unexpected replay codec')
+    channels = int.from_bytes(entry[16:18], 'big')
+    rate = int.from_bytes(entry[24:26], 'big')
+    if channels != 2 or rate not in (44100, 48000):
+        raise ValueError('Unsupported legacy AAC layout')
+    config = b'\x12\x10' if rate == 44100 else b'\x11\x90'
+
+    def patch(data):
+        out = []
+        for tag, value in _atoms(data):
+            if tag in _CONTAINERS:
+                value = patch(value)
+            elif tag == b'stsd':
+                value = value[:8] + patch(value[8:])
+            elif tag == b'mp4a':
+                value = value[:28] + patch(value[28:])
+            elif tag == b'esds':
+                # Match the old FFmpeg header exactly except for bitrate fields.
+                prefix = bytes.fromhex('00000000 038080801b 000100 048080800d 4015000000')
+                if (len(value) != 36 or not value.startswith(prefix)
+                        or value[30:] != bytes.fromhex('068080800102')):
+                    raise ValueError('Unknown legacy AAC descriptor')
+                value = (value[:8] + bytes([value[8]+7]) + value[9:16] +
+                         bytes([value[16]+7]) + value[17:30] +
+                         bytes.fromhex('0580808002') + config + value[30:])
+            out.append(_box(tag, value))
+        return b''.join(out)
+
+    return patch(movie)
+
+
+def restore_fragmented_replay(data, directory, duration):
+    """Use a private session file. Never change the original replay or its TTL."""
+    import tempfile
+    from .stream_cache import validate_capture_file
+
+    boxes = _atoms(data)
+    ftyp, brand = next(boxes)
+    tag, movie = next(boxes, (None, None))
+    if ftyp != b'ftyp' or tag != b'moov' or b'mvex' not in movie:
+        raise ValueError('Unexpected replay layout')
+    try:
+        _audio_specific_config(_replay_description(movie))
+    except ValueError:
+        # Captures use relative moof offsets. Only the movie header grows.
+        start = len(brand) + 8
+        data = data[:start] + _box(tag, _legacy_movie(movie)) + data[start+8+len(movie):]
+        check_replay_header(data)
+    with tempfile.NamedTemporaryFile(dir=directory, suffix='.mp4', delete=False) as raw:
+        path = Path(raw.name)
+    try:
+        path.write_bytes(data)
+        flat = Path(validate_capture_file(str(path), duration, 'audio/mp4'))
+        return flat, flat.stat().st_size, duration
+    finally:
+        path.unlink(missing_ok=True)

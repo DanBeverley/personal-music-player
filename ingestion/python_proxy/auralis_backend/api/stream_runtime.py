@@ -1149,8 +1149,24 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
                     if mse:
                         return Response(status_code=204, headers={'X-Neatie-Cached-Audio': '1'})
                     try:
-                        item = verified_audio.from_cached_opus(video_id, stream_cache, opus,
-                                                               background=background)
+                        if (_native_hls(request) and not background and not retry
+                                and (not range_header or range_header.lower().startswith('bytes=0-'))):
+                            def convert(first):
+                                return verified_audio.from_cached_opus(video_id, stream_cache, opus,
+                                                                        first=first)
+                            item = _delivery_stage('savedAudioStartupMs',
+                                lambda: stream_hybrid.prepare(video_id, convert))
+                        else:
+                            item = verified_audio.from_cached_opus(video_id, stream_cache, opus,
+                                                                   background=background)
+                    except stream_longform.IndexedAudio as indexed:
+                        response = stream_longform.start_mix(indexed.mix)
+                        _remember_selected_stream(server, video_id, session,
+                            {'hybrid_location': response.headers['location']},
+                            time.time() + indexed.mix.duration + 1200)
+                        if trace is not None:
+                            trace.update(cacheTier='saved_opus_hls')
+                        return response
                     except VerifiedAudioBusy as exc:
                         raise _preparation_busy() from exc
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:

@@ -35,6 +35,7 @@ class Mix:
     duration: float
     read_local: Callable | None = None
     capture_session: str = ""
+    read_ts: Callable | None = None
     renewal: Lock = field(default_factory=Lock)
     expires: float = field(default_factory=lambda: time.monotonic() + 86400)
 
@@ -86,6 +87,8 @@ def parse_mix(video_id, info, data, total):
 def start_mix(mix):
     token = uuid.uuid4().hex
     with _lock:
+        for old in [k for k, v in _sessions.items() if v.expires <= time.monotonic()]:
+            _sessions.pop(old)
         _sessions[token] = mix
         while len(_sessions) > 48:
             _sessions.popitem(last=False)
@@ -173,9 +176,12 @@ def serve_part(server, token, name, request):
     if index >= len(mix.parts):
         raise HTTPException(404)
     try:
-        fragment = _fragment(server, mix, *mix.parts[index][:2])
-        data = _transport_stream(mix, fragment)
-        if mix.capture_session:
+        if mix.read_ts:
+            data = mix.read_ts(index)
+        else:
+            fragment = _fragment(server, mix, *mix.parts[index][:2])
+            data = _transport_stream(mix, fragment)
+        if mix.capture_session and not mix.read_ts:
             from .continuity import store
             if store:
                 offset = mix.parts[index][0]

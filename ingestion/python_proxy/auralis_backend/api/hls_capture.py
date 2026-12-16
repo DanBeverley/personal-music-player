@@ -11,6 +11,8 @@ import time
 from uuid import uuid4
 
 from . import continuity
+from .mp4_audio import check_replay_header
+from .stream_cache import normalize_source_file
 from .stream_longform import parse_mix
 from .stream_verified_audio import MAX_AUDIO_BYTES, VerifiedAudio, verified_audio
 
@@ -26,11 +28,13 @@ def _verify(src, dest, duration):
     # Stream copy only. A separate decode pass verifies the actual stored bytes.
     subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(src),
                     '-map', '0:a:0', '-c:a', 'copy', '-bsf:a', 'aac_adtstoasc',
-                    '-movflags', '+dash+global_sidx+skip_trailer+default_base_moof',
+                    '-movflags', '+dash+global_sidx+skip_trailer+default_base_moof+delay_moov',
                     '-frag_duration', '5000000', str(dest)],
                    timeout=90, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     with dest.open('rb') as file:
-        mix = parse_mix('', {}, file.read(262144), dest.stat().st_size)
+        prefix = file.read(262144)
+        check_replay_header(prefix)
+        mix = parse_mix('', {}, prefix, dest.stat().st_size)
     if abs(mix.duration - duration) > 0.5:
         raise ValueError('incomplete remux')
     result = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(dest),
@@ -54,11 +58,16 @@ def _publish(video, src, duration):
                     while block := f.read(1 << 20):
                         continuity.store.append(video, dest.name, size, f.tell()-len(block), block)
             return
-        item = VerifiedAudio(dest, size, seconds, time.monotonic()+1200)
+        # Short replays are served as files. Keep the indexed fragments only
+        # for long mixes, which are delivered as native HLS.
+        flat = Path(normalize_source_file(str(dest), 'audio/mp4'))
+        dest.unlink(missing_ok=True)
+        dest = flat
+        item = VerifiedAudio(dest, dest.stat().st_size, seconds, time.monotonic()+1200)
         with verified_audio.lock:
             if video in verified_audio.ready or video in verified_audio.pending:
                 return
-            verified_audio._prune(reserve=size)
+            verified_audio._prune(reserve=item.size)
             verified_audio.ready[video] = item
             dest = None
         if verified_audio.disk:

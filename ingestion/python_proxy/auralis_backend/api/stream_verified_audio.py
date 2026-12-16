@@ -198,7 +198,7 @@ class VerifiedAudioCache:
                 if self.pending.get(key, (None,))[0] is pending:
                     self.pending.pop(key)
 
-    def from_cached_opus(self, key, cache, head, *, background=False):
+    def from_cached_opus(self, key, cache, head, *, background=False, first=None):
         """Convert only a pinned local object, sharing the normal verification limits."""
         def encode():
             expected = int(head['content_length'])
@@ -212,12 +212,24 @@ class VerifiedAudioCache:
                         output.write(chunk)
                     if output.tell() != expected:
                         raise ValueError('Incomplete cached recording')
-                subprocess.run([
+                command = [
                     'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-threads', '1',
                     '-protocol_whitelist', 'file', '-f', 'matroska', '-i', str(source),
                     '-map', '0:a:0', '-vn', '-c:a', 'aac', '-threads', '1',
-                    '-aac_coder', 'fast', '-b:a', '128k', '-fs', str(MAX_AUDIO_BYTES), str(target),
-                ], check=True, capture_output=True, timeout=VERIFY_SECONDS)
+                    '-aac_coder', 'fast', '-b:a', '128k', '-fs', str(MAX_AUDIO_BYTES)]
+                if first is not None:
+                    from .stream_segments import Conversion, MAX_SECONDS
+                    result = subprocess.run([
+                        'ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
+                        '-f', 'matroska', '-show_entries', 'format=duration',
+                        '-of', 'json', str(source)], capture_output=True, timeout=5, check=True)
+                    duration = float(json.loads(result.stdout)['format'].get('duration') or 0)
+                    if 10 <= duration <= MAX_SECONDS and abs(duration - expected_seconds) <= 2:
+                        conversion = Conversion(self._directory(), duration, VERIFY_SECONDS)
+                        yield from conversion.encode(command, key, first)
+                        return
+                subprocess.run([*command, str(target)], check=True, capture_output=True,
+                               timeout=VERIFY_SECONDS)
                 if target.stat().st_size >= MAX_AUDIO_BYTES:
                     raise ValueError('Converted recording exceeds replay limit')
                 with target.open('rb') as audio:
@@ -226,8 +238,12 @@ class VerifiedAudioCache:
         def expired(exc):
             raise exc
 
-        return self.prepare(key, encode, expired, background=background,
-                            expected_seconds=float(head.get('metadata', {}).get('duration') or 0))
+        expected_seconds = float(head.get('metadata', {}).get('duration') or 0)
+        item = self.prepare(key, encode, expired, background=background,
+                            expected_seconds=expected_seconds)
+        if self.disk and not background:
+            self.persist_replay(None, key, item, explicit_retry=True)
+        return item
 
     def _directory(self):
         with self.lock:

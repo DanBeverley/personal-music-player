@@ -1,9 +1,11 @@
 """Bounded single-writer cache for repeat plays of already verified AAC."""
 from .acquisition_metrics import observe
+from .mp4_audio import restore_fragmented_replay
 import hashlib
 import os
 import shutil
 import struct
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -70,6 +72,13 @@ class ReplayStore:
             data = source.read(self.max_item + 1)
         if not 0 < len(data) <= self.max_item or hashlib.sha256(data).digest() != digest:
             return None
+        # Legacy HLS captures used fragmented MP4 even on file-only clients.
+        if data[4:12] == b'ftypiso5':
+            try:
+                return restore_fragmented_replay(data, directory, duration)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                observe('invalid_replay')
+                return None
         with tempfile.NamedTemporaryFile(dir=directory, suffix='.m4a', delete=False) as audio:
             try:
                 audio.write(data)

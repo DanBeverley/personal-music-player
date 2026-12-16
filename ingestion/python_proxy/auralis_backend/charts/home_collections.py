@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import html
 import re
+import sqlite3
 from threading import Lock, Thread
 import time
 
@@ -11,6 +12,7 @@ from ..discovery.enrichment import MaterializedCandidateSupply
 from ..discovery.schema import TasteProfile
 from ..discovery.source_registry import _duration, _youtube_api_get, verify_materialized_supply
 from ..discovery.structured_providers import LISTENBRAINZ_BASE_URL, ListenBrainzClient
+from ..recommend.turso_store import sqlite_temporarily_unavailable
 
 
 MARKETS = {
@@ -27,6 +29,7 @@ _BATCH_SIZE = 20
 _REFRESH_SECONDS = 6 * 60 * 60
 _RETRY_SECONDS = 10 * 60
 _STALE_SECONDS = 3 * 24 * 60 * 60
+_LAST_GOOD_SECONDS = 14 * 24 * 60 * 60
 _MIN_TRACKS = 4
 _YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 
@@ -174,8 +177,8 @@ class HomeChartCollections:
             if state.get("next_at", 0) <= now:
                 due.append((market, key))
             card = state.get("card")
-            if card and card["published_at"] + _STALE_SECONDS > now:
-                cards.append(card)
+            if card and card["published_at"] + _LAST_GOOD_SECONDS > now:
+                cards.append({**card, "stale": card["published_at"] + _STALE_SECONDS <= now})
             elif market in legacy_markets and key in _PROVIDERS:
                 previous = self._legacy_card(market, key, now)
                 if previous:
@@ -193,11 +196,12 @@ class HomeChartCollections:
 
     def _legacy_card(self, country, key, now):
         snapshot = self._repository.latest(country, f"home:{key}")
-        if not snapshot or snapshot["generated_at"] + _STALE_SECONDS <= now:
+        if not snapshot or snapshot["generated_at"] + _LAST_GOOD_SECONDS <= now:
             return None
         meta = snapshot["provider_status"].get(key, {})
-        return self._card(country, key, meta.get("edition"), meta.get("source_count"),
+        card = self._card(country, key, meta.get("edition"), meta.get("source_count"),
                           snapshot["entries"], snapshot["generated_at"])
+        return {**card, "stale": snapshot["generated_at"] + _STALE_SECONDS <= now}
 
     @staticmethod
     def _card(country, key, edition, total, tracks, published_at):
@@ -228,7 +232,8 @@ class HomeChartCollections:
                 more = self._advance(*target)
             except Exception as exc:
                 print(f"[EBB:home-charts] country={target[0]} source={target[1]} "
-                      f"error={type(exc).__name__}", flush=True)
+                      f"error={type(exc).__name__} database_code={getattr(exc, 'sqlite_errorname', '')}",
+                      flush=True)
                 with self._lock:
                     self._retry_at[target] = time.time() + _RETRY_SECONDS
             else:
@@ -262,9 +267,6 @@ class HomeChartCollections:
                 "verified": state.get("verified", []) if same_edition else [],
                 "card": card, "next_at": now,
             }
-            if not self._repository.save_home_progress(country, key, revision, state):
-                return False
-            revision += 1
 
         rows = state["rows"]
         working = {track["chart_rank"]: track for track in state.get("verified") or []}
@@ -301,11 +303,22 @@ class HomeChartCollections:
             ))
             else state["refresh_at"] if finished else time.time()
         )
-        if finished:
+        saved = self._save_progress(country, key, revision, state)
+        if saved and finished:
             print(f"[EBB:home-charts] country={country} source={key} "
-                  f"source_tracks={len(rows)} playable={len(entries)}", flush=True)
-        saved = self._repository.save_home_progress(country, key, revision, state)
+                  f"edition={state['edition']} source_tracks={len(rows)} playable={len(entries)} "
+                  f"published={bool(state.get('card') and state['card']['edition'] == state['edition'])}",
+                  flush=True)
         return saved and not finished
+
+    def _save_progress(self, country, key, revision, state):
+        for delay in (1, 3, 0):
+            try:
+                return self._repository.save_home_progress(country, key, revision, state)
+            except sqlite3.OperationalError as error:
+                if not delay or not sqlite_temporarily_unavailable(error):
+                    raise
+                time.sleep(delay)
 
     def _verify(self, country, key, rows):
         if not rows:
@@ -318,7 +331,9 @@ class HomeChartCollections:
             TasteProfile(user_scope_id="charts", profile_key=f"home:{key}:{country}",
                          signal_tier="cold_start"),
             max_new_verifications=_BATCH_SIZE, max_workers=2, time_budget_seconds=26.0,
-            hydrate_artist_artwork=False,
+            # The chart commits verified sources with its progress. A second cache
+            # write for every discovery wave can hold up publishing the whole card.
+            hydrate_artist_artwork=False, persist_sources=False,
         )
         entries = []
         for item in supply.pools.get("popularity", []):

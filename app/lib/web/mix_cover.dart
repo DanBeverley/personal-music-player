@@ -69,7 +69,7 @@ class EditorialMixCover extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ClipRRect(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: NeatieDesign.thumbnailFrame,
         child: ExcludeSemantics(
           child: Image.asset(
             'assets/mix_covers/${design.asset}.webp',

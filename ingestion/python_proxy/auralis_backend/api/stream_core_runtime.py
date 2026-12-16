@@ -32,6 +32,7 @@ from .stream_sources import (
     _ytdlp_opts,
     _mark_failure_stage,
     stream_failure_diagnostics,
+    record_media_response,
     record_resolution_metrics,
     _new_ytdlp,
     _ytdlp_extractor,
@@ -40,12 +41,14 @@ from .stream_sources import (
     is_stream_info_cached,
     classify_stream_failure,
     selected_stream_info,
+    retire_rejected_stream,
     _remember_selected_stream,
     get_stream_info,
     _resolve_stream_info,
     _get_primary_stream_info,
     refresh_stream_info,
     should_refresh_stream_info,
+    supports_open_ended_audio,
     BACKGROUND_EXTRACTION_CAPACITY,
     _direct_extraction_slots,
     _direct_background_slots,
@@ -141,6 +144,8 @@ def cache_prepared_track(server, video_id, *, max_bytes=None):
     if head and current_audio_index(head):
         schedule_cached_audio_repair(server, video_id, head)
         return True
+    if getattr(cache, 'read_only', False) is True:
+        return False
     key = f'cache:{video_id}'
     with server.stream_info_lock:
         pending = server.stream_info_inflight.get(key)
@@ -514,9 +519,12 @@ def open_upstream_stream(
     refreshed = False
     while True:
         headers = dict(current_stream_info.get("headers") or {})
+        if current_stream_info.get('pinned') or current_stream_info.get('compatibility'):
+            headers['Accept-Encoding'] = 'identity'
         if start > 0 or end is not None or current_stream_info.get('pinned') or current_stream_info.get('compatibility'):
             request_end = end
-            if current_stream_info.get('pinned') or current_stream_info.get('compatibility'):
+            if ((current_stream_info.get('pinned') or current_stream_info.get('compatibility'))
+                    and not supports_open_ended_audio(current_stream_info)):
                 request_end = min(end if end is not None else start+1048575, start+1048575)
             headers["range"] = (
                 f"bytes={start}-" if request_end is None else f"bytes={start}-{request_end}"
@@ -527,11 +535,38 @@ def open_upstream_stream(
             stream=True,
             timeout=(8, 90),
         )
+        record_media_response(current_stream_info, response,
+            phase='opening_range' if start == 0 else 'continuation_range',
+            requested_range=headers.get('range', headers.get('Range', '')))
         try:
             response.raise_for_status()
+            continuation = current_stream_info.get('_continuation')
+            if continuation and continuation.fresh is current_stream_info:
+                key = continuation.fingerprint
+                expected = min(request_end if request_end is not None else key[3]-1, key[3]-1)
+                if (response.status_code != 206
+                        or response.headers.get('content-range') != f'bytes {start}-{expected}/{key[3]}'
+                        or response.headers.get('content-type', '').split(';')[0] != key[4]
+                        or (key[6] and response.headers.get('etag') != key[6])):
+                    raise PlaybackSourceExpired('Renewed range changed representation')
             return response, current_stream_info
         except Exception as exc:
             response.close()
+            if current_stream_info.get('pinned') and response.status_code in {401, 403}:
+                continuation = current_stream_info.get('_continuation')
+                if continuation and start > 0 and response.status_code == 403 and not refreshed:
+                    refreshed = True
+                    try:
+                        current_stream_info = continuation.renew(server, video_id, current_stream_info)
+                    except PlaybackSourceExpired:
+                        retire_rejected_stream(server, video_id, current_stream_info)
+                        raise
+                    continue
+                retire_rejected_stream(server, video_id, current_stream_info)
+                trace = playback_trace_context.get()
+                if trace is not None:
+                    trace.update(upstreamDeniedStatus=response.status_code, upstreamDeniedOffset=start)
+                raise PlaybackSourceExpired('Provider rejected this playback resource') from exc
             if current_stream_info.get('pinned') or refreshed or not should_refresh_stream_info(exc):
                 raise
             refreshed = True
@@ -557,10 +592,12 @@ def iter_upstream_stream(
         while True:
             try:
                 if response is None:
-                    response, _ = open_upstream_stream(server, video_id, stream_info, offset, end)
+                    response, stream_info = open_upstream_stream(server, video_id, stream_info, offset, end)
                 match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('content-range', ''))
                 if response.status_code != 206 or not match or int(match[1]) != offset:
                     raise ValueError('Upstream did not honor the byte range')
+                if response.headers.get('content-encoding', 'identity').lower() != 'identity':
+                    raise ValueError('Upstream changed the byte encoding')
                 response_end, length = int(match[2]), int(match[3])
                 if response_end < offset or response_end >= length:
                     raise ValueError('Invalid audio byte range')
@@ -584,7 +621,7 @@ def iter_upstream_stream(
                     raise IOError('Incomplete audio range')
                 if offset > target:
                     return
-            except ValueError:
+            except (ValueError, PlaybackSourceExpired):
                 raise
             except Exception:
                 failures += 1

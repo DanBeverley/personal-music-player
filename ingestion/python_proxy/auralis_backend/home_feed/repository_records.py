@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Any, Iterable
 import hashlib
@@ -16,12 +17,28 @@ from .contracts import (
 from .bundles import is_complete_feed_bundle_payload
 from .artifact_storage import ensure_previous_feed_schema, read_payload, store_payload
 from ..discovery.config import OPTIONAL_DISCOVERY_ROW_KINDS
+from ..recommend.turso_store import TursoConnection, execute_single_write, sqlite_temporarily_unavailable
 from ..storage.inventory_codec import decode_inventory_payload, encode_inventory_payload
 
 
 
 ConnectionFactory = Callable[[], sqlite3.Connection]
-HOME_FEED_SCHEMA_VERSION = 9
+HOME_FEED_SCHEMA_VERSION = 13
+EXPOSURE_RETENTION_SECONDS = 30 * 24 * 60 * 60
+EXPOSURE_PRUNE_BATCH = 1000
+_FAMILIAR_POOLS = ('history', 'similarity', 'artist_graph', 'profile_spine', 'genre_mood')
+
+
+def _familiar_projection(payload):
+    # Derive only the leading rows Familiar already consumes. The column shares
+    # the snapshot's retention and stays outside its immutable content hash.
+    pools = payload.get('pools') or {}
+    tracks = [(pool, entry['item']) for pool in _FAMILIAR_POOLS
+              for entry in (pools.get(pool) or [])[:160]
+              if isinstance(entry, dict) and entry.get('item_type') == 'track'
+              and isinstance(entry.get('item'), dict)]
+    encoded = store_payload(_canonical_json({'tracks': tracks}), enabled=True)
+    return encoded if len(encoded) <= 2 * 1024 * 1024 else '{"tracks":[]}'
 
 class HomeRepositoryConflict(RuntimeError):
     pass
@@ -63,7 +80,11 @@ def _canonical_json(value: Mapping[str, Any] | list[Any]) -> str:
 
 
 def _content_hash(value: Mapping[str, Any]) -> str:
-    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256()
+    for fragment in encoder.iterencode(value):
+        digest.update(fragment.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _scope(value: str) -> str:
@@ -95,6 +116,16 @@ def ensure_home_feed_schema(connection_factory: ConnectionFactory) -> None:
 
     connection = connection_factory()
     try:
+        if isinstance(connection, TursoConnection):
+            connection.execute("BEGIN IMMEDIATE")
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='home_feed_schema_meta'"
+        ).fetchone():
+            version = connection.execute(
+                "SELECT version FROM home_feed_schema_meta WHERE singleton=1"
+            ).fetchone()
+            if version is not None and int(version[0]) >= HOME_FEED_SCHEMA_VERSION:
+                return
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS home_feed_schema_meta (
@@ -161,6 +192,14 @@ def ensure_home_feed_schema(connection_factory: ConnectionFactory) -> None:
             """
         )
         connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_home_feed_jobs_lane_due "
+            "ON home_feed_jobs(status, job_type, run_after)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_home_feed_jobs_lane_lease "
+            "ON home_feed_jobs(status, job_type, lease_expires_at)"
+        )
+        connection.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_home_feed_jobs_scope
             ON home_feed_jobs(user_scope_id, updated_at DESC)
@@ -187,6 +226,10 @@ def ensure_home_feed_schema(connection_factory: ConnectionFactory) -> None:
                 ON {table}(user_scope_id, expires_at DESC, generated_at DESC)
                 """
             )
+        candidate_columns = {row[1] for row in connection.execute(
+            'PRAGMA table_info(home_candidate_snapshots)').fetchall()}
+        if 'familiar_projection' not in candidate_columns:
+            connection.execute('ALTER TABLE home_candidate_snapshots ADD COLUMN familiar_projection BLOB')
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS home_feed_artifacts (
@@ -248,6 +291,10 @@ def ensure_home_feed_schema(connection_factory: ConnectionFactory) -> None:
             CREATE INDEX IF NOT EXISTS idx_home_feed_exposures_scope_time
             ON home_feed_exposures(user_scope_id, last_exposed_at DESC)
             """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_home_feed_exposures_expiry "
+            "ON home_feed_exposures(last_exposed_at)"
         )
         connection.execute(
             """
@@ -389,9 +436,17 @@ class _SnapshotRepository(_Repository):
         digest = _content_hash(envelope)
         kind = "candidate" if self.table_name == "home_candidate_snapshots" else "radio"
         encoded = _canonical_json(encode_inventory_payload(dict(record.payload), kind))
+        projection = _familiar_projection(record.payload) if kind == 'candidate' else None
         connection = self._connect()
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", 0) & 0xff != sqlite3.SQLITE_BUSY:
+                    raise
+                # Retry admission once. The encoded snapshot has not been
+                # written and SQLite still enforces the connection timeout.
+                connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
                 f"SELECT content_hash FROM {self.table_name} WHERE snapshot_id = ?",
                 [record.snapshot_id],
@@ -408,7 +463,8 @@ class _SnapshotRepository(_Repository):
                 INSERT INTO {self.table_name}(
                     snapshot_id, user_scope_id, profile_fingerprint,
                     generated_at, expires_at, payload_json, content_hash, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    {', familiar_projection' if projection is not None else ''}
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?{', ?' if projection is not None else ''})
                 """,
                 [
                     record.snapshot_id,
@@ -419,6 +475,7 @@ class _SnapshotRepository(_Repository):
                     encoded,
                     digest,
                     time.time(),
+                    *([projection] if projection is not None else []),
                 ],
             )
             connection.commit()
@@ -428,14 +485,14 @@ class _SnapshotRepository(_Repository):
         finally:
             connection.close()
 
-    def get(self, snapshot_id: str) -> CandidateSnapshotRecord | RadioSnapshotRecord | None:
+    def get(self, snapshot_id: str, *, copy_references: bool = True) -> CandidateSnapshotRecord | RadioSnapshotRecord | None:
         connection = self._connect()
         try:
             row = connection.execute(
                 f"SELECT * FROM {self.table_name} WHERE snapshot_id = ?",
                 [str(snapshot_id or "").strip()],
             ).fetchone()
-            return self._from_row(row) if row is not None else None
+            return self._from_row(row, copy_references=copy_references) if row is not None else None
         finally:
             connection.close()
 
@@ -499,9 +556,11 @@ class _SnapshotRepository(_Repository):
         finally:
             connection.close()
 
-    def _from_row(self, row: sqlite3.Row) -> CandidateSnapshotRecord | RadioSnapshotRecord:
+    def _from_row(self, row: sqlite3.Row, *, copy_references: bool = True) -> CandidateSnapshotRecord | RadioSnapshotRecord:
         kind = "candidate" if self.table_name == "home_candidate_snapshots" else "radio"
-        payload = decode_inventory_payload(json.loads(row["payload_json"] or "{}"), kind)
+        payload = decode_inventory_payload(
+            json.loads(row["payload_json"] or "{}"), kind, copy_references=copy_references,
+        )
         return self.record_type(
             snapshot_id=str(row["snapshot_id"]),
             user_scope_id=str(row["user_scope_id"]),
@@ -515,6 +574,44 @@ class _SnapshotRepository(_Repository):
 class CandidateSnapshotRepository(_SnapshotRepository):
     table_name = "home_candidate_snapshots"
     record_type = CandidateSnapshotRecord
+    _REMOTE_BATCH_BYTES = 8 * 1024 * 1024
+
+    def latest_familiar_tracks(self, scope):
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                'SELECT snapshot_id, familiar_projection FROM home_candidate_snapshots '
+                'WHERE snapshot_id = (SELECT snapshot_id FROM home_candidate_snapshots '
+                'WHERE user_scope_id = ? AND generated_at <= ? '
+                'ORDER BY generated_at DESC, snapshot_id DESC LIMIT 1)',
+                (_scope(scope), time.time()),
+            ).fetchone()
+        if row is None:
+            return None, ()
+        value = tuple(read_payload(row[1])['tracks']) if row[1] is not None else None
+        return str(row[0]), value
+
+    def familiar_tracks(self, snapshot_id, scope):
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                'SELECT familiar_projection FROM home_candidate_snapshots '
+                'WHERE snapshot_id = ? AND user_scope_id = ?', (snapshot_id, scope)
+            ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return tuple(read_payload(row[0])['tracks'])
+
+    def prepare_familiar_tracks(self, snapshot_id, scope):
+        if self.familiar_tracks(snapshot_id, scope) is not None:
+            return
+        record = self.get(snapshot_id, copy_references=False)
+        if record is None or record.user_scope_id != scope:
+            return
+        projection = _familiar_projection(record.payload)
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                'UPDATE home_candidate_snapshots SET familiar_projection = ? WHERE snapshot_id = ? '
+                'AND user_scope_id = ? AND familiar_projection IS NULL', (projection, snapshot_id, scope)
+            )
 
     def latest_fresh(
         self,
@@ -554,24 +651,62 @@ class CandidateSnapshotRepository(_SnapshotRepository):
         finally:
             connection.close()
 
-    def iter_recent(self, user_scope_id: str, *, limit: int = 8, now: float | None = None):
+    def iter_recent(
+        self, user_scope_id: str, *, limit: int = 8, now: float | None = None,
+        copy_references: bool = True,
+    ):
         """Decode one immutable snapshot at a time instead of retaining all bodies."""
         timestamp = time.time() if now is None else float(now)
         connection = self._connect()
         try:
-            rows = connection.execute(
-                f"""
-                SELECT * FROM {self.table_name}
+            selection = f"""
+                FROM {self.table_name}
                 WHERE user_scope_id = ? AND generated_at <= ?
                 ORDER BY generated_at DESC, snapshot_id DESC
                 LIMIT ?
-                """,
-                [_scope(user_scope_id), timestamp, max(1, min(int(limit), 32))],
-            )
-            for row in rows:
-                yield self._from_row(row)
+            """
+            params = (_scope(user_scope_id), timestamp, max(1, min(int(limit), 32)))
+            if isinstance(connection, TursoConnection):
+                # The HTTP adapter materializes the complete result before decoding.
+                # Freeze the ordered IDs, then hold at most one batch of bodies.
+                fragments = connection.execute(
+                    "SELECT snapshot_id, length(CAST(payload_json AS BLOB)) " + selection, params,
+                ).fetchall()
+                batch: list[str] = []
+                size = 0
+                for snapshot_id, payload_bytes in fragments:
+                    if batch and size + payload_bytes > self._REMOTE_BATCH_BYTES:
+                        yield from self._decode_batch(connection, batch, copy_references)
+                        batch.clear()
+                        size = 0
+                    batch.append(str(snapshot_id))
+                    size += payload_bytes
+                if batch:
+                    yield from self._decode_batch(connection, batch, copy_references)
+                return
+            for row in connection.execute("SELECT * " + selection, params):
+                yield self._from_row(row, copy_references=copy_references)
         finally:
             connection.close()
+
+    def _decode_batch(self, connection: TursoConnection, ids: list[str], copy_references: bool):
+        placeholders = ", ".join("?" for _ in ids)
+        rows = connection.execute(
+            f"SELECT * FROM {self.table_name} WHERE snapshot_id IN ({placeholders}) "
+            "ORDER BY generated_at DESC, snapshot_id DESC",
+            ids,
+        )
+        for row in rows:
+            yield self._from_row(row, copy_references=copy_references)
+
+
+def record_queue_exposure(repository, scope, entries, ranked_at):
+    try:
+        repository.record(scope, entries, now=ranked_at)
+    except sqlite3.OperationalError as error:
+        if not sqlite_temporarily_unavailable(error):
+            raise
+        print("[EBB:queue] exposure_write_skipped=busy", flush=True)
 
 
 class HomeExposureRepository(_Repository):
@@ -610,20 +745,12 @@ class HomeExposureRepository(_Repository):
                 ON CONFLICT(user_scope_id, row_kind, item_kind, item_identity)
                 DO UPDATE SET
                     exposure_count = home_feed_exposures.exposure_count + 1,
-                    last_exposed_at = excluded.last_exposed_at
+                    last_exposed_at = MAX(home_feed_exposures.last_exposed_at, excluded.last_exposed_at)
                 """,
                 [
                     [scope, row_kind, item_kind, identity, timestamp]
                     for row_kind, item_kind, identity in normalized
                 ],
-            )
-            # Bound durable state without erasing recent cooldown evidence.
-            connection.execute(
-                """
-                DELETE FROM home_feed_exposures
-                WHERE user_scope_id = ? AND last_exposed_at < ?
-                """,
-                [scope, timestamp - 30 * 24 * 60 * 60],
             )
             connection.commit()
             return len(normalized)
@@ -634,6 +761,22 @@ class HomeExposureRepository(_Repository):
             connection.close()
 
 
+    def prune_expired(self, *, now: float | None = None) -> int:
+        """Expire one batch in the worker while retaining recent cooldown evidence."""
+        timestamp = time.time() if now is None else float(now)
+        with closing(self._connect()) as connection:
+            return execute_single_write(
+                connection,
+                """
+                DELETE FROM home_feed_exposures WHERE rowid IN (
+                    SELECT rowid FROM home_feed_exposures
+                    WHERE last_exposed_at < ?
+                    ORDER BY last_exposed_at LIMIT ?
+                )
+                """,
+                [timestamp - EXPOSURE_RETENTION_SECONDS, EXPOSURE_PRUNE_BATCH],
+            ).rowcount
+
     def recent_track_exposures(self, user_scope_id: str, *, since: float) -> dict[str, float]:
         """Shared Home/queue recommendation exposure; no listening prerequisite."""
         return self.recent_exposures(user_scope_id, since=since, item_kind='track')
@@ -641,16 +784,21 @@ class HomeExposureRepository(_Repository):
     def recent_exposures(self, user_scope_id: str, *, since: float,
                          item_kind: str | None = None,
                          row_kind: str | None = None) -> dict[str, float]:
+        filters = ["user_scope_id = ?", "last_exposed_at >= ?",
+                   "row_kind NOT IN ('last_played', 'frequently_listened')"]
+        params = [_scope(user_scope_id), float(since)]
+        if item_kind is not None:
+            filters.append('item_kind = ?')
+            params.append(item_kind)
+        if row_kind is not None:
+            filters.append('row_kind = ?')
+            params.append(row_kind)
         connection = self._connect()
         try:
             rows = connection.execute(
-                """SELECT item_identity, MAX(last_exposed_at) AS last_at
-                   FROM home_feed_exposures WHERE user_scope_id = ?
-                   AND (? IS NULL OR item_kind = ?) AND last_exposed_at >= ?
-                   AND (? IS NULL OR row_kind = ?)
-                   AND row_kind NOT IN ('last_played', 'frequently_listened')
-                   GROUP BY item_identity""",
-                [_scope(user_scope_id), item_kind, item_kind, float(since), row_kind, row_kind],
+                "SELECT item_identity, MAX(last_exposed_at) AS last_at "
+                "FROM home_feed_exposures WHERE " + " AND ".join(filters) + " GROUP BY item_identity",
+                params,
             ).fetchall()
             return {str(row['item_identity']): float(row['last_at']) for row in rows}
         finally:
@@ -672,37 +820,6 @@ class HomeExposureRepository(_Repository):
                 WHERE user_scope_id = ? AND last_exposed_at >= ?
                   AND item_kind = 'artist'
                   AND row_kind NOT IN ('last_played', 'frequently_listened')
-                """,
-                [_scope(user_scope_id), float(since)],
-            ).fetchall()
-            return {
-                str(row["item_identity"] or "").strip().casefold()
-                for row in rows
-                if str(row["item_identity"] or "").strip()
-            }
-        finally:
-            connection.close()
-
-    def recent_radio_artist_identities(
-        self,
-        user_scope_id: str,
-        *,
-        since: float,
-    ) -> set[str]:
-        """Return only artists previously served by Popular Radio.
-
-        Artists merely displayed by another Home row are not listening
-        evidence and must not make an otherwise exploratory radio card look
-        familiar.  Radio owns its own exposure cooldown.
-        """
-
-        connection = self._connect()
-        try:
-            rows = connection.execute(
-                """
-                SELECT item_identity FROM home_feed_exposures
-                WHERE user_scope_id = ? AND last_exposed_at >= ?
-                  AND item_kind = 'artist' AND row_kind = 'popular_radio'
                 """,
                 [_scope(user_scope_id), float(since)],
             ).fetchall()

@@ -12,10 +12,15 @@ from ..storage.cache_runtime import (
     search_result_cache_lock,
     store_ttl_cache,
 )
-from ..recommend.store_runtime import open_recommendation_store_connection
+from ..recommend.store_runtime import (
+    open_recommendation_store_connection,
+    open_recommendation_store_connection_without_init,
+)
+from ..recommend.turso_store import set_sqlite_busy_timeout
 
 
 SEARCH_RESULT_CACHE_TTL_SECONDS = int(os.environ.get("SEARCH_RESULT_CACHE_TTL_SECONDS", "600"))
+SUGGESTION_CACHE_GRACE_SECONDS = 300
 _suggestion_writes = BoundedSemaphore(16)
 
 
@@ -59,14 +64,22 @@ def store_search_result(
     )
 
 
-def lookup_persistent_suggestion_base(server: Any, key: str) -> Any:
-    """Best-effort shared cache surviving process restarts."""
+def lookup_persistent_suggestion_base(server: Any, key: str) -> tuple[list, float] | None:
+    """Return the canonical suggestions and their freshness deadline."""
     try:
-        connection = open_recommendation_store_connection(server)
-        row = connection.execute("SELECT payload_json FROM search_suggestion_cache WHERE cache_key = ? AND updated_at >= ?", (key, time.time()-SEARCH_RESULT_CACHE_TTL_SECONDS)).fetchone()
+        connection = open_recommendation_store_connection_without_init(server)
+        set_sqlite_busy_timeout(connection, 50)
+        row = connection.execute(
+            "SELECT payload_json, updated_at FROM search_suggestion_cache "
+            "WHERE cache_key = ? AND updated_at >= ?",
+            (key, time.time() - SEARCH_RESULT_CACHE_TTL_SECONDS - SUGGESTION_CACHE_GRACE_SECONDS),
+        ).fetchone()
         if not row:
             return None
-        return json.loads(row[0])
+        items = json.loads(row[0])
+        if isinstance(items, list) and items:
+            return items, float(row[1]) + SEARCH_RESULT_CACHE_TTL_SECONDS
+        return None
     except Exception:
         return None
     finally:

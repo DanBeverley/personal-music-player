@@ -12,7 +12,6 @@ import 'collection_search.dart';
 import 'browse_widgets.dart';
 import 'catalog_detail.dart' show AlbumSaveButton, catalogAlbumId;
 import 'home_widgets.dart' show HomeArtwork;
-import 'library_assistant.dart';
 
 String _songCount(int count) => '$count ${count == 1 ? 'song' : 'songs'}';
 
@@ -334,21 +333,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
           builder: (_) =>
               _PlaylistNameDialog(initial: initial ?? '', title: title));
 
-  void _askNeatie(WebLibrary repo) {
-    final auth = widget.auth;
-    if (auth == null) return;
-    final scope = widget.player.api.userScopeId;
-    showDialog<void>(context: context, builder: (_) => AnimatedBuilder(
-      animation: auth,
-      builder: (context, _) => Dialog(
-        child: auth.userId == scope
-            ? LibraryAssistant(library: repo, player: widget.player)
-            : const Padding(padding: EdgeInsets.all(24),
-                child: Text('Account changed. Reopen chat to continue.')),
-      ),
-    ));
-  }
-
   Future<bool> _confirm(String title, String message) async =>
       await showDialog<bool>(
           context: context,
@@ -395,7 +379,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   : () => showSongPlaylistPicker(
                       context, widget.library, widget.player, track,
                       onSignIn: widget.onSignIn),
-              icon: const Icon(Icons.playlist_add_rounded)),
+              icon: const Icon(songPlaylistIcon)),
           IconButton(
               tooltip: 'Play next ${_trackTitle(track)}',
               onPressed: !playable
@@ -404,7 +388,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       if (mounted && identical(owner, widget.library))
                         widget.player.playNext(track);
                     },
-              icon: const Icon(Icons.playlist_play)),
+              icon: const Icon(songNextIcon)),
           if (moveUp != null || moveDown != null)
             PopupMenuButton<String>(
                 tooltip: 'Playlist options for ${_trackTitle(track)}',
@@ -459,9 +443,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return ListTile(
       contentPadding: EdgeInsets.zero,
       leading: _trackArtwork(track),
-      title: Text(_trackTitle(track)),
-      subtitle: Text([_trackSubtitle(track), date]
-          .where((value) => value.isNotEmpty).join(' · ')),
+      title: Text(_trackTitle(track), maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(_trackSubtitle(track), maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: date.isEmpty ? null : Text(date,
+          style: const TextStyle(fontSize: 11, color: NeatieDesign.muted)),
       onTap: extractTrackId(track) != null && track['playable'] != false
           ? () => unawaited(widget.player.start(track))
           : null,
@@ -538,16 +523,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
                           ? repo.likes.length
                           : selected != null
                               ? visible.length
-                              : 1 + widget.listeningHistory.length +
-                                  (widget.onOpenDownloads == null ? 0 : 1)),
+                              : 1 + widget.listeningHistory.length),
                   itemBuilder: (context, row) {
                     if (row > 0) {
                       if (!collectionOpen) {
-                        final downloads = widget.onOpenDownloads != null;
-                        if (downloads && row == 1) return _downloadsEntry();
-                        final historyRow = downloads ? row - 1 : row;
-                        return historyRow == 1 ? _historyHeading()
-                            : _historyTrack(context, widget.listeningHistory[historyRow - 2]);
+                        return row == 1 ? _historyHeading()
+                            : _historyTrack(context, widget.listeningHistory[row - 2]);
                       }
                       if (_showLikes) {
                         final i = row - 1;
@@ -593,14 +574,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                     label: Text(_shortcutHistory.isEmpty
                                         ? 'Back to library' : 'Back')))
                           else
-                            _libraryHeading(repo),
-                          if (!collectionOpen)
-                            Align(alignment: Alignment.centerLeft,
-                              child: TextButton.icon(
-                                onPressed: () => _askNeatie(repo),
-                                icon: const Icon(Icons.auto_awesome_outlined, size: 18),
-                                label: const Text('Ask Neatie'),
-                              )),
+                            _libraryHeading(),
                           if (repo.loading)
                             const Padding(
                                 padding: EdgeInsets.symmetric(vertical: 12),
@@ -622,38 +596,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                     color:
                                         Theme.of(context).colorScheme.error)),
                           if (!collectionOpen) ...[
-                            LayoutBuilder(builder: (context, bounds) {
-                              final favourites = _likedCollection(repo);
-                              if (bounds.maxWidth < 900 || repo.likes.isEmpty)
-                                return favourites;
-                              return Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Expanded(flex: 5, child: favourites),
-                                    const SizedBox(width: 36),
-                                    Expanded(
-                                        flex: 6,
-                                        child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              const Padding(
-                                                  padding: EdgeInsets.only(
-                                                      bottom: 16),
-                                                  child: Text(
-                                                      'SAVED TRACKS',
-                                                      style: NeatieDesign
-                                                          .eyebrow)),
-                                              for (var i = 0;
-                                                  i <
-                                                      repo.likes.length
-                                                          .clamp(0, 3);
-                                                  i++)
-                                                _trackTile(repo.likes[i],
-                                                    repo.likes, i),
-                                            ])),
-                                  ]);
-                            }),
+                            _libraryShortcuts(repo),
+                            _playlists(repo),
                             if (widget.savedAlbums.isNotEmpty) ...[
                               const BrowseSectionHeading(title: 'Saved albums'),
                               for (final album in widget.savedAlbums)
@@ -672,61 +616,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                       ? null : AlbumSaveButton(saved: true,
                                           onPressed: () => widget.onSaveAlbum!(album)),
                                 ),
-                            ],
-                            BrowseSectionHeading(
-                                title: 'Playlists',
-                                caption:
-                                    '${repo.playlists.length} collections, made by you.',
-                                action: repo.playlistWritesEnabled
-                                    ? TextButton.icon(
-                                        onPressed: _writing
-                                            ? null
-                                            : () async {
-                                                final name = await _nameDialog(
-                                                    title: 'New playlist');
-                                                if (name != null)
-                                                  await _write(
-                                                      (r) => r
-                                                          .createPlaylist(name),
-                                                      owner: repo);
-                                              },
-                                        icon: const Icon(Icons.add),
-                                        label: const Text('Create playlist'))
-                                    : null),
-                            if (repo.playlists.isEmpty)
-                              const Text('No playlists yet.'),
-                            LayoutBuilder(builder: (context, bounds) {
-                              final width = bounds.maxWidth >= 660
-                                  ? 176.0 : (bounds.maxWidth - 18) / 2;
-                              return Wrap(
-                                  spacing: 18,
-                                  runSpacing: 24,
-                                  children: [
-                                    for (final playlist in repo.playlists)
-                                      SizedBox(
-                                          width: width,
-                                          child: _playlistRow(playlist)),
-                                  ]);
-                            }),
-                            if (widget.auth case final auth?) ...[
-                              const SizedBox(height: 36),
-                              const Divider(),
-                              Row(children: [
-                                CircleAvatar(
-                                    radius: 16,
-                                    child: Text(auth.initial,
-                                        style: const TextStyle(fontSize: 12))),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                    child: Text(
-                                        auth.displayName ?? 'Your account',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis)),
-                                TextButton(
-                                    onPressed: auth.busy ? null : auth.signOut,
-                                    child: const Text('Sign out'))
-                              ]),
-                              if (auth.error != null) Text(auth.error!),
                             ],
                           ],
                           if (_showLikes) ...[
@@ -831,58 +720,141 @@ class _LibraryScreenState extends State<LibraryScreen> {
         size: size);
   }
 
-  Widget _libraryHeading(WebLibrary repo) => Row(children: [
-    Text('Library', style: NeatieDesign.display(32)),
-    const Spacer(),
-    IconButton(
-      tooltip: 'Refresh library',
-      onPressed: repo.loading ? null : () => unawaited(repo.refresh()),
-      icon: const Icon(Icons.refresh_rounded, size: 20),
-    ),
-  ]);
+  Widget _libraryHeading() => Padding(
+    padding: const EdgeInsets.only(bottom: 22),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Expanded(child: Text('Library', style: NeatieDesign.display(34))),
+        if (widget.auth case final auth?)
+          PopupMenuButton<String>(
+            tooltip: 'Library account',
+            enabled: !auth.busy,
+            onSelected: (_) => auth.signOut(),
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                enabled: false,
+                child: Text(auth.displayName ?? 'Your account',
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+              const PopupMenuItem(value: 'sign-out', child: Text('Sign out')),
+            ],
+            icon: const Icon(Icons.more_horiz_rounded),
+          ),
+      ]),
+      if (widget.auth?.error case final message?) Text(message),
+    ]),
+  );
 
-  Widget _likedCollection(WebLibrary repo) => ArtworkSurface(
-      artwork: repo.likes.isEmpty
-          ? null
-          : (size) => _collectionArtwork(repo.likes, size, liked: true),
-      child: Material(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(4),
-          child: InkWell(
-              onTap: () => setState(() => _showLikes = true),
-              hoverColor: BrowsePalette.ink.withValues(alpha: .07),
-              borderRadius: BorderRadius.circular(4),
-              child: Padding(
-                  padding: const EdgeInsets.all(28),
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Row(children: [
-                          Icon(Icons.favorite_rounded,
-                              size: 22, color: BrowsePalette.ink),
-                          Spacer(),
-                          Text('SAVED BY YOU',
-                              style: TextStyle(
-                                  fontSize: 9,
-                                  letterSpacing: 2,
-                                  color: BrowsePalette.muted))
-                        ]),
-                        const SizedBox(height: 32),
-                        Text('Liked songs',
-                            style: NeatieDesign.display(44)
-                                .copyWith(color: BrowsePalette.ink)),
-                        const SizedBox(height: 14),
-                        Row(children: [
-                          Expanded(
-                              child: Text(
-                                  '${repo.likes.length} favourites worth keeping.',
-                                  style: const TextStyle(
-                                      fontSize: 12,
-                                      color: BrowsePalette.muted))),
-                          const Icon(Icons.arrow_forward_rounded,
-                              size: 28, color: BrowsePalette.ink)
-                        ]),
-                      ])))));
+  Widget _libraryShortcuts(WebLibrary repo) {
+    final liked = _collectionLink(
+      title: 'Liked songs',
+      subtitle: _songCount(repo.likes.length),
+      icon: Icons.favorite_rounded,
+      color: NeatieDesign.accent,
+      onTap: () => setState(() => _showLikes = true),
+    );
+    final openDownloads = widget.onOpenDownloads;
+    if (openDownloads == null) return liked;
+    final downloads = _collectionLink(
+      title: 'Downloads',
+      subtitle: 'Saved on this device',
+      icon: Icons.download_rounded,
+      color: const Color(0xffb7cfa7),
+      onTap: openDownloads,
+    );
+    return LayoutBuilder(builder: (_, bounds) {
+      if (bounds.maxWidth < 540) {
+        return Column(children: [liked, const SizedBox(height: 10), downloads]);
+      }
+      return Row(children: [
+        Expanded(child: liked),
+        const SizedBox(width: 14),
+        Expanded(child: downloads),
+      ]);
+    });
+  }
+
+  Widget _collectionLink({
+    required String title,
+    required String subtitle,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    final radius = BorderRadius.circular(16);
+    return Material(
+      color: NeatieDesign.surface,
+      borderRadius: radius,
+      child: Ink(
+        decoration: BoxDecoration(
+          borderRadius: radius,
+          border: Border.all(color: color.withValues(alpha: .14)),
+          gradient: LinearGradient(colors: [
+            color.withValues(alpha: .11),
+            color.withValues(alpha: .015),
+          ]),
+        ),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: radius,
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Row(children: [
+              CircleAvatar(
+                radius: 23,
+                backgroundColor: color.withValues(alpha: .14),
+                child: Icon(icon, color: color, size: 22),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(title, style: NeatieDesign.display(19)),
+                  const SizedBox(height: 5),
+                  Text(subtitle, style: const TextStyle(
+                      fontSize: 12, color: NeatieDesign.muted)),
+                ]),
+              ),
+              const Icon(Icons.chevron_right_rounded, color: NeatieDesign.muted),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _playlists(WebLibrary repo) => LayoutBuilder(builder: (context, bounds) {
+    final count = repo.playlists.length;
+    final columns = (bounds.maxWidth / 276).floor().clamp(1, 4);
+    const gap = 12.0;
+    final width = (bounds.maxWidth - gap * (columns - 1)) / columns;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      BrowseSectionHeading(
+        title: 'Playlists',
+        action: repo.playlistWritesEnabled
+            ? IconButton(
+                tooltip: 'Create playlist',
+                onPressed: _writing ? null : () async {
+                  final name = await _nameDialog(title: 'New playlist');
+                  if (name != null) {
+                    await _write((r) => r.createPlaylist(name), owner: repo);
+                  }
+                },
+                icon: const Icon(Icons.add_rounded),
+              )
+            : null,
+      ),
+      if (count == 0 && !repo.loading)
+        const Text('No playlists yet.', style: TextStyle(color: NeatieDesign.muted)),
+      Wrap(
+        spacing: gap,
+        runSpacing: gap,
+        children: [
+          for (final playlist in repo.playlists)
+            SizedBox(width: width, child: _playlistRow(playlist)),
+        ],
+      ),
+    ]);
+  });
 
   void _openPlaylist(Map<String, dynamic> playlist) => setState(() {
         if (_selectedPlaylist != playlist['id']?.toString())
@@ -892,56 +864,48 @@ class _LibraryScreenState extends State<LibraryScreen> {
             playlist['tracks'] as List? ?? const []));
       });
 
-  Widget _playlistRow(Map<String, dynamic> playlist) =>
-      ArtworkSurface(
-          child: Material(
-              color: Colors.transparent,
-              borderRadius: BorderRadius.circular(4),
-              child: InkWell(
-                  borderRadius: BorderRadius.circular(4),
-                  hoverColor: BrowsePalette.ink.withValues(alpha: .08),
-                  onTap: () => _openPlaylist(playlist),
-                  child: Semantics(
-                      label:
-                          'Open playlist: ${playlist['name'] ?? 'Untitled playlist'}',
-                      excludeSemantics: true,
-                      child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                LayoutBuilder(
-                                    builder: (_, bounds) => _collectionArtwork(
-                                        List<Map<String, dynamic>>.from(
-                                            playlist['tracks'] as List? ??
-                                                const []),
-                                        bounds.maxWidth)),
-                                const SizedBox(height: 10),
-                                Text(
-                                    playlist['name']?.toString() ??
-                                        'Untitled playlist',
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                        fontSize: 18,
-                                        fontWeight: FontWeight.w600,
-                                        color: BrowsePalette.ink)),
-                                const SizedBox(height: 4),
-                                Text(
-                                    _songCount((playlist['tracks'] as List? ??
-                                            const [])
-                                        .length),
-                                    style: const TextStyle(
-                                        fontSize: 11,
-                                        color: BrowsePalette.muted)),
-                                if (_createdLabel(playlist).isNotEmpty)
-                                  Padding(
-                                      padding: const EdgeInsets.only(top: 4),
-                                      child: Text(_createdLabel(playlist),
-                                          style: const TextStyle(
-                                              fontSize: 10,
-                                              color: BrowsePalette.muted))),
-                              ]))))));
+  Widget _playlistRow(Map<String, dynamic> playlist) {
+    final tracks = List<Map<String, dynamic>>.from(playlist['tracks'] as List? ?? const []);
+    final name = playlist['name']?.toString() ?? 'Untitled playlist';
+    final radius = BorderRadius.circular(14);
+    return Semantics(
+      label: 'Open playlist: $name, ${_songCount(tracks.length)}',
+      button: true,
+      child: Material(
+        color: NeatieDesign.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: radius,
+          side: const BorderSide(color: NeatieDesign.line),
+        ),
+        child: InkWell(
+          borderRadius: radius,
+          onTap: () => _openPlaylist(playlist),
+          child: ExcludeSemantics(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: _collectionArtwork(tracks, 64),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 5),
+                    Text(_songCount(tracks.length),
+                        style: const TextStyle(fontSize: 12, color: NeatieDesign.muted)),
+                  ]),
+                ),
+                const Icon(Icons.chevron_right_rounded, size: 18, color: NeatieDesign.muted),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget? repoActions(Map<String, dynamic> playlist) => widget
           .library!.playlistWritesEnabled

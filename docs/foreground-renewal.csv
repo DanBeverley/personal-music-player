@@ -1,0 +1,39 @@
+case,arm,video_id,attempts,upstream_403,calls,http,first_ms,seconds_decoded,full,mid_ms,late_ms
+live,base,jWwdHeJ8XeU,default ok,0,7,206,1321,194.08,True,88,204
+live,renew,jWwdHeJ8XeU,default ok,0,7,206,1112,194.08,True,106,218
+live,renew,BHS7i20nHD8,default ok,0,17,206,1457,3327.07,True,112,101
+live,base,BHS7i20nHD8,default ok,0,17,206,1352,3327.07,True,100,118
+live,base,bfWrTdB5VHg,default ok,0,11,206,1614,35.02,False,108,104
+live,renew,bfWrTdB5VHg,default ok,0,11,206,1792,35.02,False,317,396
+live,renew,saUDFU8xv3Y,default ok,0,7,206,1372,183.12,True,104,270
+live,base,saUDFU8xv3Y,default ok,0,7,206,1244,183.12,True,250,232
+live,base,9RPgx2s3pP8,default ok,0,7,206,1325,131.67,True,68,180
+live,renew,9RPgx2s3pP8,default ok,0,7,206,1008,131.67,True,99,174
+live,renew,cKiMkQLFgX8,default ok,0,7,206,1209,183.41,True,103,198
+live,base,cKiMkQLFgX8,default ok,0,7,206,1334,183.41,True,111,228
+live,base,B2lmOei7qfk,default ok,0,7,206,1242,252.62,True,112,249
+live,renew,B2lmOei7qfk,default ok,0,7,206,1470,252.62,True,125,263
+live,renew,VIg8-1H7ELU,default ok,0,7,206,1380,249.08,True,137,261
+live,base,VIg8-1H7ELU,default ok,0,7,206,1144,249.08,True,154,287
+live,base,myQBdmtYQ8A,default ok,0,7,206,1168,180.35,True,152,189
+live,renew,myQBdmtYQ8A,default 403 / default ok,1,12,206,2309,180.35,True,147,211
+live,renew,hTWKbfoikeg,default ok,0,7,206,1445,278.41,True,238,267
+live,base,hTWKbfoikeg,default ok,0,7,206,1441,278.41,True,141,254
+simulated-first-403,base,saUDFU8xv3Y,default 403 / web_music 403 / web_music 403,2,15,502,,,,,
+simulated-first-403,renew,saUDFU8xv3Y,default 403 / default ok,0,7,206,1851,183.12,True,116,236
+simulated-first-403,renew,jWwdHeJ8XeU,default 403 / default ok,0,7,206,1956,194.08,True,200,205
+simulated-first-403,base,jWwdHeJ8XeU,default 403 / web_music 403 / web_music 403,2,15,502,,,,,
+simulated-first-403,base,BHS7i20nHD8,default 403 / web_music 403 / web_music ok,1,70,206,7146,3327.07,True,66,104
+simulated-first-403,renew,BHS7i20nHD8,default 403 / default ok,0,17,206,2111,3327.07,True,83,106
+simulated-seek-403,renew,BHS7i20nHD8,default 403 / default ok,0,22,206,2593,3327.07,True,78,111
+simulated-seek-403,renew,bfWrTdB5VHg,default 403 / default ok,0,63,206,2760,24572.05,True,87,83
+offline-fixture,base,generated-aac,provider lookup,0,0,,,0,False,,
+offline-fixture,base,generated-aac,provider lookup,0,0,,,0,False,,
+offline-fixture,base,generated-aac,provider lookup,0,0,,,0,False,,
+offline-fixture,base,generated-aac,provider lookup,0,0,,,0,False,,
+offline-fixture,base,generated-aac,provider lookup,0,0,,,0,False,,
+offline-fixture,shared,generated-aac,local replay,0,0,,56.3,180,True,,
+offline-fixture,shared,generated-aac,local replay,0,0,,46.0,180,True,,
+offline-fixture,shared,generated-aac,local replay,0,0,,47.1,180,True,,
+offline-fixture,shared,generated-aac,local replay,0,0,,46.4,180,True,,
+offline-fixture,shared,generated-aac,local replay,0,0,,50.0,180,True,,

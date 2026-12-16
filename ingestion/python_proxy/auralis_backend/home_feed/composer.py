@@ -30,9 +30,6 @@ from ..discovery.inventory import (
 from ..discovery.home_collections import build_optional_home_rows, fold_single_card_rows, mix_editorial_seed
 from ..discovery.home_mix_artwork import next_mix_cover_seed
 from ..discovery.home_hypotheses import enabled as hypotheses_enabled
-from ..discovery.radio_inventory import (
-    ArtistRadioInventory,
-)
 from ..discovery.ranking import admitted_artist_candidates, build_rows_from_pools, _album_identity_keys
 from ..discovery.schema import DiscoveryArtifact, DiscoveryRow
 from ..search.intelligence import load_catalog_artist_records, normalize_artist_name
@@ -196,52 +193,29 @@ def candidate_artist_artwork_repairs(
     return repairs
 
 
-def _attach_inventory_portraits(
-    rows: Sequence[DiscoveryRow],
-    radio: ArtistRadioInventory | None,
-    server: Any = None,
-) -> None:
-    """Reuse artist-owned portraits from persisted radio supply; never fetch."""
-    portraits: dict[tuple[str, str], set[str]] = {}
-    for card in (radio.reservoir_cards or radio.cards) if radio is not None else []:
-        thumbnail = str(card.get('thumbnail') or '')
-        owner = str(card.get('artwork_owner_identity') or '')
-        if (card.get('radio_mode') != 'artist_inventory'
-                or not thumbnail.startswith('/artist_artwork/')
-                or not owner or owner != card.get('seed_artist_identity')):
-            continue
-        for identity in _stable_artist_ids({"id": owner}):
-            portraits.setdefault(identity, set()).add(thumbnail)
-    artist_items = [
-        item for row in rows if row.item_type == "artist"
-        for item in row.items
-    ]
+def _attach_inventory_portraits(rows: Sequence[DiscoveryRow], server: Any = None) -> None:
+    """Reuse verified local portraits for the same artist identity."""
+    if server is None:
+        return
+    artists = [item for row in rows if row.item_type == "artist" for item in row.items]
+    if not artists:
+        return
     persisted = load_catalog_artist_records(
         server,
-        artist_names=[str(item.get("name") or item.get("artist") or "") for item in artist_items],
-    ) if server is not None else {}
-    for row in rows:
-        if row.item_type != 'artist':
+        artist_names=[str(item.get("name") or item.get("artist") or "") for item in artists],
+    )
+    for item in artists:
+        name_key = normalize_artist_name(item.get("name") or item.get("artist"))
+        record = persisted.get(name_key) or {}
+        if not (_stable_artist_ids(item) & _stable_artist_ids(record)):
             continue
-        for item in row.items:
-            item_ids = _stable_artist_ids(item)
-            if server is not None and item_ids:
-                name_key = normalize_artist_name(item.get("name") or item.get("artist"))
-                record = persisted.get(name_key) or {}
-                if item_ids & _stable_artist_ids(record):
-                    verified = attach_persisted_artist_artwork(server, dict(record))
-                    thumbnail = str(verified.get("thumbnail") or "")
-                    if thumbnail.startswith("/artist_artwork/"):
-                        item.update({key: value for key, value in verified.items()
-                                     if key.startswith("artwork_") or key in
-                                     {"thumbnail", "canonical_artist_id", "musicbrainz_artist_id"}})
-                        continue
-            if str(item.get('thumbnail') or '').startswith('/artist_artwork/'):
-                continue
-            matches = set().union(*(portraits.get(identity, set()) for identity in item_ids)) if item_ids else set()
-            if len(matches) == 1:
-                item['thumbnail'] = next(iter(matches))
-                item['artwork_cache_status'] = 'cached'
+        verified = attach_persisted_artist_artwork(server, dict(record))
+        if str(verified.get("thumbnail") or "").startswith("/artist_artwork/"):
+            item.update({
+                key: value for key, value in verified.items()
+                if key.startswith("artwork_") or key in
+                {"thumbnail", "canonical_artist_id", "musicbrainz_artist_id"}
+            })
 
 
 def qualify_home_artist_rows(rows: Sequence[DiscoveryRow]) -> list[DiscoveryRow]:
@@ -553,17 +527,6 @@ def _content_signature(artifact: DiscoveryArtifact) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def _successor_item_identity(kind: str, item: Mapping[str, Any]) -> str:
-    if kind == "popular_radio":
-        return str(
-            item.get("seed_artist_identity")
-            or item.get("seed_artist_key")
-            or item.get("id")
-            or ""
-        ).strip().casefold()
-    return str(item.get("id") or item.get("videoId") or "").strip().casefold()
-
-
 def _meaningfully_differs(
     previous: DiscoveryArtifact,
     candidate: DiscoveryArtifact,
@@ -616,8 +579,10 @@ def _successor_novelty(
                     for track in list(item.get('tracks') or item.get('items') or [])[
                         :8 if kind == "made_for_you" else None]
                     if isinstance(track, Mapping)} - {''}
-        return {_successor_item_identity(kind, item) for item in list(items)[:limit]
-                if isinstance(item, Mapping)} - {''}
+        return {
+            str(item.get("id") or item.get("videoId") or "").strip().casefold()
+            for item in items[:limit] if isinstance(item, Mapping)
+        } - {""}
     for kind in sorted(_MUTABLE_SUCCESSOR_ROWS | {"adaptive_mixes"}):
         before = previous_rows.get(kind)
         after = candidate_rows.get(kind)
@@ -699,7 +664,6 @@ def compose_snapshot_artifact(
     *,
     taste: Any,
     candidate: CandidateInventory,
-    radio: ArtistRadioInventory | None,
     prior_artifacts: Sequence[DiscoveryArtifact],
     active_artifact_id: str = "",
     exposure_ids: Iterable[str] = (),
@@ -743,7 +707,7 @@ def compose_snapshot_artifact(
     )
     stage_ms['rows'] = int((time.perf_counter() - row_started) * 1000)
     portrait_started = time.perf_counter()
-    _attach_inventory_portraits(rows, radio, server)
+    _attach_inventory_portraits(rows, server)
     ranked_artists = next((row.items for row in rows if row.kind == "recommended_artists"), [])
     rows = qualify_home_artist_rows(rows)
     qualified_artists = next((row.items for row in rows if row.kind == "recommended_artists"), [])
@@ -988,7 +952,7 @@ class HomeFeedComposer:
         epoch = max(requested_slot, next_slot)
         first_feed = state.active_version == 0 and epoch == 1
         candidate_record = (
-            self._repositories.candidates.get(candidate_snapshot_id)
+            self._repositories.candidates.get(candidate_snapshot_id, copy_references=False)
             if candidate_snapshot_id
             else (
                 self._repositories.candidates.latest_fresh(
@@ -1028,7 +992,6 @@ class HomeFeedComposer:
         artifact = compose_snapshot_artifact(
             taste=composition_taste,
             candidate=candidate,
-            radio=None,
             prior_artifacts=prior_artifacts,
             active_artifact_id=state.active_artifact_id,
             exposure_times=self._repositories.exposures.recent_exposures(

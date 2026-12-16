@@ -2026,20 +2026,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   else ...[
                     NeatieSearchTabBar(
                       selected: _selectedSearchTab,
-                      onSelected: (tab) {
-                        setState(() => _selectedSearchTab = tab);
-                        final surface = switch (tab.toLowerCase()) {
-                          'artists' => 'artists',
-                          'albums' => 'albums',
-                          'playlists' => 'playlists',
-                          _ => 'tracks',
-                        };
-                        unawaited(
-                          ref
-                              .read(searchPageProvider.notifier)
-                              .loadMore(surface),
-                        );
-                      },
+                      onSelected: (tab) =>
+                          setState(() => _selectedSearchTab = tab),
                     ),
                     const SizedBox(height: 12),
                     NeatieSearchResultsSection(

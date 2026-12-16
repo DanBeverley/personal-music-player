@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from concurrent.futures import (
     ThreadPoolExecutor,
     TimeoutError as FuturesTimeoutError,
@@ -10,8 +13,10 @@ from dataclasses import replace
 from difflib import SequenceMatcher
 import json
 import html
+from ..playback_policy import demand_driven as metadata_discovery
 import re
 import time
+from threading import Lock
 from typing import Any, Dict, Iterable, List, Tuple
 
 from ..domain.catalog import catalog_thumbnail_url, normalized_track_payload, normalize_album_title, normalize_artist_name, normalize_track_title
@@ -19,7 +24,9 @@ from ..recommend.feature_store import load_catalog_feature, store_catalog_featur
 from ..recommend.store_runtime import (
     open_recommendation_store_connection,
     open_recommendation_store_connection_without_init,
+    pack_catalog_payload,
 )
+from ..recommend.turso_store import turso_store_url
 from ..search.intelligence import catalog_entity_key, infer_source_identity
 from .config import POPULAR_RADIO_CARD_MIN_TRACKS, POPULAR_RADIO_CARD_TARGET_TRACKS
 from .enrichment import MaterializedCandidateSupply
@@ -42,6 +49,7 @@ _MAX_ADAPTIVE_VERIFICATIONS = 16
 _MAX_VERIFICATION_WORKERS = 4
 _FORMAT_FAILURE_CIRCUIT_THRESHOLD = 3
 _SOURCE_MATCH_VERSION = "source-match-v2"
+_source_batch = ContextVar("catalog_source_batch", default=None)
 _NON_STUDIO_TAGS = {
     "acoustic", "cover", "demo", "instrumental", "karaoke", "live", "remix", "tribute",
 }
@@ -205,40 +213,86 @@ def _rematch_pending_source(
     return _match_source(recording, source)
 
 
+@contextmanager
+def catalog_source_batch():
+    """Reuse SQLite catalog source reads within one Home refresh."""
+    batch = _CatalogSourceBatch()
+    token = _source_batch.set(batch)
+    try:
+        yield
+    finally:
+        _source_batch.reset(token)
+        if batch.connection is not None:
+            batch.connection.close()
+
+
+class _CatalogSourceBatch:
+    def __init__(self):
+        self.connection = None
+        self.server = None
+        self.version = None
+        self.records = {}
+
+    def load(self, server, keys):
+        if self.connection is None:
+            self.connection = open_recommendation_store_connection(server)
+            self.server = server
+        elif self.server is not server:
+            return None
+        version = self.connection.execute("PRAGMA data_version").fetchone()[0]
+        if self.version != version:
+            self.records.clear()
+            self.version = version
+        missing = [key for key in keys if key not in self.records]
+        loaded = _read_sources(self.connection, missing)
+        results = {key: list(self.records.get(key, loaded.get(key, ()))) for key in keys}
+        for key in missing[:max(0, 2048 - len(self.records))]:
+            self.records[key] = results[key]
+        return {key: deepcopy(values) for key, values in results.items() if values}
+
+
+def _read_sources(connection, keys):
+    output: Dict[str, List[Dict[str, Any]]] = {}
+    for start in range(0, len(keys), 100):
+        batch = keys[start : start + 100]
+        placeholders = ",".join("?" for _ in batch)
+        rows = connection.execute(
+            f"""
+            SELECT entity_key, source_provider, source_key, source_authority,
+                   confidence, payload_json, updated_at
+            FROM catalog_entity_sources
+            WHERE entity_type = 'track' AND entity_key IN ({placeholders})
+            """,
+            batch,
+        )
+        for row in rows:
+            output.setdefault(str(row["entity_key"]), []).append(
+                {
+                    **_json_loads(row["payload_json"]),
+                    "provider": str(row["source_provider"] or "").lower(),
+                    "source_id": str(row["source_key"] or ""),
+                    "authority": str(row["source_authority"] or ""),
+                    "confidence": float(row["confidence"] or 0.0),
+                    "updated_at": float(row["updated_at"] or 0.0),
+                }
+            )
+    return output
+
+
 def _load_sources(server: Any, entity_keys: Iterable[str]) -> Dict[str, List[Dict[str, Any]]]:
     keys = list(dict.fromkeys(_text(value) for value in entity_keys if _text(value)))
     if not keys:
         return {}
+    batch = _source_batch.get()
+    if batch is not None and not turso_store_url():
+        result = batch.load(server, keys)
+        if result is not None:
+            return result
     connection = open_recommendation_store_connection(server)
-    output: Dict[str, List[Dict[str, Any]]] = {}
     try:
-        for start in range(0, len(keys), 100):
-            batch = keys[start : start + 100]
-            placeholders = ",".join("?" for _ in batch)
-            rows = connection.execute(
-                f"""
-                SELECT entity_key, source_provider, source_key, source_authority,
-                       confidence, payload_json, updated_at
-                FROM catalog_entity_sources
-                WHERE entity_type = 'track' AND entity_key IN ({placeholders})
-                """,
-                batch,
-            ).fetchall()
-            for row in rows:
-                payload = _json_loads(row["payload_json"])
-                output.setdefault(str(row["entity_key"]), []).append(
-                    {
-                        **payload,
-                        "provider": str(row["source_provider"] or "").lower(),
-                        "source_id": str(row["source_key"] or ""),
-                        "authority": str(row["source_authority"] or ""),
-                        "confidence": float(row["confidence"] or 0.0),
-                        "updated_at": float(row["updated_at"] or 0.0),
-                    }
-                )
+        return _read_sources(connection, keys)
     finally:
         connection.close()
-    return output
 
 
 def _store_sources(
@@ -279,18 +333,21 @@ def _store_sources(
         else open_recommendation_store_connection(server)
     )
     try:
-        entity_keys = list(dict.fromkeys(key[0] for key in rows))
+        source_keys = list(rows)
         existing: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-        for start in range(0, len(entity_keys), 100):
-            batch = entity_keys[start : start + 100]
-            placeholders = ",".join("?" for _ in batch)
+        for start in range(0, len(source_keys), 100):
+            batch = source_keys[start : start + 100]
+            placeholders = ",".join("(?,?,?)" for _ in batch)
             for current in connection.execute(
                 f"""
-                SELECT entity_key, source_provider, source_key, payload_json
-                FROM catalog_entity_sources
-                WHERE entity_type = 'track' AND entity_key IN ({placeholders})
+                WITH requested(entity_key, source_provider, source_key) AS
+                    (VALUES {placeholders})
+                SELECT s.entity_key, s.source_provider, s.source_key, s.payload_json
+                FROM requested r CROSS JOIN catalog_entity_sources s
+                WHERE s.entity_type = 'track' AND s.entity_key = r.entity_key
+                  AND s.source_provider = r.source_provider AND s.source_key = r.source_key
                 """,
-                batch,
+                [value for key in batch for value in key],
             ).fetchall():
                 existing[
                     (
@@ -335,6 +392,8 @@ def _store_sources(
                 rows.pop(key, None)
         if not rows:
             return 0
+        for values in rows.values():
+            values[5] = pack_catalog_payload(values[5])
         connection.executemany(
             """
             INSERT INTO catalog_entity_sources(
@@ -353,6 +412,35 @@ def _store_sources(
     finally:
         connection.close()
     return len(rows)
+
+
+def catalog_match(sources, item):
+    """A matching recording can be offered without claiming a playable stream."""
+    if not item or not _text(item.get("title")) or not _artist(item):
+        return None
+    recording = CanonicalRecording.from_item(item)
+    matches = []
+    for row in sources:
+        if (row.get("provider") != "youtube" or _source_is_terminal(row)
+                or not _YOUTUBE_ID_RE.fullmatch(_text(row.get("source_id")))
+                or (row.get("failure_diagnostics") or {}).get("provider_reason") == "private_video"):
+            continue
+        match = _match_source(recording, row)
+        if not match:
+            continue
+        if (match["authority"] == "user_upload" and (
+                match["title_match_score"] < .95 or match["artist_match_score"] < .92
+                or match["duration_match_score"] < .8)):
+            continue
+        matches.append({**match, "verification_state": "matched", "verified_at": 0})
+    return max(matches, key=_source_rank, default=None)
+
+
+def _catalog_source(sources, item):
+    verified = _verified_source(sources, item)
+    if verified or not metadata_discovery():
+        return verified
+    return catalog_match(sources, item)
 
 
 def _verified_source(
@@ -497,6 +585,30 @@ def youtube_background_resolution_blocked(server: Any) -> bool:
     return _provider_is_blocked(server)
 
 
+_next_probe_lock = Lock()
+
+
+def admit_next_track_probe(server: Any) -> bool:
+    """Allow one immediate successor per minute during a soft shared outage.
+
+    The claim is local to this API process. Never reset the discovery circuit
+    or a recording's failure cache just because a queue is advancing.
+    """
+    health = load_catalog_feature(
+        server, entity_type="playback_provider_health", entity_key=_PROVIDER_HEALTH_KEY,
+    ) or {}
+    if health.get("failure_reason") not in {"source_blocked", "format_unavailable"}:
+        return False
+    if time.time() - float(health.get("updated_at") or 0) < 30:
+        return False
+    with _next_probe_lock:
+        now = time.monotonic()
+        if now < getattr(server, "_next_track_probe_after", 0):
+            return False
+        server._next_track_probe_after = now + 60
+        return True
+
+
 def _set_provider_health(
     server: Any,
     *,
@@ -552,7 +664,12 @@ def record_youtube_background_failures(
         if isinstance(failure, dict) and failure.get("code") == "source_blocked"
     )
     if blocked:
-        _set_provider_health(server, blocked=True, failures=blocked)
+        limited = any(
+            (failure.get("diagnostics") or {}).get("http_status") == 429
+            for failure in failures.values() if isinstance(failure, dict)
+        )
+        _set_provider_health(server, blocked=True, failures=blocked,
+                             reason="rate_limited" if limited else "source_blocked")
 
 
 def _youtube_api_get(server: Any, endpoint: str, params: Dict[str, Any], *, timeout_seconds: float = 8) -> Dict[str, Any]:
@@ -616,6 +733,8 @@ def _youtube_metadata(server: Any, video_ids: Iterable[str]) -> List[Dict[str, A
         snippet = row.get("snippet") or {}
         status = row.get("status") or {}
         if status.get("privacyStatus") not in {None, "public"} or status.get("uploadStatus") not in {None, "processed"}:
+            if metadata_discovery():
+                output.append({"source_id": _text(row.get("id")), "excluded": True})
             continue
         output.append(
             {
@@ -678,6 +797,8 @@ def _artist_browse_ids(source: Dict[str, Any]) -> List[str]:
 
 
 def _match_source(recording: CanonicalRecording, source: Dict[str, Any]) -> Dict[str, Any] | None:
+    if source.get("excluded"):
+        return None
     version_compatible, expected_tags, actual_tags = _version_is_compatible(recording, source)
     if not version_compatible:
         return None
@@ -800,7 +921,7 @@ def _enumerate_youtube_sources(server: Any, item: Dict[str, Any]) -> List[Dict[s
     ):
         video_ids.append(direct_id)
         ytmusic_evidence[direct_id] = {
-            **_ytmusic_song_source(server, direct_id),
+            **({} if metadata_discovery() else _ytmusic_song_source(server, direct_id)),
             "catalog_artist": recording.artist,
             "album": _text(item.get("album") or item.get("album_title")),
             "album_id": _text(item.get("album_id")),
@@ -873,7 +994,7 @@ def _enumerate_youtube_sources(server: Any, item: Dict[str, Any]) -> List[Dict[s
     }
     # YTMusic catalog rows remain useful identity evidence when the optional
     # YouTube Data API is not configured or temporarily unavailable. Stream
-    # resolution below is still mandatory before publication.
+    # resolution is deferred until playback in metadata-only mode.
     metadata = [
         {
             **ytmusic_evidence.get(source_id, {}),
@@ -886,7 +1007,8 @@ def _enumerate_youtube_sources(server: Any, item: Dict[str, Any]) -> List[Dict[s
             },
         }
         for source_id in dict.fromkeys(video_ids)
-        if source_id in metadata_by_id or source_id in ytmusic_evidence
+        if (source_id in metadata_by_id or source_id in ytmusic_evidence)
+        and not metadata_by_id.get(source_id, {}).get("excluded")
     ]
     matched = [source for source in (_match_source(recording, row) for row in metadata) if source]
     if not matched and configured_provider_value("YOUTUBE_DATA_API_KEY"):
@@ -915,6 +1037,14 @@ def _enumerate_youtube_sources(server: Any, item: Dict[str, Any]) -> List[Dict[s
     return matched
 
 
+class SourcePreparationError(RuntimeError):
+    """A compatible recording exists, but verification could not finish."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
 def resolve_user_requested_playback_source(
     server: Any,
     *,
@@ -925,6 +1055,7 @@ def resolve_user_requested_playback_source(
     duration: int = 0,
     source_id: str = "",
     source_provider: str = "youtube",
+    foreground: bool = False,
 ) -> Dict[str, Any] | None:
     """Resolve one canonical recording for an explicit playback request.
 
@@ -989,7 +1120,17 @@ def resolve_user_requested_playback_source(
         )
         return existing
 
-    candidates = _enumerate_youtube_sources(server, item)
+    # Reuse the identity discovered during browsing. Actual playback still
+    # passes through the same cache and acquisition owner as a direct ID.
+    matches = []
+    if metadata_discovery():
+        matches = sorted(
+            (match for row in known_sources
+             if (match := catalog_match([row], item)) is not None
+             and (_source_retry_at(row) <= time.time() or (foreground and row.get("background_retryable")))),
+            key=_source_rank, reverse=True,
+        )
+    candidates = matches or _enumerate_youtube_sources(server, item)
     if not candidates:
         print(
             "[EBB:playback-source] "
@@ -997,21 +1138,30 @@ def resolve_user_requested_playback_source(
             f"hint={normalized_source_id or '-'}"
         )
         return None
-    _store_sources(server, [(entity_key, source) for source in candidates])
+    if not matches:
+        _store_sources(server, [(entity_key, source) for source in candidates])
     rejected_ids = {
         _text(source.get("source_id"))
         for source in known_sources
         if _source_is_terminal(source)
         or (
             _source_retry_at(source) > time.time()
+            and not (foreground and source.get('background_retryable'))
         )
     }
+    temporary_failure = None
     for candidate in candidates[:4]:
         if _text(candidate.get("source_id")) in rejected_ids:
             continue
-        verified, outcome = _verify_source(server, entity_key, candidate)
+        verified, outcome = _verify_source(server, entity_key, candidate, foreground=foreground)
         if outcome == "preparation_busy":
-            break
+            raise SourcePreparationError(outcome)
+        if outcome in {"preparation_timeout", "stream_failed", "source_blocked"}:
+            temporary_failure = outcome
+        if (metadata_discovery() and outcome == "source_blocked"
+                and ((verified or {}).get("failure_diagnostics") or {}).get("provider_reason") == "bot_verification"):
+            # This is provider-wide. Do not reject the recording or try its other uploads.
+            raise SourcePreparationError(outcome)
         if verified is not None:
             _store_sources(server, [(entity_key, verified)])
         if verified is not None and outcome in {
@@ -1024,6 +1174,8 @@ def resolve_user_requested_playback_source(
                 f"source={_text(verified.get('source_id')) or '-'}"
             )
             return verified
+    if temporary_failure:
+        raise SourcePreparationError(temporary_failure)
     print(
         "[EBB:playback-source] "
         f"track={normalized_key} outcome=verification_failed "
@@ -1032,8 +1184,18 @@ def resolve_user_requested_playback_source(
     return None
 
 
-def _verify_source(server: Any, entity_key: str, source: Dict[str, Any]) -> Tuple[Dict[str, Any] | None, str]:
+def _verify_discovery_source(server, entity_key, source):
+    # Enter the context inside the worker thread. Queue preparation and
+    # listener-requested source resolution have their own admission rules.
+    from ..api.stream_sources import discovery_lookup
+    with discovery_lookup():
+        return _verify_source(server, entity_key, source)
+
+
+def _verify_source(server: Any, entity_key: str, source: Dict[str, Any], *,
+                   foreground: bool = False) -> Tuple[Dict[str, Any] | None, str]:
     from ..api.stream_cache import get_stream_cache
+    from ..api.stream_sources import CachedStreamFailure, can_retry_background_failure
     from ..api.stream_core_runtime import classify_stream_failure, get_stream_info, stream_failure_diagnostics
 
     source_id = _text(source.get("source_id"))
@@ -1053,7 +1215,7 @@ def _verify_source(server: Any, entity_key: str, source: Dict[str, Any]) -> Tupl
                 "retry_at": 0.0,
             }
             return verified, "verified_cache"
-        info = get_stream_info(server, source_id, background=True)
+        info = get_stream_info(server, source_id, background=not foreground)
         if not _text((info or {}).get("url")):
             raise RuntimeError("stream_url_missing")
         verified = {
@@ -1073,13 +1235,20 @@ def _verify_source(server: Any, entity_key: str, source: Dict[str, Any]) -> Tupl
         if code == "preparation_busy":
             return None, "preparation_busy"
         blocked = code == "source_blocked"
-        transient = code != "video_unavailable"
+        diagnostics = failure.get("diagnostics") or stream_failure_diagnostics(exc)
+        # An owner can make a private upload public later. Keep the track on
+        # the existing retry schedule without retrying within a play attempt.
+        transient = code != "video_unavailable" or diagnostics.get("provider_reason") == "private_video"
         failed = {
             **source,
+            "background_retryable": (
+                not foreground and can_retry_background_failure(code, diagnostics)
+                and (not isinstance(exc, CachedStreamFailure) or bool(exc.payload.get('background')))
+            ),
             "verification_state": "temporarily_blocked" if transient else "unavailable",
             "last_failure_at": now,
             "failure_reason": failure.get("code") or "stream_failed",
-            "failure_diagnostics": stream_failure_diagnostics(exc),
+            "failure_diagnostics": diagnostics,
             "retry_at": now + (_BLOCKED_TTL_SECONDS if blocked else
                                _FORMAT_UNAVAILABLE_TTL_SECONDS if code == "format_unavailable"
                                else _TRANSIENT_RETRY_SECONDS) if transient else 0.0,
@@ -1137,7 +1306,8 @@ def _apply_source(item: Dict[str, Any], source: Dict[str, Any]) -> Dict[str, Any
             "provider": "youtube",
             "source_id": source_id,
             "authority": authority,
-            "verified_at": float(source.get("verified_at") or time.time()),
+            "verified_at": float(source.get("verified_at") or 0),
+            **({"identity_matched": True} if source.get("verification_state") == "matched" else {}),
         },
     })
 
@@ -1495,6 +1665,7 @@ def verify_materialized_supply(
     max_workers: int = _MAX_VERIFICATION_WORKERS,
     time_budget_seconds: float | None = None,
     hydrate_artist_artwork: bool = True,
+    persist_sources: bool = True,
 ) -> MaterializedCandidateSupply:
     started = time.perf_counter()
     deadline = (
@@ -1524,10 +1695,11 @@ def verify_materialized_supply(
         if _recording_key(item)
     }
     stored_by_key = {key:list(values) for key,values in _load_sources(server, entity_keys).items()}
+    metadata_only = metadata_discovery()
     verified_by_key = {
         key: source
         for key, sources in stored_by_key.items()
-        if (source := _verified_source(sources, item_by_key.get(key))) is not None
+        if (source := _catalog_source(sources, item_by_key.get(key))) is not None
     }
     registry_hits = len(verified_by_key)
     renewal_keys = {
@@ -1537,7 +1709,7 @@ def verify_materialized_supply(
         if (source := verified_by_key.get(_recording_key(track))) is not None
         and time.time() - float(source.get('verified_at') or 0) >= _VERIFIED_TTL_SECONDS - 24*60*60
         and _source_retry_at(source) <= time.time()
-    } if max_new_verifications != 0 else set()
+    } if not metadata_only and max_new_verifications != 0 else set()
     for key in renewal_keys:
         verified_by_key.pop(key, None)
     verified_new = 0
@@ -1572,7 +1744,8 @@ def verify_materialized_supply(
     timed_out_tasks = 0
     capacity_deferred = 0
     shortlist_order = {key: index for index, (_pool, key, _item) in enumerate(shortlist)}
-    if not _provider_is_blocked(server):
+    matched_by_pool = Counter()
+    if metadata_only or not _provider_is_blocked(server):
         pending_tasks: List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]] = []
         lookup_tasks: List[Tuple[str, str, Dict[str, Any], set[str]]] = []
         now = time.time()
@@ -1695,11 +1868,8 @@ def verify_materialized_supply(
                             candidates,
                         ) in lookup_results.items()
                     )
-                    _store_sources(
-                        server,
-                        discovered_sources,
-                        store_initialized=True,
-                    )
+                    if persist_sources:
+                        _store_sources(server, discovered_sources, store_initialized=True)
                     for pool, entity_key, item, _rejected_ids in wave:
                         result = lookup_results.get(entity_key)
                         if result is None:
@@ -1727,109 +1897,113 @@ def verify_materialized_supply(
                 executor.shutdown(wait=False, cancel_futures=True)
         pending_tasks.sort(key=lambda task: shortlist_order[task[1]])
         pending_tasks = pending_tasks[:verification_limit]
-        from ..api.stream_core_runtime import BACKGROUND_EXTRACTION_CAPACITY
-        resolution_workers = min(worker_count, BACKGROUND_EXTRACTION_CAPACITY)
-        executor = ThreadPoolExecutor(
-            max_workers=resolution_workers,
-            thread_name_prefix="auralis-source-verify",
-        )
-        futures = {}
-        try:
-            for start in range(0, len(pending_tasks), resolution_workers):
-                remaining = remaining_seconds()
-                if remaining is not None and remaining <= 0:
-                    break
-                batch = pending_tasks[start : start + resolution_workers]
-                futures = {
-                    executor.submit(_verify_source, server, entity_key, source): (
-                        pool,
-                        entity_key,
-                        _text(source.get("authority")) or "unknown",
-                    )
-                    for pool, entity_key, _item, source in batch
-                }
-                completed_sources: List[Tuple[str, Dict[str, Any]]] = []
-                batch_timed_out = False
-                try:
-                    for future in as_completed(
-                        futures,
-                        timeout=(
-                            max(remaining_seconds() or 0.0, 0.001)
-                            if deadline is not None
-                            else None
-                        ),
-                    ):
-                        pool, entity_key, source_authority = futures[future]
-                        try:
-                            source, outcome = future.result()
-                        except Exception:
-                            source, outcome = None, "unavailable"
-                        if outcome == "preparation_busy":
-                            # Leave source records and failure budgets alone.
-                            # The durable supply job owns the next attempt;
-                            # do not spin through the remaining busy tasks.
-                            capacity_deferred += len(pending_tasks) - start
-                            continue
-                        attempted += 1
-                        attempted_by_pool[pool] = attempted_by_pool.get(pool, 0) + 1
-                        attempted_by_authority[source_authority] = (
-                            attempted_by_authority.get(source_authority, 0) + 1
-                        )
-                        if source is not None:
-                            old = _verified_source(stored_by_key.get(entity_key) or [], item_by_key.get(entity_key))
-                            if entity_key in renewal_keys and old is not None and source.get('verification_state') == 'temporarily_blocked':
-                                # Transient renewal failure does not extend or
-                                # revoke a still-valid proof. Retry is bounded.
-                                source = {**source, 'verification_state':'verified', 'verified_at':old['verified_at']}
-                            stored_by_key[entity_key] = [s for s in stored_by_key.get(entity_key) or [] if s.get('source_id') != source.get('source_id')] + [source]
-                            completed_sources.append((entity_key, source))
-                        if source is not None and outcome in {
-                            "verified_cache",
-                            "verified_resolver",
-                        }:
-                            verified_by_key[entity_key] = source
-                            verified_new += 1
-                            verified_by_pool[pool] = (
-                                verified_by_pool.get(pool, 0) + 1
-                            )
-                        elif outcome == "source_blocked":
-                            blocked_failures += 1
-                        elif outcome == "format_unavailable":
-                            format_failures += 1
-                            unavailable += 1
-                        else:
-                            unavailable += 1
-                except FuturesTimeoutError:
-                    batch_timed_out = True
-                    timed_out_tasks += sum(not future.done() for future in futures)
-                _store_sources(
-                    server,
-                    completed_sources,
-                    store_initialized=True,
-                )
-                if (
-                    blocked_failures >= 2
-                    or format_failures >= _FORMAT_FAILURE_CIRCUIT_THRESHOLD
-                ):
-                    break
-                if batch_timed_out or capacity_deferred:
-                    break
-        finally:
-            for future in futures:
-                if not future.done():
-                    future.cancel()
-            executor.shutdown(wait=False, cancel_futures=True)
-        if blocked_failures >= 2:
-            _set_provider_health(server, blocked=True, failures=blocked_failures)
-        elif format_failures >= _FORMAT_FAILURE_CIRCUIT_THRESHOLD:
-            _set_provider_health(
-                server,
-                blocked=True,
-                failures=format_failures,
-                reason="format_unavailable",
+        if metadata_only:
+            for pool, key, item, source in pending_tasks:
+                match = catalog_match([source], item)
+                if match:
+                    verified_by_key[key] = match
+                    matched_by_pool[pool] += 1
+        else:
+            from ..api.stream_core_runtime import BACKGROUND_EXTRACTION_CAPACITY
+            resolution_workers = min(worker_count, BACKGROUND_EXTRACTION_CAPACITY)
+            executor = ThreadPoolExecutor(
+                max_workers=resolution_workers,
+                thread_name_prefix="auralis-source-verify",
             )
-        elif attempted and not blocked_failures:
-            _set_provider_health(server, blocked=False)
+            futures = {}
+            try:
+                for start in range(0, len(pending_tasks), resolution_workers):
+                    remaining = remaining_seconds()
+                    if remaining is not None and remaining <= 0:
+                        break
+                    batch = pending_tasks[start : start + resolution_workers]
+                    futures = {
+                        executor.submit(_verify_discovery_source, server, entity_key, source): (
+                            pool,
+                            entity_key,
+                            _text(source.get("authority")) or "unknown",
+                        )
+                        for pool, entity_key, _item, source in batch
+                    }
+                    completed_sources: List[Tuple[str, Dict[str, Any]]] = []
+                    batch_timed_out = False
+                    try:
+                        for future in as_completed(
+                            futures,
+                            timeout=(
+                                max(remaining_seconds() or 0.0, 0.001)
+                                if deadline is not None
+                                else None
+                            ),
+                        ):
+                            pool, entity_key, source_authority = futures[future]
+                            try:
+                                source, outcome = future.result()
+                            except Exception:
+                                source, outcome = None, "unavailable"
+                            if outcome == "preparation_busy":
+                                # Leave source records and failure budgets alone.
+                                # The durable supply job owns the next attempt;
+                                # do not spin through the remaining busy tasks.
+                                capacity_deferred += len(pending_tasks) - start
+                                continue
+                            attempted += 1
+                            attempted_by_pool[pool] = attempted_by_pool.get(pool, 0) + 1
+                            attempted_by_authority[source_authority] = (
+                                attempted_by_authority.get(source_authority, 0) + 1
+                            )
+                            if source is not None:
+                                old = _verified_source(stored_by_key.get(entity_key) or [], item_by_key.get(entity_key))
+                                if entity_key in renewal_keys and old is not None and source.get('verification_state') == 'temporarily_blocked':
+                                    # Transient renewal failure does not extend or
+                                    # revoke a still-valid proof. Retry is bounded.
+                                    source = {**source, 'verification_state':'verified', 'verified_at':old['verified_at']}
+                                stored_by_key[entity_key] = [s for s in stored_by_key.get(entity_key) or [] if s.get('source_id') != source.get('source_id')] + [source]
+                                completed_sources.append((entity_key, source))
+                            if source is not None and outcome in {
+                                "verified_cache",
+                                "verified_resolver",
+                            }:
+                                verified_by_key[entity_key] = source
+                                verified_new += 1
+                                verified_by_pool[pool] = (
+                                    verified_by_pool.get(pool, 0) + 1
+                                )
+                            elif outcome == "source_blocked":
+                                blocked_failures += 1
+                            elif outcome == "format_unavailable":
+                                format_failures += 1
+                                unavailable += 1
+                            else:
+                                unavailable += 1
+                    except FuturesTimeoutError:
+                        batch_timed_out = True
+                        timed_out_tasks += sum(not future.done() for future in futures)
+                    if persist_sources:
+                        _store_sources(server, completed_sources, store_initialized=True)
+                    if (
+                        blocked_failures >= 2
+                        or format_failures >= _FORMAT_FAILURE_CIRCUIT_THRESHOLD
+                    ):
+                        break
+                    if batch_timed_out or capacity_deferred:
+                        break
+            finally:
+                for future in futures:
+                    if not future.done():
+                        future.cancel()
+                executor.shutdown(wait=False, cancel_futures=True)
+            if blocked_failures >= 2:
+                _set_provider_health(server, blocked=True, failures=blocked_failures)
+            elif format_failures >= _FORMAT_FAILURE_CIRCUIT_THRESHOLD:
+                _set_provider_health(
+                    server,
+                    blocked=True,
+                    failures=format_failures,
+                    reason="format_unavailable",
+                )
+            elif attempted and not blocked_failures:
+                _set_provider_health(server, blocked=False)
 
     # Renewal is best effort until the original proof expires. A capacity
     # deferral/deadline must not revoke or extend still-valid evidence.
@@ -1941,7 +2115,8 @@ def verify_materialized_supply(
                 continue
             source["artist_thumbnail"] = thumbnail
             artwork_updates.append((entity_key, source))
-        _store_sources(server, artwork_updates, store_initialized=True)
+        if persist_sources:
+            _store_sources(server, artwork_updates, store_initialized=True)
 
     def source_for_item(item: Dict[str, Any]) -> Dict[str, Any] | None:
         # One canonical key may occur with different editions/credits across
@@ -1949,7 +2124,7 @@ def verify_materialized_supply(
         # it cannot authorize that source for every occurrence's metadata.
         key = _recording_key(item)
         selected = verified_by_key.get(key)
-        return _verified_source(
+        return _catalog_source(
             [*(stored_by_key.get(key) or []), *([selected] if selected else [])],
             item,
         )
@@ -2007,7 +2182,7 @@ def verify_materialized_supply(
                     "playable_coverage": round(len(playable_tracks) / max(canonical_count, 1), 4),
                     "playable": bool(canonical_tracks and len(playable_tracks) >= required),
                     'source_recheck_after': min((float(source.get('verified_at') or 0) + _VERIFIED_TTL_SECONDS - 24*60*60
-                                                for _,source in matched_tracks if source is not None), default=0),
+                                                for _,source in matched_tracks if source is not None and not metadata_only), default=0),
                     "thumbnail": album_thumbnail,
                     "image": album_thumbnail,
                 }
@@ -2016,6 +2191,8 @@ def verify_materialized_supply(
 
     diagnostics = {
         **dict(supply.diagnostics or {}),
+        "new_catalog_matches": sum(matched_by_pool.values()),
+        "catalog_metadata_matches": sum(s.get("verification_state") == "matched" for s in verified_by_key.values()),
         "source_registry_candidates": len(set(entity_keys) - {""}),
         "source_registry_hits": registry_hits,
         'source_renewal_due': len(renewal_keys),
@@ -2034,7 +2211,7 @@ def verify_materialized_supply(
         "source_verification_unavailable": unavailable,
         "source_verification_format_unavailable": format_failures,
         "source_verification_blocked": blocked_failures,
-        "source_verification_circuit_open": _provider_is_blocked(server),
+        "source_verification_circuit_open": not metadata_only and _provider_is_blocked(server),
         "source_verification_elapsed_ms": int((time.perf_counter() - started) * 1000),
     }
     print(

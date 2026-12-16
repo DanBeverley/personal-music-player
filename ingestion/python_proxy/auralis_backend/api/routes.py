@@ -7,7 +7,7 @@ from .media_runtime import (
     familiar_tracks,
 )
 from .assistant_runtime import AssistantService
-from .assistant_auth import assistant_scope, assistant_work
+from .assistant_auth import account_scope, assistant_scope, assistant_work
 from .playback_window import deliver_playback_window, prepare_playback_window
 from .playback_metrics import PlaybackMetric, record_playback_metric
 from .stream_runtime import (
@@ -26,7 +26,7 @@ from ..search.catalog_pipeline import (
     load_catalog_acceptance_fixtures,
 )
 from ..search.service import SearchService
-from ..storage.artist_artwork import read_artist_artwork, read_entity_artwork
+from ..storage.artist_artwork import ARTWORK_SIZES, read_artist_artwork, read_entity_artwork
 from ..contracts import (
     AssistantChatRequest,
     AssistantSessionCreateRequest,
@@ -156,16 +156,18 @@ def get_track_details(req: DownloadRequest):
 
 
 @router.post("/related_tracks")
-def get_related_tracks(req: RelatedTracksRequest):
-    return _require_media_service().get_related_tracks(req)
+def get_related_tracks(req: RelatedTracksRequest, request: Request, background_tasks: BackgroundTasks):
+    req.user_scope_id = account_scope(request, req.user_scope_id)
+    return _require_media_service().get_related_tracks(req, defer=background_tasks.add_task)
 
 
 @router.post("/familiar_tracks")
-def get_familiar_tracks(req: FamiliarTracksRequest, request: Request, response: Response):
+def get_familiar_tracks(
+    req: FamiliarTracksRequest, request: Request, response: Response, background_tasks: BackgroundTasks,
+):
     response.headers["Cache-Control"] = "no-store"
-    scope = (assistant_scope(request, req.user_scope_id)
-             if req.user_scope_id != "guest" else "guest")
-    return familiar_tracks(_require_server(), req, scope)
+    scope = account_scope(request, req.user_scope_id)
+    return familiar_tracks(_require_server(), req, scope, defer=background_tasks.add_task)
 
 
 @router.get("/lyrics/{track_key}")
@@ -198,13 +200,14 @@ def get_track_lyrics_meaning(video_id: str, req: LyricsMeaningRequest, request: 
 
 
 @router.post("/search")
-def search(req: SearchRequest):
+def search(req: SearchRequest, request: Request):
+    req.user_scope_id = account_scope(request, req.user_scope_id)
     return _require_search_service().search(req)
 
 
 @router.post("/recognize_audio")
 async def recognize_audio(request: Request):
-    return await _require_recognition_service().recognize_audio(request)
+    return await _require_recognition_service().recognize_audio(request, resolve_scope=account_scope)
 
 
 @router.get("/search_playlist/{playlist_id}")
@@ -213,7 +216,8 @@ def search_playlist(playlist_id: str):
 
 
 @router.post("/recommended_artists")
-def recommended_artists(req: SearchRequest):
+def recommended_artists(req: SearchRequest, request: Request):
+    req.user_scope_id = account_scope(request, req.user_scope_id)
     return _require_recommendation_service().recommended_artists(req)
 
 
@@ -224,6 +228,7 @@ def get_suggestions(req: SearchRequest):
 
 @router.get("/charts")
 def charts(
+    background_tasks: BackgroundTasks,
     country: str = "GLOBAL",
     range: str = "week",
     source: str = "all",
@@ -239,6 +244,7 @@ def charts(
         source=source,
         limit=limit,
         include_history=include_history,
+        defer=background_tasks.add_task,
     )
 
 
@@ -249,28 +255,30 @@ def new_releases(limit: int = 30, refresh: bool = False):
 
 @router.post("/recommend")
 def recommend(req: SearchRequest, background_tasks: BackgroundTasks, request: Request):
-    if req.rotation_mix_impression_id:
-        req.user_scope_id = assistant_scope(request, req.user_scope_id)
+    req.user_scope_id = account_scope(request, req.user_scope_id)
     return _require_recommendation_service().recommend(req, background_tasks=background_tasks)
 
 
 @router.post("/interaction_event")
 def recommendation_interaction_event(req: RecommendationInteractionEventRequest, request: Request):
-    if req.event_type.strip().lower() in {"exclude_track", "exclude_artist"}:
-        req.event_type = req.event_type.strip().lower()
-        req.user_scope_id = assistant_scope(request, req.user_scope_id)
+    req.event_type = req.event_type.strip().lower()
+    req.user_scope_id = account_scope(
+        request, req.user_scope_id, allow_guest=req.event_type not in {"exclude_track", "exclude_artist"},
+    )
     return _require_recommendation_service().interaction_event(req)
 
 
 @router.post("/search_interaction")
-def recommendation_search_interaction(req: RecommendationSearchEventRequest):
+def recommendation_search_interaction(req: RecommendationSearchEventRequest, request: Request):
+    req.user_scope_id = account_scope(request, req.user_scope_id)
     return _require_recommendation_service().search_interaction(req)
 
 
 @router.get("/recent_search_picks")
-def recent_search_picks(user_scope_id: str = "guest", limit: int = 8):
+def recent_search_picks(request: Request, response: Response, user_scope_id: str = "guest", limit: int = 8):
+    response.headers["Cache-Control"] = "no-store"
     return _require_recommendation_service().recent_search_picks(
-        user_scope_id=user_scope_id,
+        user_scope_id=account_scope(request, user_scope_id),
         limit=limit,
     )
 
@@ -278,6 +286,7 @@ def recent_search_picks(user_scope_id: str = "guest", limit: int = 8):
 @router.post("/history_seed")
 def recommendation_history_seed(req: HistorySeedRequest, request: Request):
     import time
+    req.user_scope_id = account_scope(request, req.user_scope_id)
     arrived = request.scope.get('neatie_history_received')
     route_wait_ms = round((time.perf_counter()-arrived)*1000,2) if arrived is not None else None
     result = _require_recommendation_service().history_seed(req)
@@ -287,14 +296,16 @@ def recommendation_history_seed(req: HistorySeedRequest, request: Request):
 
 
 @router.get("/recommendation/preferences")
-def recommendation_preferences(user_scope_id: str = "guest"):
+def recommendation_preferences(request: Request, response: Response, user_scope_id: str = "guest"):
+    response.headers["Cache-Control"] = "no-store"
     return _require_recommendation_service().recommendation_preferences(
-        user_scope_id=user_scope_id,
+        user_scope_id=account_scope(request, user_scope_id),
     )
 
 
 @router.put("/recommendation/preferences")
-def update_recommendation_preferences(req: RecommendationPreferencesRequest):
+def update_recommendation_preferences(req: RecommendationPreferencesRequest, request: Request):
+    req.user_scope_id = account_scope(request, req.user_scope_id, allow_guest=False)
     return _require_recommendation_service().update_recommendation_preferences(req)
 
 
@@ -401,7 +412,7 @@ def get_artist_details(artist_id: str, background_tasks: BackgroundTasks,
 
 @router.get("/artist_artwork/{token}")
 def get_artist_artwork(token: str, size: int = 0):
-    if size not in (0, 160, 384, 768):
+    if size and size not in ARTWORK_SIZES:
         return Response(status_code=400)
     if size:
         from ..storage.artist_artwork import get_artist_artwork_cache
@@ -421,7 +432,7 @@ def get_artist_artwork(token: str, size: int = 0):
 
 @router.get("/entity_artwork/{token}")
 def get_entity_artwork(token: str, size: int = 0):
-    if size not in (0, 160, 384, 768):
+    if size and size not in ARTWORK_SIZES:
         return Response(status_code=400)
     if size:
         from ..storage.artist_artwork import get_entity_artwork_cache

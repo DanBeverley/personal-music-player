@@ -141,17 +141,19 @@ def prune_expired_runtime_caches(now: float | None = None) -> None:
 
 
 def lookup_ttl_cache(cache_root, lock: Lock, namespace: str, key: str):
-    now = time.time()
     with lock:
-        _prune_root(cache_root, now)
-        namespace_cache = cache_root.get(namespace) or {}
+        namespace_cache = cache_root.get(namespace)
+        if namespace_cache is None:
+            return None
         cached = namespace_cache.get(key)
-        if cached and cached.get("expires_at", 0) > now:
-            cached["accessed_at"] = time.monotonic()
-            return cached.get("value")
-        if cached:
+        if cached is None:
+            return None
+        # Writes and the periodic maintenance loop enforce cache-wide bounds.
+        if cached.get("expires_at", 0) <= time.time():
             namespace_cache.pop(key, None)
-    return None
+            return None
+        cached["accessed_at"] = time.monotonic()
+        return cached.get("value")
 
 
 def store_ttl_cache(cache_root, lock: Lock, namespace: str, key: str, value, ttl_seconds: int) -> None:

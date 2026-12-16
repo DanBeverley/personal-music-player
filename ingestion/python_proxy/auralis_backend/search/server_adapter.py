@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
+from ..domain.server_adapter import DomainServerAdapter
 from ..runtime_context import resolve_server
 
 
@@ -13,34 +14,13 @@ class SearchServerAdapter:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.raw, name)
 
-    def normalize_text(self, value: Any) -> str:
-        return self.raw._normalize_text(value)
-
     def query_tokens(self, value: str | None) -> list[str]:
         return self.raw._query_tokens(value)
 
-    def trim_text(self, value: Optional[str]) -> str:
-        return self.raw._recommendation_trim_text(value)
-
-    def unique_strings(
-        self,
-        values: Iterable[str] | None,
-        limit: int | None = None,
-    ) -> list[str]:
-        return list(self.raw._recommendation_unique_strings(values or [], limit))
-
-    def build_artist_details_payload(
-        self,
-        artist_id: str,
-        *,
-        enrich_related: bool = True,
-        lightweight: bool = False,
-    ) -> dict[str, Any]:
-        return self.raw._build_artist_details_payload(
-            artist_id,
-            enrich_related=enrich_related,
-            lightweight=lightweight,
-        )
+    normalize_text = DomainServerAdapter.normalize_text
+    trim_text = DomainServerAdapter.trim_text
+    unique_strings = DomainServerAdapter.unique_strings
+    build_artist_details_payload = DomainServerAdapter.build_artist_details_payload
 
     def search_upstream_call_with_retry(self, fn, *, default, timeout_seconds=None):
         return self.raw._search_upstream_call_with_retry(

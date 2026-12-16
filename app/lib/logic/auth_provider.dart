@@ -39,6 +39,13 @@ SupabaseClient? get supabaseClientOrNull {
 String? get currentAuthenticatedUserId =>
     supabaseClientOrNull?.auth.currentUser?.id;
 
+Map<String, String> proxyAccountHeaders(String? scopeId) {
+  final session = supabaseClientOrNull?.auth.currentSession;
+  return session != null && session.user.id == scopeId
+      ? {'Authorization': 'Bearer ${session.accessToken}'}
+      : const {};
+}
+
 String? get rememberedStorageScopeId => _rememberedStorageScopeId;
 
 String get activeStorageScopeId => _sanitizeScopeSegment(

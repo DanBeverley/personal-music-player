@@ -391,7 +391,8 @@ class HomeStateRepository(_Repository):
         timestamp = time.time() if now is None else float(now)
         connection = self._connect()
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            # Feed artifacts are immutable. Validate before acquiring the write
+            # lock, then guard the update against queue changes and pruning.
             row = connection.execute(
                 "SELECT * FROM home_feed_state WHERE user_scope_id = ?",
                 [scope],
@@ -406,7 +407,6 @@ class HomeStateRepository(_Repository):
                 or (launch_token and launch_token == state.last_launch_token)
                 or (state.active_artifact_id and state.active_since > 0
                     and timestamp - state.active_since < minimum_active_age)):
-                connection.rollback()
                 return state, ""
             promoted = state.ready_artifact_ids[0]
             self._require_artifact(
@@ -418,27 +418,35 @@ class HomeStateRepository(_Repository):
                 require_complete_bundle=True,
             )
             remaining = state.ready_artifact_ids[1:]
-            connection.execute(
-                """
+            statement = """
                 UPDATE home_feed_state
                 SET active_artifact_id = ?, ready_artifact_ids_json = ?, active_since = ?,
                     active_version = active_version + 1,
                     last_launch_token = CASE WHEN ? != '' THEN ?
                         ELSE last_launch_token END,
                     revision = revision + 1, updated_at = ?
-                WHERE user_scope_id = ? AND revision = ?
-                """,
-                [
-                    promoted,
-                    _canonical_json(list(remaining)),
-                    timestamp,
-                    str(launch_token or ""),
-                    str(launch_token or ""),
-                    timestamp,
-                    scope,
-                    expected_revision,
-                ],
+                WHERE home_feed_state.user_scope_id = ? AND revision = ?
+                  AND EXISTS (
+                    SELECT 1 FROM home_feed_artifacts AS artifact
+                    WHERE artifact.artifact_id = ?
+                      AND artifact.user_scope_id = home_feed_state.user_scope_id
+                      AND artifact.created_at BETWEEN ? AND ?
+                      AND artifact.expires_at > ?
+                  )
+                """
+            values = [
+                promoted, _canonical_json(list(remaining)), timestamp,
+                str(launch_token or ""), str(launch_token or ""), timestamp,
+                scope, expected_revision, promoted,
+                timestamp - READY_ARTIFACT_TTL_SECONDS, timestamp, timestamp,
+            ]
+            execute_atomic = getattr(connection, "execute_atomic", None)
+            changed = (
+                execute_atomic(statement, values, priority=bool(launch_token and expected_active_version is not None))
+                if execute_atomic else connection.execute(statement, values)
             )
+            if changed.rowcount != 1:
+                raise StaleRevision("Home changed before the prepared edition could be activated")
             connection.commit()
             return self.get(scope), promoted  # type: ignore[return-value]
         except Exception:

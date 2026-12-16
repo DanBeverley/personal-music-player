@@ -3,8 +3,57 @@ from __future__ import annotations
 from typing import Any
 import os
 import sqlite3
+import zlib
 
 from ..runtime_context import resolve_server as _resolve_runtime_server
+from .turso_store import TursoConnection, set_sqlite_busy_timeout, turso_store_url
+
+
+_CATALOG_PACKED = b"NCP1"
+_CATALOG_PAYLOAD_LIMIT = 8 * 1024 * 1024
+
+
+def pack_local_json(value: str) -> str | bytes:
+    """Encode an eligible JSON value without changing its logical bytes."""
+    raw = value.encode("utf-8")
+    if len(raw) > _CATALOG_PAYLOAD_LIMIT:
+        return value
+    packed = _CATALOG_PACKED + zlib.compress(raw, 3)
+    return packed if len(packed) < len(raw) else value
+
+
+def pack_catalog_payload(value: str) -> str | bytes:
+    return _pack_sqlite_payload(value, "NEATIE_COMPACT_CATALOG_WRITES")
+
+
+def pack_feature_payload(value: str) -> str | bytes:
+    return _pack_sqlite_payload(value, "NEATIE_COMPACT_FEATURE_WRITES")
+
+
+def _pack_sqlite_payload(value: str, flag: str) -> str | bytes:
+    if os.environ.get(flag) != "1" or turso_store_url():
+        return value
+    return pack_local_json(value)
+
+
+def unpack_local_json(value):
+    if not isinstance(value, bytes) or not value.startswith(_CATALOG_PACKED):
+        return value
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(value[len(_CATALOG_PACKED):], _CATALOG_PAYLOAD_LIMIT + 1)
+    except zlib.error as error:
+        raise ValueError("Invalid compact SQLite JSON payload") from error
+    if len(raw) > _CATALOG_PAYLOAD_LIMIT or not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid compact SQLite JSON payload")
+    return raw.decode("utf-8")
+
+
+def _catalog_aware_row(cursor, values):
+    if any(isinstance(value, bytes) and value.startswith(_CATALOG_PACKED) for value in values):
+        values = tuple(unpack_local_json(value) if col[0] in ("payload_json", "artifact_json") else value
+                       for col, value in zip(cursor.description, values))
+    return sqlite3.Row(cursor, values)
 
 
 def resolve_server(server: Any | None = None) -> Any:
@@ -17,10 +66,69 @@ def _store_path(server: Any) -> str:
 
 
 def _store_is_initialized(server: Any) -> bool:
-    path = _store_path(server)
+    remote = turso_store_url()
+    path = remote or _store_path(server)
     if str(getattr(server, "_recommendation_store_initialized_path", "")) != path:
         return False
-    return path == ":memory:" or os.path.exists(path)
+    return bool(remote) or path == ":memory:" or os.path.exists(path)
+
+
+def ensure_catalog_search_index(connection) -> None:
+    """Create the derived full-text index and maintain it with catalog changes."""
+    # Derived text index: no copied payloads or account data. Build
+    # once during store initialization, never during a Search read.
+    indexed = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='catalog_search_fts'"
+    ).fetchone()
+    connection.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS catalog_search_fts USING fts5(
+            display_title, display_artist, display_album,
+            content='catalog_entities', content_rowid='rowid',
+            tokenize='trigram'
+        )
+    """)
+    connection.execute("""CREATE TRIGGER IF NOT EXISTS catalog_search_insert
+        AFTER INSERT ON catalog_entities BEGIN
+        INSERT INTO catalog_search_fts(rowid, display_title, display_artist, display_album)
+        VALUES (new.rowid, new.display_title, new.display_artist, new.display_album);
+        END""")
+    connection.execute("""CREATE TRIGGER IF NOT EXISTS catalog_search_delete
+        AFTER DELETE ON catalog_entities BEGIN
+        INSERT INTO catalog_search_fts(catalog_search_fts, rowid, display_title, display_artist, display_album)
+        VALUES ('delete', old.rowid, old.display_title, old.display_artist, old.display_album);
+        END""")
+    connection.execute("""CREATE TRIGGER IF NOT EXISTS catalog_search_update
+        AFTER UPDATE OF display_title, display_artist, display_album ON catalog_entities
+        WHEN old.display_title != new.display_title OR old.display_artist != new.display_artist
+             OR old.display_album != new.display_album BEGIN
+        INSERT INTO catalog_search_fts(catalog_search_fts, rowid, display_title, display_artist, display_album)
+        VALUES ('delete', old.rowid, old.display_title, old.display_artist, old.display_album);
+        INSERT INTO catalog_search_fts(rowid, display_title, display_artist, display_album)
+        VALUES (new.rowid, new.display_title, new.display_artist, new.display_album);
+        END""")
+    if not indexed:
+        connection.execute("INSERT INTO catalog_search_fts(catalog_search_fts) VALUES ('rebuild')")
+
+
+def _install_training_revision(connection):
+    # The API and worker share this revision. Rollbacks undo the increment
+    # with the event, including bulk imports and deletes.
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS recommendation_training_revision "
+        "(id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO recommendation_training_revision VALUES (1, 0)"
+    )
+    for table in ("recommendation_events", "recommendation_search_events"):
+        for action in ("INSERT", "UPDATE", "DELETE"):
+            connection.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS {table}_training_{action.lower()}
+                AFTER {action} ON {table} BEGIN
+                    UPDATE recommendation_training_revision
+                    SET revision = revision + 1 WHERE id = 1;
+                END
+            """)
 
 
 def init_recommendation_store(server: Any | None = None) -> Any:
@@ -32,10 +140,14 @@ def init_recommendation_store(server: Any | None = None) -> Any:
             return resolved
         connection = open_recommendation_store_connection_raw(resolved)
         try:
-            if _store_path(resolved) != ":memory:":
-                connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
-            connection.execute("PRAGMA busy_timeout=15000")
+            remote = turso_store_url()
+            if remote:
+                connection.execute("BEGIN IMMEDIATE")
+            else:
+                if _store_path(resolved) != ":memory:":
+                    connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=NORMAL")
+                set_sqlite_busy_timeout(connection, 15000)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS recommendation_events (
@@ -125,6 +237,8 @@ def init_recommendation_store(server: Any | None = None) -> Any:
                 "CREATE INDEX IF NOT EXISTS idx_recommendation_search_events_query_time "
                 "ON recommendation_search_events(query, occurred_at DESC)"
             )
+            if remote:
+                _install_training_revision(connection)
             try:
                 connection.execute(
                     """
@@ -330,39 +444,7 @@ def init_recommendation_store(server: Any | None = None) -> Any:
                     "CREATE INDEX IF NOT EXISTS idx_catalog_entities_artist "
                     "ON catalog_entities(entity_type, display_artist, updated_at DESC)"
                 )
-                # Derived text index: no copied payloads or account data. Build
-                # once during store initialization, never during a Search read.
-                indexed = connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='catalog_search_fts'"
-                ).fetchone()
-                connection.execute("""
-                    CREATE VIRTUAL TABLE IF NOT EXISTS catalog_search_fts USING fts5(
-                        display_title, display_artist, display_album,
-                        content='catalog_entities', content_rowid='rowid',
-                        tokenize='trigram'
-                    )
-                """)
-                connection.execute("""CREATE TRIGGER IF NOT EXISTS catalog_search_insert
-                    AFTER INSERT ON catalog_entities BEGIN
-                    INSERT INTO catalog_search_fts(rowid, display_title, display_artist, display_album)
-                    VALUES (new.rowid, new.display_title, new.display_artist, new.display_album);
-                    END""")
-                connection.execute("""CREATE TRIGGER IF NOT EXISTS catalog_search_delete
-                    AFTER DELETE ON catalog_entities BEGIN
-                    INSERT INTO catalog_search_fts(catalog_search_fts, rowid, display_title, display_artist, display_album)
-                    VALUES ('delete', old.rowid, old.display_title, old.display_artist, old.display_album);
-                    END""")
-                connection.execute("""CREATE TRIGGER IF NOT EXISTS catalog_search_update
-                    AFTER UPDATE OF display_title, display_artist, display_album ON catalog_entities
-                    WHEN old.display_title != new.display_title OR old.display_artist != new.display_artist
-                         OR old.display_album != new.display_album BEGIN
-                    INSERT INTO catalog_search_fts(catalog_search_fts, rowid, display_title, display_artist, display_album)
-                    VALUES ('delete', old.rowid, old.display_title, old.display_artist, old.display_album);
-                    INSERT INTO catalog_search_fts(rowid, display_title, display_artist, display_album)
-                    VALUES (new.rowid, new.display_title, new.display_artist, new.display_album);
-                    END""")
-                if not indexed:
-                    connection.execute("INSERT INTO catalog_search_fts(catalog_search_fts) VALUES ('rebuild')")
+                ensure_catalog_search_index(connection)
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS catalog_entity_aliases (
@@ -547,6 +629,14 @@ def init_recommendation_store(server: Any | None = None) -> Any:
                 "ON recommendation_impressions(user_scope_id, created_at DESC)"
             )
             connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_reco_impressions_experiment_time "
+                "ON recommendation_impressions(experiment_key, created_at)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_reco_impressions_user_track_time "
+                "ON recommendation_impressions(user_scope_id, track_id, created_at DESC)"
+            )
+            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS recommendation_attributed_interactions (
                     interaction_id TEXT PRIMARY KEY,
@@ -605,19 +695,21 @@ def init_recommendation_store(server: Any | None = None) -> Any:
                 """
             )
             connection.commit()
-            resolved._recommendation_store_initialized_path = _store_path(resolved)
+            resolved._recommendation_store_initialized_path = remote or _store_path(resolved)
         finally:
             connection.close()
     return resolved
 
 
 def open_recommendation_store_connection_raw(server: Any):
+    if remote := turso_store_url():
+        return TursoConnection(remote)
     connection = sqlite3.connect(
         server.RECOMMENDATION_STORE_DB_PATH,
         timeout=15.0,
     )
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=15000")
+    connection.row_factory = _catalog_aware_row
+    set_sqlite_busy_timeout(connection, 15000)
     return connection
 
 

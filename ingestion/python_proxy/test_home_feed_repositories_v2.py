@@ -5,6 +5,9 @@ import sqlite3
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -31,17 +34,12 @@ from auralis_backend.home_feed import (  # noqa: E402
     RadioSnapshotRecord,
     StaleRevision,
 )
+from auralis_backend.home_feed.repository_records import (
+    CandidateSnapshotRepository,
+    HOME_FEED_SCHEMA_VERSION,
+)
 from auralis_backend.home_feed.bundles import with_feed_bundle_manifest  # noqa: E402
-
-
-def _factory(path: pathlib.Path):
-    def connect() -> sqlite3.Connection:
-        connection = sqlite3.connect(path, timeout=15)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=15000")
-        return connection
-
-    return connect
+from auralis_backend.recommend.turso_store import TursoConnection  # noqa: E402
 
 
 def _seed_artifacts(repositories: HomeRepositorySet, *, now: float = 100) -> None:
@@ -89,8 +87,14 @@ def _seed_artifacts(repositories: HomeRepositorySet, *, now: float = 100) -> Non
         )
 
 
-def test_schema_is_first_class_and_idempotent(tmp_path: pathlib.Path) -> None:
-    factory = _factory(tmp_path / "home.sqlite")
+def test_schema_is_first_class_and_idempotent(home_db_factory, tmp_path: pathlib.Path) -> None:
+    factory = home_db_factory(tmp_path / "home.sqlite")
+    HomeRepositorySet(factory)
+    with factory() as previous_schema:
+        previous_schema.execute("UPDATE home_feed_schema_meta SET version = 10")
+        previous_schema.execute("DROP INDEX idx_home_feed_jobs_lane_due")
+        previous_schema.execute("DROP INDEX idx_home_feed_jobs_lane_lease")
+    previous_schema.close()
     HomeRepositorySet(factory)
     HomeRepositorySet(factory)
 
@@ -114,15 +118,18 @@ def test_schema_is_first_class_and_idempotent(tmp_path: pathlib.Path) -> None:
         version = connection.execute(
             "SELECT version FROM home_feed_schema_meta WHERE singleton = 1"
         ).fetchone()
-        assert version["version"] == 7
+        assert version["version"] == HOME_FEED_SCHEMA_VERSION
+        indexes = {row["name"] for row in connection.execute("PRAGMA index_list(home_feed_jobs)")}
+        assert {"idx_home_feed_jobs_lane_due", "idx_home_feed_jobs_lane_lease"} <= indexes
     finally:
         connection.close()
 
 
 def test_delayed_idle_supply_does_not_own_an_urgent_refresh(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "idle-supply.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "idle-supply.sqlite"))
     now = 1_000.0
     idle = repositories.jobs.enqueue_singleton(
         "user-1",
@@ -165,9 +172,10 @@ def test_delayed_idle_supply_does_not_own_an_urgent_refresh(
 
 
 def test_schema_migrates_existing_artifacts_to_allocation_epochs(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    factory = _factory(tmp_path / "home-v6.sqlite")
+    factory = home_db_factory(tmp_path / "home-v6.sqlite")
     connection = factory()
     try:
         connection.execute(
@@ -204,8 +212,8 @@ def test_schema_migrates_existing_artifacts_to_allocation_epochs(
         connection.close()
 
 
-def test_state_repository_is_cas_guarded_persistent_fifo(tmp_path: pathlib.Path) -> None:
-    factory = _factory(tmp_path / "home.sqlite")
+def test_state_repository_is_cas_guarded_persistent_fifo(home_db_factory, tmp_path: pathlib.Path) -> None:
+    factory = home_db_factory(tmp_path / "home.sqlite")
     repositories = HomeRepositorySet(factory)
     _seed_artifacts(repositories)
     repository = repositories.state
@@ -242,9 +250,10 @@ def test_state_repository_is_cas_guarded_persistent_fifo(tmp_path: pathlib.Path)
 
 
 def test_concurrent_queue_appends_have_one_transactional_winner(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    factory = _factory(tmp_path / "home.sqlite")
+    factory = home_db_factory(tmp_path / "home.sqlite")
     repositories = HomeRepositorySet(factory)
     _seed_artifacts(repositories)
     state = repositories.state.get_or_create("user-1", now=100)
@@ -273,8 +282,8 @@ def test_concurrent_queue_appends_have_one_transactional_winner(
     assert persisted is not None and len(persisted.ready_artifact_ids) == 1
 
 
-def test_expired_ready_artifact_cannot_be_promoted(tmp_path: pathlib.Path) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "home.sqlite"))
+def test_expired_ready_artifact_cannot_be_promoted(home_db_factory, tmp_path: pathlib.Path) -> None:
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "home.sqlite"))
     _seed_artifacts(repositories)
     state = repositories.state.get_or_create("user-1", now=100)
     state = repositories.state.initialize_active(
@@ -292,9 +301,10 @@ def test_expired_ready_artifact_cannot_be_promoted(tmp_path: pathlib.Path) -> No
 
 
 def test_candidate_snapshots_distinguish_fresh_from_durable_usable_supply(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "home.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "home.sqlite"))
     snapshot = CandidateSnapshotRecord(
         snapshot_id="candidate-1",
         user_scope_id="user-1",
@@ -326,8 +336,144 @@ def test_candidate_snapshots_distinguish_fresh_from_durable_usable_supply(
         )
 
 
-def test_artifacts_require_existing_supply_and_are_immutable(tmp_path: pathlib.Path) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "home.sqlite"))
+def test_familiar_projection_backfills_legacy_snapshot_without_changing_its_content(home_db_factory, tmp_path):
+    connect = home_db_factory(tmp_path / 'familiar.sqlite')
+    repository = CandidateSnapshotRepository(connect)
+    track = {'id': 'fixture-track', 'title': 'Fixture', 'related_to_track': 'anchor'}
+    entry = {'item_type': 'track', 'item': track}
+    record = CandidateSnapshotRecord(snapshot_id='snapshot', user_scope_id='listener',
+        profile_fingerprint='profile', generated_at=100, expires_at=200,
+        payload={'pools': {'similarity': [entry], 'genre_mood': [entry]}})
+    repository.put(record)
+    expected = (['similarity', track], ['genre_mood', track])
+    assert repository.familiar_tracks('snapshot', 'listener') == expected
+    assert repository.familiar_tracks('snapshot', 'other') is None
+    db = connect()
+    try:
+        db.execute('UPDATE home_candidate_snapshots SET familiar_projection = NULL')
+        db.commit()
+    finally:
+        db.close()
+    repository.prepare_familiar_tracks('snapshot', 'other')
+    assert repository.familiar_tracks('snapshot', 'listener') is None
+    repository.prepare_familiar_tracks('snapshot', 'listener')
+    assert repository.familiar_tracks('snapshot', 'listener') == expected
+    assert repository.get('snapshot') == record
+
+
+def test_remote_candidate_scan_batches_bodies_without_changing_order(home_db_factory, tmp_path) -> None:
+    connect = home_db_factory(tmp_path / "remote-scan.sqlite")
+    local = CandidateSnapshotRepository(connect)
+    for snapshot_id, generated_at, scope in (
+        ("a", 20, "user-1"), ("b", 20, "user-1"), ("c", 19, "user-1"),
+        ("future", 22, "user-1"), ("other-user", 21, "user-2"),
+    ):
+        local.put(CandidateSnapshotRecord(
+            snapshot_id=snapshot_id, user_scope_id=scope, profile_fingerprint="profile-1",
+            generated_at=generated_at, expires_at=100, payload={"metadata": "é" * 60},
+        ))
+
+    batches = []
+
+    class BufferedRemote(TursoConnection):
+        def __init__(self):
+            self.db = connect()
+
+        def execute(self, sql, parameters=()):
+            if "WHERE snapshot_id IN" in sql:
+                batches.append(tuple(parameters))
+            return self.db.execute(sql, parameters)
+
+        def close(self):
+            self.db.close()
+
+    remote = CandidateSnapshotRepository(BufferedRemote)
+    remote._REMOTE_BATCH_BYTES = 300
+    expected = local.recent("user-1", now=21, limit=3)
+    assert tuple(remote.iter_recent("user-1", now=21, limit=3)) == expected
+    assert [snapshot.snapshot_id for snapshot in expected] == ["b", "a", "c"]
+    assert batches == [("b", "a"), ("c",)]
+
+    batches.clear()
+    remote._REMOTE_BATCH_BYTES = 64
+    assert tuple(remote.iter_recent("user-1", now=21, limit=2)) == expected[:2]
+    assert batches == [("b",), ("a",)]
+
+
+def test_candidate_snapshot_recovers_from_transient_writer_lock(tmp_path) -> None:
+    begins = []
+
+    class BusyOnce(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql == "BEGIN IMMEDIATE":
+                begins.append(sql)
+                if len(begins) == 1:
+                    error = sqlite3.OperationalError("database is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+            return super().execute(sql, parameters)
+
+    def connect():
+        connection = sqlite3.connect(tmp_path / "home.sqlite", factory=BusyOnce)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    snapshots = CandidateSnapshotRepository(connect)
+    snapshot = CandidateSnapshotRecord(
+        snapshot_id="candidate-1",
+        user_scope_id="user-1",
+        profile_fingerprint="profile-1",
+        generated_at=100,
+        expires_at=100 + CANDIDATE_SNAPSHOT_TTL_SECONDS,
+        payload={"track_ids": ["a", "b"]},
+    )
+    snapshots.put(snapshot)
+    assert len(begins) == 2
+    assert snapshots.get(snapshot.snapshot_id) == snapshot
+
+
+def test_worker_snapshot_reads_share_only_read_only_values(home_db_factory, tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("NEATIE_COMPACT_INVENTORY_WRITES", "true")
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "shared.sqlite"))
+    track = {"id": "song", "evidence": {"sources": ["catalog"]}, "description": "a" * 18000}
+    album = {"id": "album", "tracks": [track], "canonical_tracks": [deepcopy(track)]}
+    candidate = {"item": album, "item_type": "album"}
+    snapshot = CandidateSnapshotRecord(
+        snapshot_id="shared",
+        user_scope_id="user-1",
+        profile_fingerprint="profile-1",
+        generated_at=100,
+        expires_at=200,
+        payload={"pools": {"album": [candidate], "freshness": [candidate]}},
+    )
+    repositories.candidates.put(snapshot)
+
+    borrowed, = repositories.candidates.iter_recent("user-1", now=101, copy_references=False)
+    assert borrowed == snapshot
+    left = borrowed.payload["pools"]["album"][0]["item"]
+    right = borrowed.payload["pools"]["freshness"][0]["item"]
+    assert left is not right
+    assert left["tracks"] is right["tracks"] is left["canonical_tracks"]
+    with pytest.raises(TypeError, match="read-only"):
+        left["tracks"][0]["evidence"]["sources"].append("unverified")
+    with pytest.raises(TypeError, match="read-only"):
+        right["tracks"][0]["id"] = "changed"
+    left["tracks"] = deepcopy(left["tracks"])
+    left["tracks"][0]["evidence"]["sources"].append("worker")
+    assert right["tracks"][0]["evidence"]["sources"] == ["catalog"]
+    assert left["canonical_tracks"][0]["evidence"]["sources"] == ["catalog"]
+    revised = replace(borrowed, snapshot_id="revised")
+    repositories.candidates.put(revised)
+    assert repositories.candidates.get("revised") == revised
+
+    owned = repositories.candidates.get("shared")
+    owned.payload["pools"]["album"][0]["item"]["tracks"][0]["id"] = "local edit"
+    assert owned.payload["pools"]["freshness"][0]["item"]["tracks"][0]["id"] == "song"
+    assert repositories.candidates.get("shared", copy_references=False) == snapshot
+
+
+def test_artifacts_require_existing_supply_and_are_immutable(home_db_factory, tmp_path: pathlib.Path) -> None:
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "home.sqlite"))
     missing = FeedArtifactRecord(
         artifact_id="feed-missing-supply",
         user_scope_id="user-1",
@@ -374,9 +520,10 @@ def test_artifacts_require_existing_supply_and_are_immutable(tmp_path: pathlib.P
 
 
 def test_account_reset_deletes_only_the_requested_home_scope(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    factory = _factory(tmp_path / "home.sqlite")
+    factory = home_db_factory(tmp_path / "home.sqlite")
     repositories = HomeRepositorySet(factory)
     _seed_artifacts(repositories)
     state = repositories.state.get_or_create("user-1", now=100)
@@ -400,8 +547,8 @@ def test_account_reset_deletes_only_the_requested_home_scope(
     assert repositories.state.get("user-2") is not None
 
 
-def test_jobs_are_idempotent_leased_retryable_and_terminal(tmp_path: pathlib.Path) -> None:
-    jobs = HomeRepositorySet(_factory(tmp_path / "home.sqlite")).jobs
+def test_jobs_are_idempotent_leased_retryable_and_terminal(home_db_factory, tmp_path: pathlib.Path) -> None:
+    jobs = HomeRepositorySet(home_db_factory(tmp_path / "home.sqlite")).jobs
     queued = jobs.enqueue(
         "user-1",
         HomeJobType.REFRESH_CANDIDATES,
@@ -442,9 +589,10 @@ def test_jobs_are_idempotent_leased_retryable_and_terminal(tmp_path: pathlib.Pat
 
 
 def test_delayed_retry_is_durable_but_not_reported_as_building(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    jobs = HomeRepositorySet(_factory(tmp_path / "delayed-retry.sqlite")).jobs
+    jobs = HomeRepositorySet(home_db_factory(tmp_path / "delayed-retry.sqlite")).jobs
     queued = jobs.enqueue(
         "user-1",
         HomeJobType.REFRESH_CANDIDATES,
@@ -469,9 +617,10 @@ def test_delayed_retry_is_durable_but_not_reported_as_building(
 
 
 def test_artwork_jobs_coalesce_when_mutable_provider_payload_drifts(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "artwork-coalesce.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "artwork-coalesce.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -498,10 +647,30 @@ def test_artwork_jobs_coalesce_when_mutable_provider_payload_drifts(
     assert jobs[0].job_type is HomeJobType.REPAIR_ARTWORK
 
 
+def test_startup_reads_healthy_queue_while_another_connection_writes(tmp_path) -> None:
+    database = tmp_path / "home.sqlite"
+
+    def connect():
+        connection = sqlite3.connect(database, timeout=0)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    repositories = HomeRepositorySet(connect)
+    job = repositories.jobs.enqueue(
+        "user-1", HomeJobType.COMPOSE_FEED, "compose:slot:user-1:1",
+        priority=100, now=100,
+    )
+    with closing(connect()) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        restarted = HomeRepositorySet(connect)
+        assert restarted.jobs.get(job.job_id) == job
+
+
 def test_startup_reconciles_polluted_artwork_queue_before_composition(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    factory = _factory(tmp_path / "polluted-queue.sqlite")
+    factory = home_db_factory(tmp_path / "polluted-queue.sqlite")
     repositories = HomeRepositorySet(factory)
     for index in range(140):
         identity = f"musicbrainz:artist:{index % 5}"
@@ -552,8 +721,8 @@ def test_startup_reconciles_polluted_artwork_queue_before_composition(
     assert claimed.priority == 100
 
 
-def test_expired_running_job_is_reclaimed_after_restart(tmp_path: pathlib.Path) -> None:
-    factory = _factory(tmp_path / "home.sqlite")
+def test_expired_running_job_is_reclaimed_after_restart(home_db_factory, tmp_path: pathlib.Path) -> None:
+    factory = home_db_factory(tmp_path / "home.sqlite")
     first_process = HomeRepositorySet(factory).jobs
     queued = first_process.enqueue(
         "user-1",
@@ -575,10 +744,11 @@ def test_expired_running_job_is_reclaimed_after_restart(tmp_path: pathlib.Path) 
     assert completed.status is HomeJobStatus.SUCCEEDED
 
 
-def test_expired_worker_lease_is_reconciled_before_status_is_reported(
+def test_status_reads_leave_expired_lease_for_worker_reconciliation(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    jobs = HomeRepositorySet(_factory(tmp_path / "expired.sqlite")).jobs
+    jobs = HomeRepositorySet(home_db_factory(tmp_path / "expired.sqlite")).jobs
     queued = jobs.enqueue(
         "user-1", HomeJobType.REFRESH_CANDIDATES, "candidate-1", now=100
     )
@@ -588,8 +758,7 @@ def test_expired_worker_lease_is_reconciled_before_status_is_reported(
     assert jobs.has_active("user-1", now=106) is True
     reconciled = jobs.get(queued.job_id)
     assert reconciled is not None
-    assert reconciled.status is HomeJobStatus.RETRY
-    assert reconciled.last_error == "lease_expired_worker_lost"
+    assert reconciled.status is HomeJobStatus.RUNNING
     replacement = jobs.claim_next("replacement-worker", now=106)
     assert replacement is not None
     assert replacement.attempts == 2
@@ -597,9 +766,10 @@ def test_expired_worker_lease_is_reconciled_before_status_is_reported(
 
 
 def test_job_leases_serialize_each_user_lane_without_blocking_other_lanes_or_users(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    jobs = HomeRepositorySet(_factory(tmp_path / "home.sqlite")).jobs
+    jobs = HomeRepositorySet(home_db_factory(tmp_path / "home.sqlite")).jobs
     first = jobs.enqueue(
         "user-1", HomeJobType.REFRESH_CANDIDATES, "candidate-1", now=100
     )
@@ -634,9 +804,10 @@ def test_repository_set_uses_the_existing_recommendation_store_adapter(
 
 
 def test_exposure_ledger_persists_cooldowns_and_excludes_history_rows(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "exposure.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "exposure.sqlite"))
     repositories.exposures.record(
         "user-1",
         {
@@ -648,10 +819,27 @@ def test_exposure_ledger_persists_cooldowns_and_excludes_history_rows(
         now=100,
     )
 
-    assert repositories.exposures.recent_identities(
+    assert repositories.exposures.recent_exposures(
         "user-1", since=90
-    ) == {"track-new", "artist-new", "artist-radio"}
-    assert repositories.exposures.recent_radio_artist_identities(
-        "user-1", since=90
-    ) == {"artist-radio"}
-    assert repositories.exposures.recent_identities("user-1", since=101) == set()
+    ) == {"track-new": 100, "artist-new": 100, "artist-radio": 100}
+    assert repositories.exposures.recent_exposures(
+        "user-1", since=90, item_kind="artist", row_kind="popular_radio"
+    ) == {"artist-radio": 100}
+    assert repositories.exposures.recent_exposures("user-1", since=101) == {}
+
+
+def test_exposure_cleanup_is_bounded_and_runs_outside_recording(home_db_factory, tmp_path, monkeypatch):
+    from auralis_backend.home_feed import repository_records
+
+    monkeypatch.setattr(repository_records, "EXPOSURE_PRUNE_BATCH", 2)
+    retention = repository_records.EXPOSURE_RETENTION_SECONDS
+    repo = HomeRepositorySet(home_db_factory(tmp_path / "exposure-prune.sqlite")).exposures
+    repo.record("user-1", [("todays_pick", "track", item) for item in ("old-a", "old-b")], now=1)
+    repo.record("user-2", [("todays_pick", "track", "old-c")], now=2)
+    repo.record("user-1", [("todays_pick", "track", "current")], now=retention + 3)
+    assert "old-a" in repo.recent_exposures("user-1", since=0)
+    assert repo.prune_expired(now=retention + 3) == 2
+    assert repo.recent_exposures("user-2", since=0) == {"old-c": 2}
+    assert repo.prune_expired(now=retention + 3) == 1
+    assert repo.recent_exposures("user-2", since=0) == {}
+    assert repo.recent_exposures("user-1", since=0) == {"current": retention + 3}

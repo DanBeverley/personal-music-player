@@ -131,6 +131,16 @@ class DownloadRequest(BaseModel):
     title: str = ""
 
 
+class PlaybackResolveRequest(BaseModel):
+    track_key: str
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    duration: int = 0
+    source_id: str = ""
+    source_provider: str = "youtube"
+
+
 class PrepareSessionRequest(BaseModel):
     preferred_cached_variant: Literal['', 'opus-v1', 'aac-v1'] = ''
     indexed_window: bool = False
@@ -143,19 +153,10 @@ class PrepareSessionRequest(BaseModel):
     cached_only: bool = False
     track_keys: List[str] = Field(default_factory=list, max_length=100)
     current_track_key: Optional[str] = None
+    current_track_identity: PlaybackResolveRequest | None = None
     active_queue: bool = False
     lookahead: int = 0
     background: bool = False
-
-
-class PlaybackResolveRequest(BaseModel):
-    track_key: str
-    title: str = ""
-    artist: str = ""
-    album: str = ""
-    duration: int = 0
-    source_id: str = ""
-    source_provider: str = "youtube"
 
 
 class RelatedTracksRequest(BaseModel):

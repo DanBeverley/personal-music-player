@@ -4,10 +4,12 @@ from datetime import datetime
 import os
 from pathlib import Path
 import re
+import sqlite3
 from threading import Lock, Thread
 import time
 from urllib.parse import urlsplit
 
+from ..recommend.turso_store import sqlite_temporarily_unavailable
 
 _API = "https://api.apify.com/v2"
 _RANGE = "tiktok:day"
@@ -113,6 +115,7 @@ class TikTokCharts:
             self._token = _SECRET.read_text(encoding="ascii").strip()
         self._lock = Lock()
         self._running = set()
+        self._next_claim = {}
 
     def _request(self, method, path, **kwargs):
         response = getattr(self._server.upstream_http, method)(
@@ -122,38 +125,80 @@ class TikTokCharts:
         response.raise_for_status()
         return response.json()
 
+    def _recover_global_run(self, now, observed_at):
+        actor, _, inputs = _SOURCES["GLOBAL"]
+        runs = self._request("get", f"/acts/{actor}/runs",
+                             params={"status": "SUCCEEDED", "desc": "true", "limit": 4})["data"]["items"]
+        for run in runs:
+            finished = _sample_time(run.get("finishedAt"))
+            if not max(now - _DAY, observed_at) < finished <= now:
+                continue
+            store = run["defaultKeyValueStoreId"]
+            saved = self._request("get", f"/key-value-stores/{store}/records/INPUT")
+            if all(saved.get(key) == value for key, value in inputs.items()):
+                return run, finished
+        return None, 0
+
     def _refresh(self, country):
         try:
-            actor, cap, inputs = _SOURCES[country]
-            limits = self._request("get", "/users/me/limits")["data"]
-            if (limits["limits"]["maxMonthlyUsageUsd"] != 5
-                    or limits["current"]["monthlyUsageUsd"] + cap > 5):
-                return
-            run = self._request("post", f"/acts/{actor}/runs", json=inputs,
-                                params={"maxTotalChargeUsd": cap, "timeout": 165})["data"]
-            deadline = time.monotonic() + 185
-            while run["status"] not in {"SUCCEEDED", "ABORTED", "FAILED", "TIMED-OUT"}:
-                if time.monotonic() >= deadline:
+            now = time.time()
+            previous = self._repository.latest(country, _RANGE)
+            earlier = (previous or {}).get("provider_status", {}).get("tiktok", {})
+            run, finished = None, 0
+            if country == "GLOBAL" and (previous or {}).get("generated_at", 0) <= now - _DAY:
+                run, finished = self._recover_global_run(now, earlier.get("observed_at", 0))
+            if run is None:
+                if not self._repository.claim_tiktok_refresh(country, now=now, interval=_DAY):
+                    with self._lock:
+                        self._next_claim[country] = now + 5 * 60
                     return
-                run = self._request("get", f'/actor-runs/{run["id"]}',
-                                    params={"waitForFinish": 8})["data"]
-            if run["status"] != "SUCCEEDED":
-                return
+                with self._lock:
+                    self._next_claim[country] = now + _DAY
+                actor, cap, inputs = _SOURCES[country]
+                limits = self._request("get", "/users/me/limits")["data"]
+                if (limits["limits"]["maxMonthlyUsageUsd"] != 5
+                        or limits["current"]["monthlyUsageUsd"] + cap > 5):
+                    print(f"[EBB:tiktok-charts] market={country} result=allowance_guard", flush=True)
+                    return
+                run = self._request("post", f"/acts/{actor}/runs", json=inputs,
+                                    params={"maxTotalChargeUsd": cap, "timeout": 165})["data"]
+                deadline = time.monotonic() + 185
+                while run["status"] not in {"SUCCEEDED", "ABORTED", "FAILED", "TIMED-OUT"}:
+                    if time.monotonic() >= deadline:
+                        return
+                    run = self._request("get", f'/actor-runs/{run["id"]}',
+                                        params={"waitForFinish": 8})["data"]
+                if run["status"] != "SUCCEEDED":
+                    print(f"[EBB:tiktok-charts] market={country} result={run['status']}", flush=True)
+                    return
+                finished = _sample_time(run.get("finishedAt"))
             rows = self._request("get", f'/datasets/{run["defaultDatasetId"]}/items', params={"limit": 25})
             now = time.time()
             entries, facts = sound_edition(country, rows, now)
             if not entries:
+                print(f"[EBB:tiktok-charts] market={country} result=empty_edition", flush=True)
                 return
-            previous = self._repository.latest(country, _RANGE)
-            earlier = (previous or {}).get("provider_status", {}).get("tiktok", {})
             if country == "VN" and facts["observed_at"] <= earlier.get("observed_at", 0):
                 return
             if country == "GLOBAL":
-                facts["observed_at"] = now
-            self._repository.publish(country=country, range_key=_RANGE, entries=entries,
-                                     provider_status={"tiktok": facts})
+                facts["observed_at"] = finished or now
+            for delay in (1, 3, 0):
+                try:
+                    self._repository.publish(country=country, range_key=_RANGE, entries=entries,
+                                             provider_status={"tiktok": facts})
+                    with self._lock:
+                        self._next_claim[country] = facts["observed_at"] + _DAY if country == "GLOBAL" else now + _DAY
+                    break
+                except sqlite3.OperationalError as error:
+                    # Only retry known lock collisions. An uncertain commit could already have published.
+                    if not delay or getattr(error, "sqlite_errorname", "") not in {"SQLITE_BUSY", "SQLITE_LOCKED"}:
+                        raise
+                    time.sleep(delay)
         except Exception as exc:
-            print(f"[EBB:tiktok-charts] market={country} error={type(exc).__name__}", flush=True)
+            print(f"[EBB:tiktok-charts] market={country} error={type(exc).__name__} "
+                  f"database_code={getattr(exc, 'sqlite_errorname', '')}", flush=True)
+            with self._lock:
+                self._next_claim[country] = max(self._next_claim.get(country, 0), time.time() + 60)
         finally:
             with self._lock:
                 self._running.discard(country)
@@ -165,8 +210,7 @@ class TikTokCharts:
             return result
         now = time.time()
         with self._lock:
-            if (self._token and country not in self._running
-                    and self._repository.claim_tiktok_refresh(country, now=now, interval=_DAY)):
+            if self._token and country not in self._running and self._next_claim.get(country, 0) <= now:
                 self._running.add(country)
                 Thread(target=self._refresh, args=(country,), daemon=True).start()
             refreshing = country in self._running
@@ -175,14 +219,23 @@ class TikTokCharts:
         if not snapshot:
             result["status"] = "warming" if refreshing else "unavailable"
             return result
+        history = []
+        history_available = True
+        if include_history:
+            try:
+                history = self._repository.chart_history(
+                    country=country, range_key=_RANGE, source="tiktok",
+                    latest=snapshot["generated_at"], limit=8,
+                )
+            except sqlite3.OperationalError as error:
+                if not sqlite_temporarily_unavailable(error):
+                    raise
+                history_available = False
         result.update(
             status="stale" if now - snapshot["generated_at"] > 2 * _DAY else "ready",
             total_count=len(snapshot["entries"]),
             generated_at=snapshot["generated_at"], provider_status=snapshot["provider_status"],
             entries=[{**row, "rank": row["provider_ranks"]["tiktok"]} for row in snapshot["entries"]],
-            chart_history=self._repository.chart_history(
-                country=country, range_key=_RANGE, source="tiktok",
-                latest=snapshot["generated_at"], limit=8,
-            ) if include_history else [],
+            chart_history=history, history_available=history_available,
         )
         return result

@@ -9,33 +9,49 @@ class ArtworkImage extends StatefulWidget {
   static final _googleAvatarSize = RegExp(r'=s([0-9]{1,4})(?=-|$)');
   static final _storedArtwork = RegExp(r'^/(?:artist|entity)_artwork/[a-f0-9]{32}$');
 
-  static int pixelSize(double logicalSize, double dpr) {
+  static const _sizes = [160, 256, 384, 640, 768, 1024, 1536, 2048];
+  static final _appleSize = RegExp(r'/\d{1,4}x\d{1,4}bb\.(jpg|png|webp)$');
+  static final _youtubeCover = RegExp(r'^/vi/[\w-]{11}/hqdefault\.jpg$');
+  static final _previews = <String, ({int pixels, ImageProvider image})>{};
+
+  static int pixelSize(double logicalSize, double dpr, {bool dataSaver = false}) {
     final pixels = logicalSize * dpr;
-    return pixels <= 160
-        ? 160
-        : pixels <= 384
-            ? 384
-            : 768;
+    final limit = dataSaver ? 384 : logicalSize <= 80 ? 256 : 2048;
+    return _sizes.firstWhere((size) => size >= pixels || size == limit);
   }
 
   static ImageProvider provider(String url, int pixels) => ResizeImage(
       NetworkImage(url), width: pixels, height: pixels, policy: ResizeImagePolicy.fit);
 
   static List<String> sources(
-      List<String> urls, double logicalSize, double dpr) {
-    final size = pixelSize(logicalSize, dpr);
+      List<String> urls, double logicalSize, double dpr, {bool dataSaver = false}) {
+    final size = pixelSize(logicalSize, dpr, dataSaver: dataSaver);
     final result = <String>[];
     for (final url in urls) {
       final uri = Uri.tryParse(url);
-      if (uri != null &&
-          _storedArtwork.hasMatch(uri.path))
+      if (uri != null && _storedArtwork.hasMatch(uri.path)) {
         result.add(uri.replace(queryParameters: {
           ...uri.queryParameters,
           'size': '$size'
         }).toString());
+        if (size > 768) {
+          result.add(uri.replace(queryParameters: {
+            ...uri.queryParameters, 'size': '768'
+          }).toString());
+        }
+        if (dataSaver) continue;
+      }
+      if (uri != null && uri.scheme == 'https' && !uri.hasQuery &&
+          uri.host.endsWith('.mzstatic.com') && _appleSize.hasMatch(uri.path)) {
+        final path = uri.path.replaceFirstMapped(_appleSize,
+            (m) => '/${size}x${size}bb.${m[1]}');
+        result.add(uri.replace(path: path).toString());
+        if (dataSaver) continue;
+      }
       if (uri != null &&
           uri.scheme == 'https' &&
-          uri.host == 'lh3.googleusercontent.com' &&
+          (uri.host == 'lh3.googleusercontent.com' ||
+              uri.host == 'yt3.googleusercontent.com') &&
           !uri.hasQuery) {
         final match = _googleSquareSize.firstMatch(uri.path);
         final avatar = match == null ? _googleAvatarSize.firstMatch(uri.path) : null;
@@ -44,7 +60,14 @@ class ArtworkImage extends StatefulWidget {
           result.add(uri.replace(path: uri.path.replaceRange(
               sized.start, sized.end,
               avatar != null ? '=s$size' : '=w$size-h$size')).toString());
+          if (dataSaver) continue;
         }
+      }
+      if (size >= 640 && uri != null && uri.scheme == 'https' &&
+          !uri.hasQuery && (uri.host == 'i.ytimg.com' || uri.host == 'img.youtube.com') &&
+          _youtubeCover.hasMatch(uri.path)) {
+        result.add(uri.replace(path: uri.path.replaceFirst(
+            '/hqdefault.jpg', '/maxresdefault.jpg')).toString());
       }
       result.add(url);
     }
@@ -70,12 +93,20 @@ class ArtworkImage extends StatefulWidget {
   static Future<bool> warm(BuildContext context, List<String> urls, double size,
       {bool Function()? active}) async {
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final candidates = sources(urls, size, dpr);
+    // Speculation must not fill the decoded-image cache with large covers.
+    final policy = context.getInheritedWidgetOfExactType<_ArtworkDiagnostics>();
+    if (policy?.dataSaver == true || policy?.deferHd == true) {
+      return false;
+    }
+    final warmSize = size.clamp(0.0, 384 / dpr).toDouble();
+    final candidates = sources(urls, warmSize, dpr);
     if (candidates.isEmpty || active?.call() == false) return false;
     // Warm one likely source. Only a visible card may start alternatives.
     final url = _ordered(candidates).first;
     final configuration = createLocalImageConfiguration(context);
-    final stream = provider(url, pixelSize(size, dpr)).resolve(configuration);
+    final pixels = pixelSize(warmSize, dpr);
+    final image = provider(url, pixels);
+    final stream = image.resolve(configuration);
     final done = Completer<bool>();
     final listener = ImageStreamListener((_, __) {
       if (!done.isCompleted) done.complete(true);
@@ -86,11 +117,21 @@ class ArtworkImage extends StatefulWidget {
     try {
       final loaded = await done.future
           .timeout(const Duration(milliseconds: 1200), onTimeout: () => false);
-      if (loaded) _remember(candidates, url);
+      if (loaded) {
+        _remember(candidates, url);
+        _rememberPreview(urls, pixels, image);
+      }
       return loaded;
     } finally {
       stream.removeListener(listener);
     }
+  }
+
+  static void _rememberPreview(List<String> urls, int pixels, ImageProvider image) {
+    if (pixels > 768 || urls.isEmpty) return;
+    _previews.remove(urls.first);
+    _previews[urls.first] = (pixels: pixels, image: image);
+    if (_previews.length > 128) _previews.remove(_previews.keys.first);
   }
 
   const ArtworkImage(
@@ -103,11 +144,13 @@ class ArtworkImage extends StatefulWidget {
       this.placeholder,
       this.diagnosticKey,
       this.cardKey,
+      this.backdrop = false,
       this.stallTimeout = const Duration(milliseconds: 1200)});
 
   final List<String> urls;
   final double width, height;
   final BoxFit fit;
+  final bool backdrop;
   final IconData icon;
   final Widget? placeholder;
   /// Optional opaque identity for the currently visible player artwork.
@@ -134,6 +177,9 @@ class _ArtworkImageState extends State<ArtworkImage> {
   int? _overlapAt;
   Timer? _stall;
   bool _loaded = false;
+  bool _dataSaver = false;
+  bool _deferHd = false;
+  ImageProvider? _preview;
 
   void _endOverlap() {
     final at = _overlapAt;
@@ -225,7 +271,9 @@ class _ArtworkImageState extends State<ArtworkImage> {
   @override
   void didUpdateWidget(covariant ArtworkImage old) {
     super.didUpdateWidget(old);
-    if (!listEquals(old.urls, widget.urls) ||
+    if (old.width != widget.width || old.height != widget.height ||
+        old.backdrop != widget.backdrop ||
+        !listEquals(old.urls, widget.urls) ||
         old.diagnosticKey != widget.diagnosticKey) {
       _updateSources(force: old.diagnosticKey != widget.diagnosticKey);
     }
@@ -234,19 +282,37 @@ class _ArtworkImageState extends State<ArtworkImage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final policy = context.dependOnInheritedWidgetOfExactType<_ArtworkDiagnostics>();
+    _dataSaver = policy?.dataSaver ?? false;
+    final wasDeferred = _deferHd;
+    _deferHd = policy?.deferHd ?? false;
+    if (!wasDeferred && _deferHd && _base != null) return;
     _updateSources();
   }
 
   void _updateSources({bool force = false}) {
     final size = widget.width > widget.height ? widget.width : widget.height;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final base = ArtworkImage.sources(widget.urls, size, dpr);
-    final pixels = ArtworkImage.pixelSize(size, dpr);
+    final limited = _dataSaver || _deferHd || widget.backdrop;
+    final base = ArtworkImage.sources(widget.urls, size, dpr, dataSaver: limited);
+    final pixels = ArtworkImage.pixelSize(size, dpr, dataSaver: limited);
     if (!force && pixels == _pixels && listEquals(base, _base)) return;
     _report('cancelled');
     _generation++;
-    final current = _index < _urls.length ? _urls[_index] : null;
+    _preview = null;
     if (_pixels != pixels) _loaded = false;
+    final preview = ArtworkImage._previews[widget.urls.firstOrNull];
+    if (preview != null && preview.pixels < pixels) {
+      final generation = _generation;
+      preview.image.obtainCacheStatus(configuration: createLocalImageConfiguration(context))
+          .then((status) {
+        if (mounted && generation == _generation && !_loaded &&
+            (status?.keepAlive == true || status?.live == true)) {
+          setState(() => _preview = preview.image);
+        }
+      });
+    }
+    final current = _index < _urls.length ? _urls[_index] : null;
     _pixels = pixels;
     _base = base;
     _urls = ArtworkImage._ordered(base);
@@ -293,8 +359,9 @@ class _ArtworkImageState extends State<ArtworkImage> {
   Widget _image(int index) {
     if (index >= _urls.length) return _fallback();
     final generation = _generation;
+    final image = ArtworkImage.provider(_urls[index], _pixels);
     return Image(
-        image: ArtworkImage.provider(_urls[index], _pixels),
+        image: image,
         key: ValueKey((_urls[index], _pixels)),
         width: widget.width,
         height: widget.height,
@@ -317,11 +384,14 @@ class _ArtworkImageState extends State<ArtworkImage> {
         _loaded = true;
         _winner = index;
         ArtworkImage._remember(_base!, _urls[index]);
+        ArtworkImage._rememberPreview(widget.urls, _pixels, image);
         _stall?.cancel();
         _report('ready', synchronous: synchronous);
+        final instant = synchronous || MediaQuery.disableAnimationsOf(context);
         scheduleMicrotask(() {
           if (!mounted || generation != _generation) return;
           setState(() {
+            if (instant) _preview = null;
             _index = index;
             _alternate = null;
           });
@@ -332,6 +402,12 @@ class _ArtworkImageState extends State<ArtworkImage> {
       return AnimatedOpacity(
           opacity: frame != null && _winner == index ? 1 : 0,
           duration: const Duration(milliseconds: 160),
+          onEnd: () {
+            if (mounted && generation == _generation &&
+                _winner == index && _preview != null) {
+              setState(() => _preview = null);
+            }
+          },
           curve: Curves.easeOut,
           child: child);
     }, errorBuilder: (_, __, ___) {
@@ -345,7 +421,11 @@ class _ArtworkImageState extends State<ArtworkImage> {
       width: widget.width,
       height: widget.height,
       child: Stack(children: [
-        if (!_loaded) _fallback(),
+        if (_preview != null)
+          Image(image: _preview!, width: widget.width, height: widget.height,
+              fit: widget.fit, excludeFromSemantics: true,
+              errorBuilder: (_, __, ___) => _fallback())
+        else if (!_loaded) _fallback(),
         if (_index < _urls.length) _image(_index),
         if (_alternate != null) _image(_alternate!),
       ]));
@@ -355,7 +435,11 @@ class _ArtworkImageState extends State<ArtworkImage> {
 /// capture flushes outstanding counters without individual URLs or image logs.
 class ArtworkDiagnosticsScope extends StatefulWidget {
   const ArtworkDiagnosticsScope(
-      {super.key, required this.onSummary, required this.child});
+      {super.key, required this.onSummary, required this.child, this.dataSaver = false,
+       this.playback, this.deferHd});
+  final Listenable? playback;
+  final bool Function()? deferHd;
+  final bool dataSaver;
   final void Function(Map<String, dynamic>) onSummary;
   final Widget child;
   @override
@@ -475,16 +559,24 @@ class ArtworkDiagnosticsState extends State<ArtworkDiagnosticsScope> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      _ArtworkDiagnostics(owner: this, child: widget.child);
+  Widget build(BuildContext context) {
+    Widget scope() => _ArtworkDiagnostics(owner: this, dataSaver: widget.dataSaver,
+        deferHd: widget.deferHd?.call() ?? false, child: widget.child);
+    if (widget.playback == null) return scope();
+    return ListenableBuilder(listenable: widget.playback!, builder: (_, __) => scope());
+  }
 }
 
 class _ArtworkDiagnostics extends InheritedWidget {
-  const _ArtworkDiagnostics({required this.owner, required super.child});
+  const _ArtworkDiagnostics({required this.owner, required this.dataSaver,
+      required this.deferHd, required super.child});
+  final bool deferHd;
+  final bool dataSaver;
   final ArtworkDiagnosticsState owner;
   @override
   bool updateShouldNotify(_ArtworkDiagnostics oldWidget) =>
-      owner != oldWidget.owner;
+      owner != oldWidget.owner || dataSaver != oldWidget.dataSaver ||
+          deferHd != oldWidget.deferHd;
 }
 
 /// Warm a bounded preview of accepted sections without mounting their widgets.

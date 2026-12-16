@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+
+import 'browse_widgets.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../logic/charts_provider.dart';
 import 'catalog_api.dart';
@@ -281,45 +283,34 @@ class _ChartDetailState extends State<ChartDetail> {
                           onPressed: () => _openSound(entry),
                           icon: const Icon(Icons.open_in_new_rounded, size: 19),
                         )
-                      else if (entry.isPlayable && !isDropped) PopupMenuButton<String>(
+                      else if (entry.isPlayable && !isDropped)
+                        PopupMenuButton<VoidCallback>(
                           tooltip: 'Actions for ${entry.title}',
-                          onSelected: (action) {
-                            if (!canAct) return;
-                            if (action == 'next')
-                              widget.player.playNext(entry.track);
-                            if (action == 'like')
-                              unawaited(widget.onLike(entry.track));
-                            if (action == 'playlist')
-                              unawaited(widget.onAddToPlaylist!(entry.track));
-                            if (action == 'download')
-                              unawaited(widget.onDownload!(entry.track));
-                            if (action == 'history')
-                              unawaited(showDialog<void>(context: context,
-                                  builder: (_) => AlertDialog(
-                                    content: SizedBox(width: 440,
-                                      child: _ChartHistory(entries: [entry])),
-                                  )));
+                          onSelected: (run) {
+                            if (canAct) run();
                           },
                           itemBuilder: (_) => [
-                                const PopupMenuItem(
-                                    value: 'next', child: Text('Play next')),
-                                if (widget.onAddToPlaylist != null)
-                                  const PopupMenuItem(
-                                      value: 'playlist',
-                                      child: Text('Add to playlist')),
-                                if (widget.onDownload != null)
-                                  PopupMenuItem(value: 'download',
-                                      child: Text(entry.track['offline_download_allowed'] == true
-                                          ? 'Download song' : 'Save for offline…')),
-                                if (entry.history.length > 1)
-                                  const PopupMenuItem(value: 'history',
-                                      child: Text('Song ranking history')),
-                                PopupMenuItem(
-                                    value: 'like',
-                                    child: Text(widget.isLiked(entry.track)
-                                        ? 'Remove from likes'
-                                        : 'Add to likes')),
-                              ]),
+                            songMenuItem(songNextLabel,
+                                () => widget.player.playNext(entry.track)),
+                            if (widget.onAddToPlaylist case final add?)
+                              songMenuItem(songPlaylistLabel,
+                                  () => unawaited(add(entry.track))),
+                            if (widget.onDownload case final download?)
+                              songMenuItem(songDownloadLabel(entry.track),
+                                  () => unawaited(download(entry.track))),
+                            if (entry.history.length > 1)
+                              songMenuItem('Song ranking history',
+                                  () => unawaited(showDialog<void>(
+                                    context: context,
+                                    builder: (_) => AlertDialog(
+                                      content: SizedBox(width: 440,
+                                        child: _ChartHistory(entries: [entry])),
+                                    ),
+                                  ))),
+                            songMenuItem(songLikeLabel(widget.isLiked(entry.track)),
+                                () => unawaited(widget.onLike(entry.track))),
+                          ],
+                        ),
                     ]))
                 ]);
               })),

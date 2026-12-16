@@ -179,6 +179,7 @@ class FakeApi extends MusicApi {
   }
 
   final delayedTracks = <String, Completer<Uri>>{};
+  final activePreparations = <String>[];
   Completer<Uri>? delayedFullDownload;
   Completer<({List<Map<String, dynamic>> tracks, bool hasMore})>?
       delayedRelated;
@@ -192,6 +193,7 @@ class FakeApi extends MusicApi {
       fullDownloads.add(id);
       return delayedFullDownload?.future ?? Future.value(streamUri(track));
     }
+    if (activeQueue) activePreparations.add(id);
     prepared.add(id);
     return delayedTracks[id]?.future ??
         delayedResolve?.future ??
@@ -210,6 +212,7 @@ class FakeApi extends MusicApi {
 }
 
 class StagedAudio extends FakeAudio {
+  Uri? stagedUri;
   @override
   bool get supportsStagedHandoff => true;
   Completer<void>? staged;
@@ -220,6 +223,7 @@ class StagedAudio extends FakeAudio {
   @override
   Future<void> stage(Uri uri, Map<String, dynamic> track,
       {String? mimeType, bool requireRunway = false}) {
+    stagedUri = uri;
     candidate = track;
     staged = Completer<void>();
     return staged!.future;
@@ -469,6 +473,73 @@ void main() {
     await resolving;
     expect(player.current?['id'], second['id']);
     expect(player.queueArtist, isNull);
+  });
+
+  test('mobile cache miss stages one cold successor and adopts its session', () async {
+    final api = FakeApi()..preparationPolicy = (() => PreparationPolicy.mobile);
+    final audio = StagedAudio();
+    final player = WebPlayer(api, audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.startQueue([first, second], 0, 'Queue', allowRelated: false);
+    await Future<void>.delayed(Duration.zero);
+    audio.position = 75;
+    audio.changes.add('timeupdate');
+    expect(audio.staged, isNull);
+    audio.position = 87;
+    audio.changes.add('timeupdate');
+    await Future<void>.delayed(Duration.zero);
+    final pending = audio.staged;
+    expect(audio.stagedUri?.queryParameters['stage_next'], '1');
+    expect(audio.stagedUri?.queryParameters['background'], '1');
+    expect(audio.stagedUri?.queryParameters['playback_session'], isNotEmpty);
+    audio.position = 92;
+    audio.changes.add('timeupdate');
+    expect(audio.staged, same(pending));
+    pending!.complete();
+    await Future<void>.delayed(Duration.zero);
+    audio.reportedPhase = PlaybackPhase.ended;
+    audio.changes.add('ended');
+    await Future<void>.delayed(Duration.zero);
+    expect(audio.commits, 1);
+    expect(audio.loadedTrackId, second['id']);
+    expect(audio.records, isNot(contains('next-buffer-bypassed')));
+  });
+
+  test('a busy cold stage retries once and cannot block foreground advance', () async {
+    var now = DateTime.utc(2026);
+    var policy = PreparationPolicy.dataSaver;
+    final api = FakeApi()
+      ..clock = (() => now)
+      ..preparationPolicy = (() => policy);
+    final audio = StagedAudio();
+    final player = WebPlayer(api, audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.startQueue([first, second], 0, 'Queue', allowRelated: false);
+    await Future<void>.delayed(Duration.zero);
+    audio.position = 86;
+    audio.changes.add('timeupdate');
+    expect(audio.staged, isNull);
+    policy = PreparationPolicy.mobile;
+    for (var i = 0; i < 2; i++) {
+      audio.changes.add('timeupdate');
+      final pending = audio.staged!;
+      expect(pending.isCompleted, isFalse);
+      pending.completeError(StateError('busy'));
+      await Future<void>.delayed(Duration.zero);
+      audio.changes.add('timeupdate');
+      expect(audio.staged, same(pending));
+      now = now.add(const Duration(seconds: 3));
+      audio.position += 3;
+    }
+    audio.changes.add('timeupdate');
+    expect(audio.staged!.isCompleted, isTrue);
+    audio.position = 100;
+    audio.reportedPhase = PlaybackPhase.ended;
+    audio.changes.add('ended');
+    await Future<void>.delayed(Duration.zero);
+    expect(audio.loadedTrackId, second['id']);
+    expect(audio.uri!.queryParameters.containsKey('background'), isFalse);
+    expect(audio.commits, 0);
   });
 
   group('selected-track handoff', () {
@@ -1377,6 +1448,71 @@ void main() {
     expect(
         player.queue.map((t) => t['id']), ['recording:second', 'new-result']);
   });
+  testWidgets('a delayed queue retry resumes an ended tail without another tap',
+      (tester) async {
+    final api = FakeApi();
+    final pending = api.delayedRelated =
+        Completer<({List<Map<String, dynamic>> tracks, bool hasMore})>();
+    final audio = FakeAudio();
+    final player = WebPlayer(api, audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.startQueue([first], 0, 'Fixture');
+    audio.reportedPhase = PlaybackPhase.ended;
+    audio.changes.add('ended');
+    pending.completeError(StateError('Temporary suggestions failure'));
+    await tester.pump();
+    expect(player.queue, [first]);
+    audio.paused = true;
+    player.lifecycle('visibilitychange', visible: true);
+    expect(audio.plays, 1);
+    final retry = api.delayedRelated =
+        Completer<({List<Map<String, dynamic>> tracks, bool hasMore})>();
+    await tester.pump(const Duration(seconds: 3));
+    retry.complete((tracks: [second], hasMore: false));
+    await tester.pump();
+    expect(player.current?['id'], second['id']);
+    expect(audio.plays, 2);
+    expect(player.relatedError, isNull);
+  });
+  test('known recording rejects a doubled browser timeline before recovery', () async {
+    final audio = FakeAudio()..duration = 685;
+    final player = WebPlayer(FakeApi(), audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.start({...first, 'duration': 342});
+    await Future<void>.delayed(Duration.zero);
+    expect(audio.records, contains('source-duration-rejected'));
+    expect(audio.paused, isTrue);
+    expect(player.error, contains('audio length'));
+    audio.duration = 342;
+    await player.play();
+    expect(audio.paused, isFalse);
+  });
+  test('a long recording with its matching duration plays normally', () async {
+    final audio = FakeAudio()..duration = 685;
+    final player = WebPlayer(FakeApi(), audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.start({...second, 'duration': 686});
+    await Future<void>.delayed(Duration.zero);
+    expect(audio.records, isNot(contains('source-duration-rejected')));
+    expect(audio.paused, isFalse);
+  });
+  test('a confirmed partial transfer renews its source at the last position', () async {
+    final audio = FakeAudio();
+    final player = WebPlayer(FakeApi(), audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.start(first);
+    final refused = audio.uri!.queryParameters['playback_session'];
+    audio.position = 37;
+    audio.changes.add('timeupdate');
+    audio.sourceFailureCode = 'playback_source_expired';
+    audio.reportedPhase = PlaybackPhase.failed;
+    audio.changes.add('source-failure');
+    await Future<void>.delayed(Duration.zero);
+    expect(audio.uri!.queryParameters['playback_session'], isNot(refused));
+    expect(audio.position, 37);
+    expect(audio.reloads, 0);
+    expect(audio.plays, 2);
+  });
   test(
       'explicit failed Play requests one source retry; ordinary play and automatic recovery do not',
       () async {
@@ -1396,6 +1532,24 @@ void main() {
   });
   const third = {'id': 'recording:third', 'title': 'Third'};
   const fourth = {'id': 'recording:fourth', 'title': 'Fourth'};
+  test('shuffle edits upcoming tracks once and preserves playback', () async {
+    final audio = FakeAudio();
+    final player = WebPlayer(FakeApi(), audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.startQueue([first, second, third, fourth], 0, 'Playlist');
+    await player.playIndex(1);
+    audio.position = 23;
+    final revision = player.queueRevision, plays = audio.plays;
+    player.shuffleUpcoming();
+    expect(player.queue.map((t) => t['id']),
+        [first['id'], second['id'], fourth['id'], third['id']]);
+    expect(player.queueRevision, revision + 1);
+    expect(player.index, 1);
+    expect(player.position, 23);
+    expect(audio.plays, plays);
+    await player.playIndex(2);
+    expect(player.canShuffleUpcoming, isFalse);
+  });
   test('queue edits preserve current audio, position and listening epoch',
       () async {
     final audio = FakeAudio(), api = FakeApi();
@@ -1416,9 +1570,12 @@ void main() {
     expect(audio.plays, plays);
     expect(player.listeningEpoch, epoch);
     await Future<void>.delayed(Duration.zero);
-    expect(api.queuePlans.last, ['recording:fourth', 'recording:third']);
-    expect(
-        api.queuePlanRevisions.last, greaterThan(api.queuePlanRevisions.first));
+    if (player.demandDriven) {
+      expect(api.queuePlans, isEmpty);
+    } else {
+      expect(api.queuePlans.last, ['recording:fourth', 'recording:third']);
+      expect(api.queuePlanRevisions.last, greaterThan(api.queuePlanRevisions.first));
+    }
     expect(player.removeQueueItem(player.index), false);
     expect(player.moveQueueItem(player.index, 1), false);
     await player.next();
@@ -1654,7 +1811,7 @@ void main() {
     expect(audio.position, 37);
     expect(audio.records, contains('resume-new-session'));
   });
-  test('mobile primes one cached successor before a locked seek to the end',
+  test('mobile plays a prepared R2 successor without a build-time storage origin',
       () async {
     final now = DateTime.utc(2026, 10, 29, 12);
     const next = {'id': 'generated01', 'title': 'Cached successor'};
@@ -1662,8 +1819,8 @@ void main() {
     final disposition =
         Uri.encodeQueryComponent('inline; filename="$version.aac-v1"');
     final reports = <Map<String, dynamic>>[];
+    final storageOrigin = 'https://${'a' * 32}.r2.cloudflarestorage.com';
     final api = MusicApi(Uri.parse('https://music.test'),
-        storageBase: Uri.parse('https://storage.test'),
         client: MockClient((request) async {
       if (request.url.path != '/prepare_session')
         return http.Response('{}', 200);
@@ -1686,7 +1843,7 @@ void main() {
                     now.add(const Duration(hours: 1)).millisecondsSinceEpoch /
                         1000,
                 'delivery_url':
-                    'https://storage.test/tracks/generated01.bin.aac-v1?'
+                    '$storageOrigin/tracks/generated01.bin.aac-v1?'
                         'X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261029T120000Z&'
                         'X-Amz-Expires=3600&X-Amz-Signature=${'b' * 64}&'
                         'response-content-disposition=$disposition',
@@ -1715,7 +1872,8 @@ void main() {
     audio.reportedPhase = PlaybackPhase.ended;
     audio.changes.add('ended');
     await Future<void>.delayed(Duration.zero);
-    expect(audio.uri!.origin, 'https://storage.test');
+    expect(audio.uri!.origin, storageOrigin);
+    expect(reports, hasLength(1));
     expect(player.current?['id'], 'generated01');
     expect(audio.plays, 2);
   });
@@ -1770,14 +1928,14 @@ void main() {
     expect(audio.records, contains('resume-new-session'));
   });
   test(
-      'native progress refreshes hidden lookahead without replacing current audio',
+      'legacy preparation: native progress refreshes hidden lookahead without replacing current audio',
       () async {
     final api = FakeApi();
     var now = DateTime.utc(2026, 10, 8);
     api.clock = () => now;
     api.expiry[second['id'] as String] = now.add(const Duration(minutes: 2));
     final audio = FakeAudio();
-    final player = WebPlayer(api, audio, MemoryStore());
+    final player = WebPlayer(api, audio, MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     await player.startQueue([first, second], 0, 'Fixture');
     await Future<void>.delayed(Duration.zero);
@@ -2177,11 +2335,11 @@ void main() {
     expect(api.relatedRecent, ['recording:account-b']);
   });
   test(
-      'two workers continuously fill five startup buffers without a batch barrier',
+      'legacy preparation: two workers continuously fill five startup buffers without a batch barrier',
       () async {
     final api = FakeApi();
     final audio = FakeAudio();
-    final player = WebPlayer(api, audio, MemoryStore());
+    final player = WebPlayer(api, audio, MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     player.queue = [
       first,
@@ -2191,26 +2349,28 @@ void main() {
     api.delayedResolve = Completer<Uri>();
     await player.playIndex(0);
     expect(api.prepared, ['recording:q1', 'recording:q2']);
+    expect(api.activePreparations, isEmpty);
     expect(api.fullDownloads, isEmpty);
     final pending = api.delayedResolve!;
     api.delayedResolve = null;
     pending.complete(api.streamUri(player.queue[1]));
     await Future<void>.delayed(Duration.zero);
     expect(api.prepared, [for (var i = 1; i <= 5; i++) 'recording:q$i']);
+    expect(api.activePreparations, isEmpty);
     expect(
         api.queuePlans.single, [for (var i = 1; i <= 7; i++) 'recording:q$i']);
     expect(player.queue.map((t) => t['id']),
         [first['id'], for (var i = 1; i <= 7; i++) 'recording:q$i']);
   });
 
-  test('unrelated Search and full download cannot hold upcoming buffers',
+  test('legacy preparation: unrelated Search and full download cannot hold upcoming buffers',
       () async {
     final api = FakeApi();
     final search = Completer<Uri>();
     final download = Completer<Uri>();
     api.delayedTracks['recording:search'] = search;
     api.delayedFullDownload = download;
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     player.preloadSearch([
       {'id': 'recording:search'}
@@ -2231,12 +2391,12 @@ void main() {
   });
 
   test(
-      'same Search and queue track share preparation; second song does not wait',
+      'legacy preparation: same Search and queue track share preparation; second song does not wait',
       () async {
     final api = FakeApi();
     final slow = Completer<Uri>();
     api.delayedTracks[second['id'] as String] = slow;
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     player.preloadSearch([second]);
     final third = {'id': 'recording:third'};
@@ -2249,13 +2409,13 @@ void main() {
     expect(api.queuePlans.last, [second['id'], third['id']]);
   });
 
-  test('rapid skips keep at most two queue preparations in flight', () async {
+  test('legacy preparation: rapid skips keep at most two queue preparations in flight', () async {
     final api = FakeApi();
     final slow1 = Completer<Uri>();
     final slow2 = Completer<Uri>();
     api.delayedTracks[second['id'] as String] = slow1;
     api.delayedTracks['recording:third'] = slow2;
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     await player.startQueue([
       first,
@@ -2272,12 +2432,12 @@ void main() {
   });
 
   test(
-      'backend queue plan survives hiding even when a neighbour preparation fails',
+      'legacy preparation: backend queue plan survives hiding even when a neighbour preparation fails',
       () async {
     final api = FakeApi();
     final failed = Completer<Uri>();
     api.delayedTracks[second['id'] as String] = failed;
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     await player.startQueue([
       first,
@@ -2294,12 +2454,12 @@ void main() {
   });
 
   testWidgets(
-      'queue status refresh is bounded, survives restart and stops while hidden or paused',
+      'legacy preparation: queue status refresh is bounded, survives restart and stops while hidden or paused',
       (tester) async {
     final api = FakeApi();
     var now = DateTime.utc(2026, 10, 17);
     api.clock = () => now;
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     await player.startQueue([first, second], 0, 'Queue');
     await tester.pump();
     expect(api.queuePlans.length, 1);
@@ -2328,30 +2488,41 @@ void main() {
   });
 
   testWidgets(
-      'busy preparation retries in two seconds without a provider cooldown',
+      'legacy preparation: busy queue preparation retries quickly once then backs off',
       (tester) async {
     final api = FakeApi();
     var now = DateTime.utc(2026, 10, 17);
     api.clock = () => now;
     final busy = Completer<Uri>();
     api.delayedTracks[second['id'] as String] = busy;
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     await player.startQueue([first, second], 0, 'Queue');
     busy.completeError(PlaybackPreparationException('preparation_busy'));
     await tester.pump();
     expect(api.prepared.length, 1);
-    api.delayedTracks.remove(second['id']);
+    final stillBusy = Completer<Uri>();
+    api.delayedTracks[second['id'] as String] = stillBusy;
     now = now.add(const Duration(seconds: 2));
     await tester.pump(const Duration(seconds: 2));
     expect(api.prepared.length, 2);
+    stillBusy.completeError(PlaybackPreparationException('preparation_busy'));
+    await tester.pump();
+    api.delayedTracks.remove(second['id']);
+    now = now.add(const Duration(seconds: 14));
+    await tester.pump(const Duration(seconds: 14));
+    expect(api.prepared.length, 2);
+    now = now.add(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(api.prepared.length, 3);
+    expect(api.queuePlans.length, 1);
     player.dispose();
     await tester.pump();
   });
 
-  test('replacing the queue and changing account cancel earlier backend intent',
+  test('legacy preparation: replacing the queue and changing account cancel earlier backend intent',
       () async {
     final api = FakeApi();
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     await player.startQueue([first, second], 0, 'First');
     await Future<void>.delayed(Duration.zero);
@@ -2368,12 +2539,12 @@ void main() {
         greaterThan(api.cancelledQueueRevisions.first));
   });
 
-  test('account switch fences old shared preparation', () async {
+  test('legacy preparation: account switch fences old shared preparation', () async {
     final api = FakeApi();
     final old = Completer<Uri>();
     api.delayedTracks[second['id'] as String] = old;
     final audio = FakeAudio();
-    final player = WebPlayer(api, audio, MemoryStore());
+    final player = WebPlayer(api, audio, MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     player.preloadSearch([second]);
     player.changeAccount(MemoryStore());
@@ -2418,9 +2589,9 @@ void main() {
     expect(audio.loadedTrackId, first['id']);
     expect(audio.paused, false);
   });
-  test('search prepares only five unique results in order', () async {
+  test('legacy preparation: search prepares only five unique results in order', () async {
     final api = FakeApi();
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     player.preloadSearch([
       first,
@@ -2437,10 +2608,10 @@ void main() {
       'recording:5'
     ]);
   });
-  test('new search replaces waiting work without concurrent preparation',
+  test('legacy preparation: new search replaces waiting work without concurrent preparation',
       () async {
     final api = FakeApi()..delayedResolve = Completer<Uri>();
-    final player = WebPlayer(api, FakeAudio(), MemoryStore());
+    final player = WebPlayer(api, FakeAudio(), MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     player.preloadSearch([first, second]);
     player.preloadSearch([
@@ -2451,14 +2622,14 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(api.prepared, ['recording:first', 'recording:new']);
   });
-  test('selection bypasses pending preparation and drops remaining search work',
+  test('legacy preparation: selection bypasses pending preparation and drops remaining search work',
       () async {
     final api = FakeApi()
       ..delayedResolve = Completer<Uri>()
       ..delayedRelated =
           Completer<({List<Map<String, dynamic>> tracks, bool hasMore})>();
     final audio = FakeAudio();
-    final player = WebPlayer(api, audio, MemoryStore());
+    final player = WebPlayer(api, audio, MemoryStore(), demandDriven: false);
     addTearDown(player.dispose);
     player.preloadSearch([first, second]);
     await player.start({'id': 'recording:selected'});
@@ -2490,11 +2661,12 @@ void main() {
     await player.start(first);
     await Future<void>.delayed(Duration.zero);
     expect(player.queue.length, 2);
+    audio.reportedPhase = PlaybackPhase.ended;
     audio.changes.add('ended');
     await Future<void>.delayed(Duration.zero);
     expect(player.index, 1);
     expect(audio.plays, 2);
-    expect(audio.uri.toString(), contains('recording:second'));
+    expect(audio.uri!.pathSegments.last, 'recording:second');
   });
   test('discovery session persists across reload and related requests',
       () async {
@@ -3031,6 +3203,20 @@ void main() {
     api.forgetPreparedMedia(first['id'] as String);
     expect(api.preparedMedia(first['id'] as String), isNull);
   });
+  test('verification asks for a delayed manual retry without replaying', () async {
+    final audio = FakeAudio()
+      ..startFailure =
+          const PlaybackStartException(PlaybackStartFailure.failed, 'network');
+    final player = WebPlayer(FakeApi(), audio, MemoryStore());
+    addTearDown(player.dispose);
+    await player.start(first);
+    audio.sourceFailureCode = 'provider_verification';
+    audio.changes.add('source-failure');
+    expect(player.error, contains('30 seconds'));
+    expect(player.phase, PlaybackPhase.failed);
+    expect(player.diagnostics['playRequested'], isFalse);
+  });
+
   test(
       'provider block replaces interruption wording and ignores another source',
       () async {
@@ -3051,6 +3237,24 @@ void main() {
     expect(player.phase, PlaybackPhase.failed);
     expect(player.diagnostics['playRequested'], isFalse);
   });
+
+  for (final same in [true, false]) {
+    test('search reselection retries only the failed recording (same=$same)', () async {
+      final audio = FakeAudio()
+        ..startFailure =
+            const PlaybackStartException(PlaybackStartFailure.failed, 'network');
+      final player = WebPlayer(FakeApi(), audio, MemoryStore());
+      addTearDown(player.dispose);
+      await player.start(first);
+      audio.sourceFailureCode = 'source_blocked';
+      audio.changes.add('source-failure');
+      expect(player.phase, PlaybackPhase.failed);
+      audio.startFailure = null;
+      audio.sourceFailureCode = null;
+      await player.start(same ? Map.of(first) : second);
+      expect(audio.uri!.queryParameters['retry_source'], same ? '1' : null);
+    });
+  }
 
   test('provider failure during startup fences native rejection and recovery',
       () async {

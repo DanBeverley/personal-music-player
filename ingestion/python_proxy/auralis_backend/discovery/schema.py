@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
+from functools import lru_cache, wraps
 from typing import Any, Dict, List
 
 
@@ -15,7 +15,7 @@ _composition_facts = ContextVar('home_composition_facts', default=None)
 
 @contextmanager
 def composition_facts():
-    """Reuse immutable profile facts only for this composition, never globally."""
+    """Reuse ranking inputs only while composing one feed."""
     token = _composition_facts.set({})
     try:
         yield
@@ -35,6 +35,23 @@ def composition_fact(function):
             facts[key] = (taste, function(taste, *keys))
         return facts[key][1]
     return read
+
+
+def composition_value(maxsize):
+    """Memoize a pure calculation over immutable inputs within this feed."""
+    def decorate(function):
+        @wraps(function)
+        def read(*keys):
+            facts = _composition_facts.get()
+            if facts is None:
+                return function(*keys)
+            cached = facts.get(function)
+            if cached is None:
+                cached = lru_cache(maxsize=maxsize)(function)
+                facts[function] = cached
+            return cached(*keys)
+        return read
+    return decorate
 
 
 @dataclass(frozen=True)

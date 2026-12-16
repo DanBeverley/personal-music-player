@@ -57,13 +57,17 @@ Future<void> recordProxyInteractionEvent(
     if (metadata != null) ...metadata,
   };
 
+  final scope = activeStorageScopeId;
   try {
     await proxyControlHttpClient
         .post(
           buildProxyUri('/interaction_event'),
-          headers: {'Content-Type': 'application/json'},
+          headers: {
+            'Content-Type': 'application/json',
+            ...proxyAccountHeaders(scope),
+          },
           body: jsonEncode({
-            'user_scope_id': activeStorageScopeId,
+            'user_scope_id': scope,
             'track_id': resolvedTrackId,
             'event_type': eventType.trim().toLowerCase(),
             'artist_name': payload['channel'] ?? payload['artist'],
@@ -95,13 +99,17 @@ Future<void> recordProxySearchEvent(
     if (metadata != null) ...metadata,
   };
 
+  final scope = activeStorageScopeId;
   try {
     await proxyControlHttpClient
         .post(
           buildProxyUri('/search_interaction'),
-          headers: {'Content-Type': 'application/json'},
+          headers: {
+            'Content-Type': 'application/json',
+            ...proxyAccountHeaders(scope),
+          },
           body: jsonEncode({
-            'user_scope_id': activeStorageScopeId,
+            'user_scope_id': scope,
             'query': trimmedQuery,
             'result_count': resultCount,
             'source': 'app_${payload['search_scope']}_search',

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pathlib
+import sqlite3
 import sys
 
 import pytest
@@ -16,10 +17,14 @@ from auralis_backend.home_feed.contracts import (  # noqa: E402
     READY_ARTIFACT_TTL_SECONDS,
     CandidateSnapshotRecord,
     FeedArtifactRecord,
+    HomeJobStatus,
+    HomeJobType,
     evaluate_feed_contract,
     evaluate_popular_radio_contract,
     retry_delay_seconds,
 )
+from auralis_backend.home_feed.repositories import HomeRepositorySet  # noqa: E402
+from auralis_backend.home_feed.worker import HOME_WORKER_LANES, HomeFeedWorker  # noqa: E402
 from auralis_backend.discovery.radio_inventory import ArtistRadioInventory  # noqa: E402
 from auralis_backend.discovery.inventory import (  # noqa: E402
     CandidateInventory,
@@ -47,6 +52,29 @@ from auralis_backend.home_feed.bundles import (  # noqa: E402
     is_complete_feed_bundle_payload,
     with_feed_bundle_manifest,
 )
+
+
+def test_candidate_worker_completes_a_restored_radio_job(monkeypatch, tmp_path):
+    def connect():
+        connection = sqlite3.connect(tmp_path / "home.sqlite")
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    repositories = HomeRepositorySet(connect)
+    monkeypatch.setattr(
+        HomeRepositorySet, "from_server", classmethod(lambda _cls, _server: repositories)
+    )
+    queued = repositories.jobs.enqueue(
+        "user-1", HomeJobType.REFRESH_RADIO, "previous-release"
+    )
+    worker = HomeFeedWorker(
+        object(), worker_id="candidate-worker", job_types=dict(HOME_WORKER_LANES)["candidates"]
+    )
+
+    result = worker.run_once()
+
+    assert result.job_id == queued.job_id
+    assert repositories.jobs.get(queued.job_id).status is HomeJobStatus.SUCCEEDED
 
 
 def _row(kind: str, count: int) -> dict:
@@ -437,7 +465,6 @@ def test_sparse_last_played_composition_skips_earned_requirement_below_minimum(
     artifact = home_composer.compose_snapshot_artifact(
         taste=taste,
         candidate=candidate,
-        radio=None,
         prior_artifacts=[],
         rotation_epoch=0,
         reason="test",

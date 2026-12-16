@@ -341,7 +341,9 @@ class SongMatchNotifier extends StateNotifier<SongMatchState> {
     );
     request.fields['source_type'] = media.sourceType;
     request.fields['media_kind'] = media.mediaKind;
-    request.fields['user_scope_id'] = currentAuthenticatedUserId ?? 'guest';
+    final scope = currentAuthenticatedUserId ?? 'guest';
+    request.fields['user_scope_id'] = scope;
+    request.headers.addAll(proxyAccountHeaders(scope));
     request.fields['filename'] = fileName;
     if (media.mimeType.trim().isNotEmpty) {
       request.fields['mime_type'] = media.mimeType.trim();

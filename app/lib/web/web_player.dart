@@ -62,7 +62,7 @@ class WebPlayer extends ChangeNotifier {
   String? _pendingIncumbentEvent;
   bool loadingRelated = false;
   Future<void>? _relatedRequest;
-  DateTime? _relatedRetryAt;
+  Timer? _relatedRetryTimer;
   String? _relatedRetryTrack;
   int _relatedFailures = 0;
   int _recommendationEpoch = 0;
@@ -208,7 +208,7 @@ class WebPlayer extends ChangeNotifier {
   ({
     Uri uri,
     Uri canonical,
-    String mimeType,
+    String? mimeType,
     DateTime? until,
     bool relayRetry,
     double? duration,
@@ -223,7 +223,7 @@ class WebPlayer extends ChangeNotifier {
   DateTime? _queueCacheCheckedAt;
   Timer? _queueCachePoll;
   bool _queueCacheInFlight = false;
-  final Map<String, DateTime> _prepareRetryAfter = {};
+  final Map<String, ({DateTime after, int busyCount})> _prepareRetries = {};
   Timer? _prepareRetryTimer;
   Stopwatch? _startupWatch, _transitionWatch;
   DateTime? _transitionWallStart;
@@ -319,6 +319,7 @@ class WebPlayer extends ChangeNotifier {
 
   void preloadSearch(List<Map<String, dynamic>> tracks) {
     api.preloadCachedMedia(tracks);
+    if (demandDriven) return;
     if (api.preparationPolicy() != PreparationPolicy.balanced ||
         (current != null && !_wantsPlayback)) {
       _searchPreparation = [];
@@ -365,7 +366,10 @@ class WebPlayer extends ChangeNotifier {
   int _lastSavedSecond = -1;
   String? _loadedId;
 
-  WebPlayer(this.api, this.audio, this.store) {
+  final bool demandDriven;
+
+  WebPlayer(this.api, this.audio, this.store,
+      {this.demandDriven = const bool.fromEnvironment('NEATIE_DEMAND_DRIVEN')}) {
     _restore();
     api.preloadCachedMedia(queue.skip(index < 0 ? 0 : index));
     _subscription = audio.events.listen(_onEvent);
@@ -516,7 +520,7 @@ class WebPlayer extends ChangeNotifier {
     _lyricsPending.clear();
     _lyricsWarmKey = '';
     _pending.clear();
-    _prepareRetryAfter.clear();
+    _prepareRetries.clear();
     _prepareRetryTimer?.cancel();
     _startupWatch = _transitionWatch = null;
     _transitionWallStart = null;
@@ -655,6 +659,12 @@ class WebPlayer extends ChangeNotifier {
     _cancelSelection();
     selectionError = null;
     final retain = retainPending || _canRetain(tracks[selected]);
+    // Selecting the failed search result again is a manual retry, just like
+    // pressing Play. Check identity before replacing the current queue.
+    final selectedId = extractTrackId(nextQueue[selected]);
+    final retrySelection = selectedId != null &&
+        selectedId == extractTrackId(current) &&
+        phase == PlaybackPhase.failed;
     replace();
     if (retain) {
       audio.record('queue-context-replaced', {'sourceRetained': true});
@@ -663,7 +673,7 @@ class WebPlayer extends ChangeNotifier {
       if (hasMore && queue.length - index <= 5) unawaited(replenish());
       return;
     }
-    final playback = playIndex(selected);
+    final playback = playIndex(selected, explicitRetry: retrySelection);
     final session = _session;
     onCommitted?.call();
     // Start native playback in the gesture before requesting recommendations.
@@ -773,6 +783,20 @@ class WebPlayer extends ChangeNotifier {
   }
 
   /// Destination is the final queue index, not ReorderableList's drop offset.
+  bool get canShuffleUpcoming =>
+      _canEditQueue(index, null) && !preparingSelection && index + 2 < queue.length;
+
+  void shuffleUpcoming() {
+    if (!canShuffleUpcoming) return;
+    final upcoming = queue.sublist(index + 1)..shuffle();
+    // Make even a two-track shuffle observable. Preserve the played prefix.
+    if (identical(upcoming.first, queue[index + 1])) {
+      upcoming.add(upcoming.removeAt(0));
+    }
+    queue = [...queue.take(index + 1), ...upcoming];
+    _queueEdited(refill: false);
+  }
+
   bool moveQueueItem(int from, int to, {int? revision}) {
     if (!_canEditQueue(from, revision) ||
         from == index ||
@@ -961,13 +985,15 @@ class WebPlayer extends ChangeNotifier {
     _notify();
   }
 
-  Future<Uri> _prepare(Map<String, dynamic> track, {bool activeQueue = false}) {
+  Future<Uri> _prepare(Map<String, dynamic> track) {
     final id = extractTrackId(track)!;
     final existing = _pending[id];
     if (existing != null) return existing;
     final scope = _preparationScope;
     late final Future<Uri> pending;
-    pending = api.prepare(track, activeQueue: activeQueue).then((uri) {
+    // Lookahead must remain speculative. A listener joining a failed
+    // preparation can then take ownership of a fresh foreground lookup.
+    pending = api.prepare(track, activeQueue: false).then((uri) {
       if (!_disposed && scope == _preparationScope) {
         final until = api.preparedUntil(id) ?? api.preparedMedia(id)?.deliveryUntil ??
             (api.preparedMedia(id)?.uri.queryParameters.containsKey('cache_version') == true
@@ -1000,6 +1026,10 @@ class WebPlayer extends ChangeNotifier {
         api.withdrawQueueMediaHints();
       }
       if (_queueCacheSignature.isNotEmpty) unawaited(_cancelQueueCache());
+      return;
+    }
+    if (demandDriven) {
+      _primeSuccessor();
       return;
     }
     final balanced = policy == PreparationPolicy.balanced;
@@ -1039,7 +1069,7 @@ class WebPlayer extends ChangeNotifier {
       }
       if (_ready.containsKey(id) ||
           _queuePreparingIds[id] == _preparationScope ||
-          (_prepareRetryAfter[id]?.isAfter(api.clock()) ?? false)) continue;
+          (_prepareRetries[id]?.after.isAfter(api.clock()) ?? false)) continue;
       if (_queuePreparations >= 2) break;
       _queuePreparingIds[id] = _preparationScope;
       _queuePreparations++;
@@ -1055,6 +1085,33 @@ class WebPlayer extends ChangeNotifier {
   }
 
   final Map<String, int> _queuePreparingIds = {};
+
+  // Cache hints cost no fresh extraction. The staged player owns the only
+  // speculative stream and transfers its session to automatic advance.
+  void _primeSuccessor() {
+    final target = _successorIndex;
+    if (target >= queue.length || audio.repeatOne || !playing || audio.paused ||
+        queue[target]['offline_local'] == true) {
+      if (_nextBufferedId != null) _clearNextBuffer();
+      return;
+    }
+    final next = queue[target];
+    final id = extractTrackId(next);
+    if (_nextBufferedId != null && id != _nextBufferedId) _clearNextBuffer();
+    if (id == null) return;
+    final horizon = '$_preparationScope:${extractTrackId(current)}:$id';
+    if (_primedHorizon != horizon) {
+      _primedHorizon = horizon;
+      api.preloadCachedMedia([next], priority: true);
+    }
+    // Require listening progress even for short tracks and rapid skips.
+    final runway = duration >= 1200 ? 30 : 15;
+    if (!_nearTrackEnd(runway) || position < 3) {
+      if (_nextBufferedId != null) _clearNextBuffer();
+      return;
+    }
+    _primeNextBuffer();
+  }
 
   bool _nearTrackEnd(int seconds) =>
       duration > 0 && position > 0 && duration - position <= seconds;
@@ -1165,11 +1222,12 @@ class WebPlayer extends ChangeNotifier {
       _setActiveWindow(null);
     }
   }
-  void _retryPreparation(String id, Duration delay) {
+  void _retryPreparation(String id, Duration delay, {int busyCount = 0}) {
     if (!_wantsPlayback) return;
     final now = api.clock();
-    _prepareRetryAfter[id] = now.add(delay);
-    final next = _prepareRetryAfter.values
+    _prepareRetries[id] = (after: now.add(delay), busyCount: busyCount);
+    final next = _prepareRetries.values
+        .map((retry) => retry.after)
         .where((until) => until.isAfter(now))
         .reduce((a, b) => a.isBefore(b) ? a : b);
     _prepareRetryTimer?.cancel();
@@ -1180,15 +1238,22 @@ class WebPlayer extends ChangeNotifier {
     final id = extractTrackId(track)!;
     final scope = _preparationScope;
     try {
-      await _prepare(track, activeQueue: true);
+      await _prepare(track);
+      if (scope == _preparationScope && _ready.containsKey(id)) {
+        _prepareRetries.remove(id);
+      }
     } catch (error) {
       if (scope == _preparationScope && !_disposed) {
+        final busyCount = error is PlaybackPreparationException &&
+                error.code == 'preparation_busy'
+            ? (_prepareRetries[id]?.busyCount ?? 0) + 1
+            : 0;
+        // Allow a quick recovery once. Consecutive busy replies mean the
+        // shared resolver needs time before another speculative attempt.
         _retryPreparation(
             id,
-            error is PlaybackPreparationException &&
-                    error.code == 'preparation_busy'
-                ? const Duration(seconds: 2)
-                : const Duration(seconds: 30));
+            Duration(seconds: switch (busyCount) {1 => 2, 2 => 15, _ => 30}),
+            busyCount: busyCount);
       }
     } finally {
       if (_queuePreparingIds[id] == scope) _queuePreparingIds.remove(id);
@@ -1353,7 +1418,7 @@ class WebPlayer extends ChangeNotifier {
     }
     final policy = api.preparationPolicy();
     if (policy == PreparationPolicy.dataSaver ||
-        policy == PreparationPolicy.mobile && !audio.isAndroid && !_nearTrackEnd(15)) {
+        (!demandDriven && policy == PreparationPolicy.mobile && !audio.isAndroid && !_nearTrackEnd(15))) {
       if (_nextBufferedId != null) _clearNextBuffer();
       return;
     }
@@ -1363,16 +1428,31 @@ class WebPlayer extends ChangeNotifier {
     final track = queue[target], id = extractTrackId(queue[target])!;
     final window = _windowFor(target);
     final media = api.preparedMedia(id);
-    // One real next-song element, in addition to backend next-five supply.
-    // Do not compete with A by opening another cold provider stream.
-    if (window == null && (media == null || !media.uri.queryParameters.containsKey('cache_version'))) {
+    final cold = window == null &&
+        (media == null || !media.uri.queryParameters.containsKey('cache_version'));
+    if (!playing || audio.paused || !audio.sourceAssigned) return;
+    // A cache miss on mobile still gets one muted successor in the last 15s.
+    // Its session must survive adoption so later ranges use the verified file.
+    if (!demandDriven && cold && (policy != PreparationPolicy.mobile || audio.isAndroid ||
+        audio.repeatOne || track['offline_local'] == true || !_nearTrackEnd(15))) {
       if (_nextBufferedId != id) _clearNextBuffer();
       return;
     }
-    final canonical = window?.uri ?? media!.uri;
-    final mimeType = window == null ? media!.mimeType : 'audio/mp4';
+    final retryCold = cold && _nextBufferedId == id &&
+        _nextBufferedSource?.canonical.queryParameters['stage_next'] == '1';
+    if (retryCold && (_nextBuffer != null ||
+        (_nextBufferRetryAt?.isAfter(api.clock()) ?? false) || _nearTrackEnd(5))) {
+      return;
+    }
+    final source = cold ? api.streamUri(track) : window?.uri ?? media!.uri;
+    final canonical = cold ? source.replace(queryParameters: {
+      ...source.queryParameters,
+      'background': '1',
+      'stage_next': '1',
+      'playback_session': 'next-${DateTime.now().microsecondsSinceEpoch}-$_operation',
+    }) : source;
+    final mimeType = cold ? null : window == null ? media!.mimeType : 'audio/mp4';
     final selectedUri = window?.uri ?? api.playbackUri(canonical);
-    if (!playing || audio.paused || !audio.sourceAssigned) return;
     final previous = _nextBufferedSource;
     final sameCandidate = _nextBufferedId == id &&
         previous?.canonical == canonical &&
@@ -1381,7 +1461,7 @@ class WebPlayer extends ChangeNotifier {
     final retryAt = _nextBufferRetryAt;
     final canTryRelay = audio.isAndroid && sameCandidate && window == null &&
         previous != null && !previous.relayRetry &&
-        (previous.uri.origin == api.storageBase?.origin ||
+        (api.isStorageDelivery(previous.uri) ||
             previous.uri.queryParameters['direct_cached'] == '1');
     final now = api.clock();
     if (_nextBuffer != null &&
@@ -1415,7 +1495,8 @@ class WebPlayer extends ChangeNotifier {
       uri: uri,
       canonical: canonical,
       mimeType: mimeType,
-      until: window?.expires ?? (uri == media?.deliveryUri ? media?.deliveryUntil : null),
+      until: cold ? now.add(const Duration(minutes: 19)) :
+          window?.expires ?? (uri == media?.deliveryUri ? media?.deliveryUntil : null),
       relayRetry: relayRetry,
       duration: window?.boundaries[1] ?? media?.duration,
       window: window,
@@ -1434,8 +1515,10 @@ class WebPlayer extends ChangeNotifier {
     }, onError: (Object _, StackTrace __) {
       if (!_disposed && revision == _nextBufferRevision) {
         _nextBuffer = null;
-        _nextBufferRetryAt = api.clock().add(
-            Duration(seconds: !_visible && audio.isAndroid ? 2 : 30));
+        // A speculative slot can be occupied by another preparation. Allow a
+        // single short retry while there is still time for verification.
+        final retrySoon = cold ? !retryCold : !_visible && audio.isAndroid;
+        _nextBufferRetryAt = api.clock().add(Duration(seconds: retrySoon ? 2 : 30));
         audio.record('next-buffer-failed', {'requestedTrack': id});
       }
     }));
@@ -1483,7 +1566,13 @@ class WebPlayer extends ChangeNotifier {
   }) _selectSource(Map<String, dynamic> track, int operation,
       {bool explicitRetry = false, bool renewSource = false}) {
     final id = extractTrackId(track)!;
-    final previous = api.preparedMedia(id);
+    var previous = api.preparedMedia(id);
+    if (trackDurationDisagrees(trackDurationSeconds(track), previous?.duration ?? 0)) {
+      _ready.remove(id);
+      _readyUntil.remove(id);
+      api.forgetPreparedMedia(id);
+      previous = null;
+    }
     final renewing = explicitRetry || renewSource;
     if (renewing) {
       _ready.remove(id);
@@ -1538,7 +1627,8 @@ class WebPlayer extends ChangeNotifier {
     _metrics?.begin(automaticAdvance ? 'automatic' : 'selection');
     final operation = ++_operation;
     final watch = Stopwatch()..start();
-    final staged = automaticAdvance && audio.isAndroid &&
+    final staged = automaticAdvance && (audio.isAndroid ||
+            _nextBufferedSource?.canonical.queryParameters['stage_next'] == '1') &&
             _hasReadySuccessor(index + 1) &&
             _nextBufferedId == extractTrackId(track)
         ? _nextBufferedSource
@@ -1784,7 +1874,7 @@ class WebPlayer extends ChangeNotifier {
       if (automaticAdvance &&
           audio.isAndroid &&
           source.uri.scheme != 'blob' &&
-          source.uri.origin == api.storageBase?.origin &&
+          api.isStorageDelivery(source.uri) &&
           !source.uri.path.startsWith('/playback/stream/') &&
           (cached?.queryParameters['cache_version'] ?? '').isNotEmpty) {
         _lockedRelay =
@@ -1896,6 +1986,7 @@ class WebPlayer extends ChangeNotifier {
   Future<void> play({bool automatic = false}) async {
     if (current == null) return;
     if (preparingSelection) return;
+    if (automatic && audio.phase == PlaybackPhase.ended) return;
     if (!automatic) selectionError = null;
     final retrySource = !automatic && phase == PlaybackPhase.failed;
     // Only identity validation belongs before native play. Reconciliation
@@ -2009,7 +2100,7 @@ class WebPlayer extends ChangeNotifier {
     _preparationScope++;
     _searchPreparation = [];
     _primedHorizon = '';
-    _prepareRetryAfter.clear();
+    _prepareRetries.clear();
     _prepareRetryTimer?.cancel();
     api.withdrawQueueMediaHints();
     _cancelWindowPreparation();
@@ -2055,11 +2146,10 @@ class WebPlayer extends ChangeNotifier {
           'Playback was interrupted while starting. Tap Play to resume this track.';
       _notify();
     }
-    if (visible &&
-        _wantsPlayback &&
-        !loading &&
-        _loadedId != null &&
-        (audio.phase == PlaybackPhase.interrupted || audio.paused)) {
+    if (!visible || !_wantsPlayback || loading || _loadedId == null) return;
+    if (audio.phase == PlaybackPhase.ended) {
+      unawaited(_advanceAfterEnd());
+    } else if (audio.phase == PlaybackPhase.interrupted || audio.paused) {
       audio.record('foreground-resume', {'kind': kind});
       unawaited(play(automatic: true));
     }
@@ -2074,6 +2164,7 @@ class WebPlayer extends ChangeNotifier {
     final failedResource = const {
       'media-network-error',
       'media-source-error',
+      'playback-source-expired',
       'resume-stalled',
       'playback-stalled-timeout',
       'recovery-seek-stalled',
@@ -2106,13 +2197,13 @@ class WebPlayer extends ChangeNotifier {
         _resumeRecoveries < maxRecoveries &&
         (_visible || stuckSeek || _resumeRecoveries == 0 &&
             (frozenResume || cachedReplacement || reason == 'media-network-error' ||
-                reason == 'media-source-error'))) {
+                reason == 'media-source-error' || reason == 'playback-source-expired'))) {
       _resumeRecoveries++;
       final validLease = _loadedUntil == null ||
           _loadedUntil!.isAfter(api.clock().add(const Duration(seconds: 30)));
       if (cachedReplacement) {
         unawaited(playIndex(index, resume: true, recovery: true));
-      } else if (!stuckSeek && _resumeRecoveries == 1 &&
+      } else if (!stuckSeek && reason != 'playback-source-expired' && _resumeRecoveries == 1 &&
           !audio.needsNewSource &&
           validLease) {
         _metadataReady = false;
@@ -2203,12 +2294,17 @@ class WebPlayer extends ChangeNotifier {
       playIndex((_selectionIndex < 0 ? index : _selectionIndex) - 1);
 
   Future<void> _advanceAfterEnd() async {
-    if (!_wantsPlayback) return;
+    if (!_wantsPlayback || preparingSelection || _loadedId == null ||
+        audio.phase != PlaybackPhase.ended) return;
     final endedAt = api.clock();
     final session = _session, operation = _operation, endedIndex = index;
-    if (index + 1 >= queue.length && hasMore) await replenish();
+    if (index + 1 >= queue.length && hasMore &&
+        _relatedRetryTimer == null && _relatedFailures < 2) {
+      await replenish();
+    }
     if (_disposed || !_wantsPlayback || session != _session ||
-        operation != _operation || index != endedIndex || index + 1 >= queue.length) return;
+        operation != _operation || index != endedIndex ||
+        audio.phase != PlaybackPhase.ended || index + 1 >= queue.length) return;
     _transitionWatch = Stopwatch()..start();
     _transitionWallStart = endedAt;
     await playIndex(index + 1, automaticAdvance: true);
@@ -2248,7 +2344,9 @@ class WebPlayer extends ChangeNotifier {
         _appendSavedSuggestions(_modeKey(mode, artist), _browseQueueLimit);
     final epoch = _recommendationEpoch, session = _session;
     _queueEdited(refill: false);
-    if (!restoredMode) await replenish();
+    if (!restoredMode || hasMore && index + 1 >= queue.length) {
+      await replenish();
+    }
     if (!_disposed && epoch == _recommendationEpoch && session == _session &&
         index + 1 < queue.length &&
         audio.phase == PlaybackPhase.ended) {
@@ -2357,8 +2455,7 @@ class WebPlayer extends ChangeNotifier {
       ..removeWhere((track) => !_generatedTracks.contains(track) ||
           !upcoming.contains(track))
       ..addAll(added);
-    hasMore = remaining.isNotEmpty ||
-        (added.isNotEmpty || page.tracks.isEmpty) && page.hasMore;
+    hasMore = remaining.isNotEmpty || page.hasMore;
     _modeSuggestions[key] = (tracks: remaining, hasMore: hasMore);
     return true;
   }
@@ -2464,15 +2561,22 @@ class WebPlayer extends ChangeNotifier {
     return _relatedRequest = _replenish(browsing: browsing);
   }
 
+  Future<void> retrySuggestions() {
+    _resetRefillRetry();
+    return replenish(browsing: true);
+  }
+
   void browseQueueTail() {
-    if (!hasMore || loadingRelated || preparingSelection || relatedError != null) {
+    if (!hasMore || loadingRelated || preparingSelection ||
+        _relatedRetryTimer != null || relatedError != null) {
       return;
     }
     unawaited(replenish(browsing: true));
   }
 
   void _resetRefillRetry() {
-    _relatedRetryAt = null;
+    _relatedRetryTimer?.cancel();
+    _relatedRetryTimer = null;
     _relatedRetryTrack = null;
     _relatedFailures = 0;
   }
@@ -2481,8 +2585,7 @@ class WebPlayer extends ChangeNotifier {
     if (!hasMore || loadingRelated || !_queueCanRecommend ||
         queue.length - index - 1 > 4 || current == null) return;
     if (_relatedRetryTrack != extractTrackId(current)) _resetRefillRetry();
-    if (_relatedFailures >= 2 ||
-        _relatedRetryAt?.isAfter(api.clock()) == true) return;
+    if (_relatedFailures >= 2 || _relatedRetryTimer != null) return;
     unawaited(replenish());
   }
 
@@ -2502,6 +2605,7 @@ class WebPlayer extends ChangeNotifier {
     final limit = math.min(
         _recommendationPage, upcomingLimit - (queue.length - index - 1));
     if (mode == QueueMode.artist && artist == null) return;
+    final before = queue.length;
     loadingRelated = true;
     relatedError = null;
     _notify();
@@ -2511,17 +2615,33 @@ class WebPlayer extends ChangeNotifier {
       }
       if (_disposed || session != _session || epoch != _recommendationEpoch) return;
       if (!_appendSavedSuggestions(key, upcomingLimit)) return;
+      if (queue.length == before && hasMore) {
+        throw StateError('Suggestions page contained no new playable tracks');
+      }
       _queueRevision++;
       _resetRefillRetry();
       _primeNext();
       save();
+      // A retry can finish after the last track ended and its original
+      // advance handler has already returned.
+      if (_wantsPlayback && audio.phase == PlaybackPhase.ended &&
+          index + 1 < queue.length) unawaited(_advanceAfterEnd());
     } catch (_) {
       if (!_disposed && session == _session && epoch == _recommendationEpoch &&
           seedId == extractTrackId(current)) {
         _relatedRetryTrack = seedId;
         _relatedFailures++;
-        _relatedRetryAt = api.clock().add(const Duration(seconds: 3));
-        relatedError = 'Suggestions could not load. Try again.';
+        if (_relatedFailures == 1) {
+          _relatedRetryTimer = Timer(const Duration(seconds: 3), () {
+            _relatedRetryTimer = null;
+            if (!_disposed && session == _session && epoch == _recommendationEpoch &&
+                seedId == extractTrackId(current)) {
+              unawaited(replenish(browsing: browsing));
+            }
+          });
+        } else {
+          relatedError = 'Suggestions could not load. Try again.';
+        }
       }
     } finally {
       if (!_disposed && session == _session && epoch == _recommendationEpoch) {
@@ -2539,6 +2659,32 @@ class WebPlayer extends ChangeNotifier {
     if (_recentPlayed.length > 40) {
       _recentPlayed.removeRange(0, _recentPlayed.length - 40);
     }
+  }
+
+  bool _rejectWrongDuration() {
+    final track = current;
+    final id = _loadedId;
+    if (_activeWindow != null || track == null || id == null) return false;
+    final catalogue = trackDurationSeconds(track);
+    final expected = catalogue > 0 ? catalogue : api.preparedMedia(id)?.duration ?? 0;
+    if (!trackDurationDisagrees(expected, audio.duration)) return false;
+    audio.record('source-duration-rejected', {
+      'expectedDuration': expected, 'sourceDuration': audio.duration,
+    });
+    _metrics?.fail();
+    _operation++;
+    _loadedId = null;
+    _metadataReady = false;
+    _awaitingFirstPlayback = loading = _wantsPlayback = false;
+    _knownDuration = expected.toDouble();
+    _ready.remove(id);
+    _readyUntil.remove(id);
+    api.forgetPreparedMedia(id);
+    audio.pause();
+    error = 'The audio length does not match this recording. Tap Play to retry.';
+    save();
+    _notify();
+    return true;
   }
 
   void _onEvent(String event) {
@@ -2580,7 +2726,14 @@ class WebPlayer extends ChangeNotifier {
     }
     if (event == 'timeupdate' || event == 'ended') _advanceWindowPosition();
     if (_metadataReady) _rememberPosition();
+    if (event == 'source-failure' && _wantsPlayback &&
+        audio.sourceFailureCode == 'playback_source_expired' &&
+        _loadedId != null && _loadedId == audio.loadedTrackId && audio.sourceMatches) {
+      _recoverResume('playback-source-expired');
+      return;
+    }
     final providerDenied = const {
+      'provider_verification',
       'source_blocked',
       'video_unavailable',
       'format_unavailable'
@@ -2616,6 +2769,8 @@ class WebPlayer extends ChangeNotifier {
       api.endPlaybackStartup(_startupPriority);
       _startupPriority = null;
       error = switch (audio.sourceFailureCode) {
+        'provider_verification' =>
+          'YouTube requested verification. Try Play again in 30 seconds or play a cached song.',
         'source_blocked' =>
           'The music provider is blocking this track. Try again later.',
         'video_unavailable' => 'This recording is unavailable.',
@@ -2624,6 +2779,8 @@ class WebPlayer extends ChangeNotifier {
         'preparation_busy' => 'Audio preparation is busy. Tap Play to retry.',
         'preparation_timeout' =>
           'Audio preparation timed out. Tap Play to retry.',
+        'playback_duration_mismatch' =>
+          'The audio length does not match this recording. Tap Play to retry.',
         _ => 'This audio source could not be loaded. Tap Play to retry.',
       };
       audio.pause();
@@ -2721,10 +2878,12 @@ class WebPlayer extends ChangeNotifier {
         // The existing preparation owner coalesces and scopes this lookup.
         if (audio.position > .02 &&
             current != null &&
-            (!_usedPreparation ||
+            ((!demandDriven && !_usedPreparation) ||
                 api.needsRepresentationRefresh(extractTrackId(current)!))) {
-          unawaited(_prepare(current!)
-              .then<void>((_) {}, onError: (Object _, StackTrace __) {}));
+          final operation = _operation;
+          unawaited(_prepare(current!).then<void>((_) {
+            if (!_disposed && operation == _operation) _rejectWrongDuration();
+          }, onError: (Object _, StackTrace __) {}));
         }
       }
       _awaitingFirstPlayback = false;
@@ -2751,6 +2910,7 @@ class WebPlayer extends ChangeNotifier {
     }
     if ((event == 'loadedmetadata' || event == 'durationchange') &&
         _loadedId != null) {
+      if (_rejectWrongDuration()) return;
       if (event == 'loadedmetadata') _metadataReady = true;
       if (_windowLength > 0) {
         _knownDuration = _windowLength;
@@ -2882,6 +3042,7 @@ class WebPlayer extends ChangeNotifier {
     _cancelWindowPreparation();
     save();
     _disposed = true;
+    _relatedRetryTimer?.cancel();
     _prepareRetryTimer?.cancel();
     _queueCachePoll?.cancel();
     _operation++;

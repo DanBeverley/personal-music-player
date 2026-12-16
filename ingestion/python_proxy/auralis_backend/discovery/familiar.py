@@ -2,11 +2,11 @@
 
 from collections import Counter
 from dataclasses import dataclass
-from functools import lru_cache
 from hashlib import blake2b
 import math
 import re
 import sqlite3
+from threading import Lock
 import time
 
 from .candidates import artist_name, is_recommendation_excluded
@@ -20,14 +20,18 @@ from ..domain.catalog import (
 )
 from ..domain.user_state import _load_persisted_history_snapshot
 from ..home_feed.repositories import HomeRepositorySet
+from ..home_feed.repository_records import record_queue_exposure
 from ..recommend.feature_store import load_negative_feedback, recording_genre_family
+from ..storage.cache_runtime import (
+    detail_result_cache, detail_result_cache_lock, lookup_ttl_cache, store_ttl_cache,
+)
 
 
-_POOLS = ("history", "similarity", "artist_graph", "profile_spine", "genre_mood")
 _ROTATION = 24 * 60 * 60
 _RADIO_WAIT = 2.0
 _RADIO_LIMIT = 48
 _RADIO_EPISODE = 24
+_INVENTORY_LOCKS = tuple(Lock() for _ in range(8))
 _RELATED_POOLS = {"artist_graph", "similarity"}
 _ADJACENT_STYLES = {frozenset(pair) for pair in (
     ("rock", "metal"), ("pop", "rnb"), ("pop", "electronic"),
@@ -109,37 +113,49 @@ def _related_artists(item):
             if isinstance(value, str) and value.strip()}
 
 
-@lru_cache(maxsize=8)
-def _inventory_tracks(repository, snapshot_id, scope):
-    # Decode an immutable Home generation once and retain only the bounded
-    # track projection. Queue and Home requests share it.
-    record = repository.get(snapshot_id)
-    if record is None or record.user_scope_id != scope:
-        return ()
-    pools = record.payload.get("pools") or {}
-    return tuple(
-        (pool, entry["item"]) for pool in _POOLS
-        for entry in _list(pools.get(pool))[:160]
-        if isinstance(entry, dict) and entry.get("item_type") == "track"
-        and isinstance(entry.get("item"), dict)
-    )
+def _prepare_inventory_tracks(repository, snapshot_id, scope):
+    lock = _INVENTORY_LOCKS[hash(snapshot_id) % len(_INVENTORY_LOCKS)]
+    if not lock.acquire(blocking=False):
+        return
+    try:
+        repository.prepare_familiar_tracks(snapshot_id, scope)
+    except (ValueError, OSError, sqlite3.Error):
+        # History/catalog supply already served this request. A later request
+        # can retry preparation after a transient store or snapshot failure.
+        pass
+    finally:
+        lock.release()
 
 
 def _played_tracks(server, scope):
+    key = (id(server), scope)
+    cached = lookup_ttl_cache(detail_result_cache, detail_result_cache_lock, 'familiar_history', key)
+    if cached is not None:
+        return cached
     history = _load_persisted_history_snapshot(server, scope) or {}
-    return tuple(item for item in _list(history.get("history_track_snapshots"))[:384]
-                 if isinstance(item, dict) and item.get("play_count"))
+    tracks = tuple(item for item in _list(history.get("history_track_snapshots"))[:384]
+                   if isinstance(item, dict) and item.get("play_count"))
+    if tracks:
+        store_ttl_cache(detail_result_cache, detail_result_cache_lock, 'familiar_history', key, tracks, 10)
+    return tracks
 
 
-def _load_supply(server, scope):
+def _load_supply(server, scope, *, defer):
     repositories = HomeRepositorySet.from_server(server)
-    ref = repositories.candidates.latest_reference(scope)
-    inventory = _inventory_tracks(repositories.candidates, ref.snapshot_id, scope) if ref else ()
+    snapshot_id, inventory = repositories.candidates.latest_familiar_tracks(scope)
+    if inventory is None and defer is not None:
+        defer(_prepare_inventory_tracks, repositories.candidates, snapshot_id, scope)
     return repositories, _played_tracks(server, scope), inventory
 
 
 def _catalog_songs(server, anchors, *, queue=False):
-    records = _stored_artist_identities(server, anchors[:32])
+    anchors = anchors[:32]
+    cache_key = (id(server), tuple(anchors), queue)
+    cached = lookup_ttl_cache(detail_result_cache, detail_result_cache_lock,
+                              'familiar_catalog', cache_key)
+    if cached is not None:
+        return cached
+    records = _stored_artist_identities(server, anchors)
     owners = {}
     links = []
     for artist in anchors:
@@ -171,6 +187,9 @@ def _catalog_songs(server, anchors, *, queue=False):
             if queue and rank is not None:
                 item["familiar_catalog_rank"] = rank
             output.append(item)
+    if output:
+        store_ttl_cache(detail_result_cache, detail_result_cache_lock,
+                        'familiar_catalog', cache_key, output, 60)
     return output
 
 
@@ -289,9 +308,15 @@ def _quick_preview(server, request, scope, store):
     feedback = (load_negative_feedback(server, user_scope_id=scope)
                 if store and scope != "guest" else {})
     occupied = {value.strip().casefold() for value in request.avoid_ids}
+    rotation = int(time.time() // _ROTATION)
+    limit = min(max(4, request.limit), 8)
     artists = set()
     selected, remaining = [], []
-    for item in sorted([*played, *request.known], key=_play_count, reverse=True):
+    def rank(item):
+        key = min(_keys(item), default='')
+        return (not _play_count(item), blake2b(f'{rotation}:{scope}:{key}'.encode(), digest_size=8).digest())
+
+    for item in sorted([*played, *request.known], key=rank):
         keys = _keys(item)
         if (not keys or keys & occupied or not item.get("title")
                 or not verified_playback_source(item)
@@ -304,14 +329,14 @@ def _quick_preview(server, request, scope, store):
         else:
             artists.add(artist)
             selected.append(item)
-            if len(selected) == 4:
+            if len(selected) == limit:
                 break
-    tracks = (selected + remaining)[:4]
-    return {"tracks": tracks if len(tracks) == 4 else [],
+    tracks = (selected + remaining)[:limit]
+    return {"tracks": tracks[:len(tracks) // 4 * 4],
             "has_more": False, "eligible_known": []}
 
 
-def familiar_tracks(server, request, scope):
+def familiar_tracks(server, request, scope, *, defer=None):
     started = time.perf_counter()
     now = time.time()
     rotation = int(now // _ROTATION)
@@ -320,8 +345,11 @@ def familiar_tracks(server, request, scope):
     if quick and request.quick_preview:
         return _quick_preview(server, request, scope, store)
     repositories, played, inventory = (None, (), ())
+    supply_pending = False
     if store and scope != "guest":
-        repositories, played, inventory = _load_supply(server, scope)
+        repositories, played, inventory = _load_supply(server, scope, defer=defer)
+        supply_pending = inventory is None
+        inventory = inventory or ()
     feedback = load_negative_feedback(server, user_scope_id=scope) if repositories else {}
     row_kind = "quick_play" if quick else "queue_familiar"
     ledger = getattr(repositories, "exposures", None)
@@ -468,14 +496,17 @@ def familiar_tracks(server, request, scope):
         choices.append(_Choice(item, keys, name or min(artists, default=""), known_track,
                                close, affinity, last_shown, order(min(keys)), same_artist, quality))
 
-    for item in known:
-        add_choice("known", item)
-    for pool, item in inventory:
-        if pool != "history" and (has_home_playback_proof(DiscoveryCandidate(item, pool, 0), now)
-                                  or bool(_keys(item) & known_ids)):
-            add_choice(pool, item)
-    for item in catalog:
-        add_choice("catalog", item)
+    def add_local_choices():
+        for item in known:
+            add_choice("known", item)
+        for pool, item in inventory:
+            if pool != "history" and (has_home_playback_proof(DiscoveryCandidate(item, pool, 0), now)
+                                      or bool(_keys(item) & known_ids)):
+                add_choice(pool, item)
+        for item in catalog:
+            add_choice("catalog", item)
+
+    add_local_choices()
 
     radio_ms = 0
     if not quick:
@@ -487,9 +518,29 @@ def familiar_tracks(server, request, scope):
                 local_count += 1
         if local_count < request.limit:
             radio_started = time.perf_counter()
-            for item in _radio_supply(server, seed):
-                add_choice("seed_radio", item)
+            radio = _radio_supply(server, seed)
             radio_ms = (time.perf_counter() - radio_started) * 1000
+            if radio and not seed_artists:
+                # A restored play can carry only a display credit. Reuse the
+                # existing radio response to recover the exact recording's IDs.
+                source = verified_playback_source(seed) or {}
+                if source.get("provider") == "youtube":
+                    exact = next((item for item in radio if item.get("videoId") == source["source_id"]), {})
+                    artist_ids = _artist_ids(exact)
+                    if artist_ids:
+                        seed_artists = artist_ids
+                        for item in known:
+                            if _same_artist(seed_artists, seed_name, item):
+                                related_history.update(_keys(item))
+                        new_anchors = [value for value in _provider_ids(exact) if value not in anchor_order]
+                        if store and new_anchors:
+                            catalog_started = time.perf_counter()
+                            catalog = [*_catalog_songs(server, new_anchors, queue=True), *catalog]
+                            catalog_ms += (time.perf_counter() - catalog_started) * 1000
+                        choices.clear()
+                        add_local_choices()
+            for item in radio:
+                add_choice("seed_radio", item)
 
     selected = []
     page_artists = set()
@@ -556,14 +607,15 @@ def familiar_tracks(server, request, scope):
         repos_entries = {key for item in selected for key in item.keys
                          if key not in shown or shown[key] < rotation * _ROTATION}
         if repos_entries:
-            try:
-                ledger.record(scope, ((row_kind, "track", key) for key in repos_entries))
-            except sqlite3.OperationalError:
-                # A busy display ledger should not block a valid selection.
-                pass
+            entries = {(row_kind, "track", key) for key in repos_entries}
+            if defer is None:
+                record_queue_exposure(ledger, scope, entries, now)
+            else:
+                defer(record_queue_exposure, ledger, scope, entries, now)
     return {
         "tracks": [item.track for item in selected],
-        "has_more": any(not item.keys & occupied for item in choices),
+        "has_more": supply_pending or any(not item.keys & occupied for item in choices),
+        "supply_pending": supply_pending,
         "eligible_known": [item.get("track_key") or item.get("id") for item in request.known
                            if playable(item)],
         "diagnostics": {"candidate_count": len(choices), "catalog_ms": round(catalog_ms, 1),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from datetime import date, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock, Thread
@@ -12,6 +13,7 @@ from typing import Any, Dict, List
 
 from ..discovery.structured_providers import ListenBrainzClient
 from ..recommend.store_runtime import open_recommendation_store_connection
+from ..recommend.turso_store import execute_single_write, sqlite_temporarily_unavailable
 
 
 RELEASE_REFRESH_SECONDS = 30 * 60
@@ -121,7 +123,8 @@ class NewReleasesRepository:
         snapshot_id = str(uuid.uuid4())
         connection = self._connect()
         try:
-            connection.execute(
+            execute_single_write(
+                connection,
                 """
                 INSERT INTO new_release_snapshots(
                     snapshot_id, generated_at, expires_at,
@@ -135,17 +138,23 @@ class NewReleasesRepository:
                     json.dumps(provider_status, ensure_ascii=False),
                     json.dumps(entries, ensure_ascii=False),
                 ],
+                priority=True,
             )
-            connection.execute(
-                """
-                DELETE FROM new_release_snapshots
-                WHERE snapshot_id NOT IN (
-                    SELECT snapshot_id FROM new_release_snapshots
-                    ORDER BY generated_at DESC LIMIT 48
+            try:
+                execute_single_write(
+                    connection,
+                    """
+                    DELETE FROM new_release_snapshots
+                    WHERE snapshot_id NOT IN (
+                        SELECT snapshot_id FROM new_release_snapshots
+                        ORDER BY generated_at DESC LIMIT 48
+                    )
+                    """,
                 )
-                """
-            )
-            connection.commit()
+            except sqlite3.OperationalError as error:
+                if not sqlite_temporarily_unavailable(error):
+                    raise
+                print("[EBB:new-releases] retention_deferred=busy", flush=True)
             return snapshot_id
         finally:
             connection.close()
@@ -452,7 +461,8 @@ class NewReleasesService:
                     except Exception as exc:
                         self._last_refresh = {"refresh_status": "failed", "attempted_at": time.time(), "error": type(exc).__name__}
                         self._retry_after = time.time() + 30
-                        print(f"[EBB:new-releases] refresh_failed={type(exc).__name__}")
+                        print(f"[EBB:new-releases] refresh_failed={type(exc).__name__} "
+                              f"database_code={getattr(exc, 'sqlite_errorname', '')}", flush=True)
                     finally:
                         self._refresh_lock.release()
                 if background:

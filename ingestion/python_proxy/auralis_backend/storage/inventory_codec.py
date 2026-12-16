@@ -11,7 +11,9 @@ from typing import Any
 
 COMPACT_WRITES_ENV = "NEATIE_COMPACT_INVENTORY_WRITES"
 MAX_JSON_BYTES = 64 * 1024 * 1024
-MAX_LOGICAL_BYTES = 128 * 1024 * 1024
+# Pool membership can reference the same body many times. Allow more room for
+# the logical checksum while keeping the actual decompressed storage cap fixed.
+MAX_LOGICAL_BYTES = 136 * 1024 * 1024
 _MIN_JSON_BYTES = 16 * 1024
 _MARKER = "_neatie_inventory_storage"
 _VERSION = "zlib-json-v1"
@@ -24,9 +26,43 @@ _TRACKS_REF = "_neatie_canonical_tracks_from_tracks"
 _CARDS_REF = "_neatie_selected_card_indices"
 
 
+def _reject_snapshot_update(*args, **kwargs):
+    raise TypeError("Shared snapshot values are read-only; copy the field before updating it")
+
+
+class _SnapshotDict(dict):
+    __slots__ = ()
+    __setitem__ = __delitem__ = __ior__ = _reject_snapshot_update
+    clear = pop = popitem = setdefault = update = _reject_snapshot_update
+
+    def __deepcopy__(self, memo):
+        return copy.deepcopy(dict(self), memo)
+
+
+class _SnapshotList(list):
+    __slots__ = ()
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = _reject_snapshot_update
+    append = clear = extend = insert = pop = remove = reverse = sort = _reject_snapshot_update
+
+    def __deepcopy__(self, memo):
+        return copy.deepcopy(list(self), memo)
+
+
+def _freeze_shared_json(value: Any) -> Any:
+    # Keep dict/list behavior for existing ranking and JSON encoders.
+    if type(value) is dict:
+        return _SnapshotDict((key, _freeze_shared_json(item)) for key, item in value.items())
+    if type(value) is list:
+        return _SnapshotList(_freeze_shared_json(item) for item in value)
+    return value
+
+
 def _same_json(left: Any, right: Any) -> bool:
     """Strict JSON equality: bool/int and differently represented floats differ."""
-    if type(left) is not type(right):
+    if type(left) is not type(right) and not (
+        isinstance(left, dict) and isinstance(right, dict)
+        or isinstance(left, list) and isinstance(right, list)
+    ):
         return False
     if left is right:
         return True
@@ -168,6 +204,11 @@ def _restore_pools(wrapper: dict[str, Any], size: int, checksum: str, *, copy_re
     # Bound amplification before serializing the referenced logical tree.
     lengths = [_json_digest(body, MAX_JSON_BYTES)[0] for body in bodies]
     projected = _json_digest(payload, MAX_JSON_BYTES)[0]
+    if not copy_references:
+        # Each membership gets its own item dict. Only its nested values are shared.
+        for body in bodies:
+            for key, value in body.items():
+                body[key] = _freeze_shared_json(value)
     references = []
     for name, indices in memberships.items():
         candidates = payload['pools'][name]
@@ -242,6 +283,9 @@ def _expand_inventory(payload: dict[str, Any], kind: str, size: int, checksum: s
         for container, key in copies:
             container[key] = ([copy.deepcopy(card) for card in container[key]]
                               if key == "cards" else copy.deepcopy(container[key]))
+    elif kind == "candidate":
+        for container, key in copies:
+            container["tracks"] = container[key] = _freeze_shared_json(container[key])
     return payload
 
 
@@ -261,7 +305,7 @@ def encode_inventory_payload(
     if kind not in _KINDS:
         raise ValueError("invalid_inventory_kind")
     if enabled is None:
-        enabled = os.environ.get(COMPACT_WRITES_ENV, "").strip().lower() == "true"
+        enabled = os.environ.get(COMPACT_WRITES_ENV, "").strip().lower() in {"1", "true"}
     if not enabled or _MARKER in payload:
         return payload
     compact = _deduplicate_inventory(payload, kind)
@@ -274,7 +318,7 @@ def encode_inventory_payload(
         compact = wrapper
     elif compact is not payload:
         logical_stats = _json_digest(payload, MAX_JSON_BYTES)
-    compressor = zlib.compressobj(level=1)
+    compressor = zlib.compressobj(level=3)
     digest = hashlib.sha256()
     size = 0
     packed_parts: list[bytes] = []
@@ -314,8 +358,8 @@ def encode_inventory_payload(
 def decode_inventory_payload(payload: Any, expected_kind: str, *, copy_references: bool = True) -> Any:
     """Validate/expand envelopes; maintenance may borrow a shared read-only view.
 
-    Normal callers retain independent mutable occurrences. Disabling copies
-    never skips bounds, reference checks or either logical/storage checksum.
+    Normal callers retain independent mutable occurrences. Candidate worker
+    reads may share immutable nested values after the same validation.
     """
     if expected_kind not in _KINDS:
         raise ValueError("invalid_inventory_kind")
@@ -367,15 +411,17 @@ def decode_inventory_payload(payload: Any, expected_kind: str, *, copy_reference
         or hashlib.sha256(raw).hexdigest() != storage_checksum
     ):
         raise InventoryStorageError("invalid_inventory_storage_length_or_checksum")
+    del packed, inflater
     try:
-        logical = json.loads(raw)
+        # Release the inflated bytes before the decoder allocates the object tree.
+        document = raw.decode(json.detect_encoding(raw), errors="surrogatepass")
+        del raw
+        logical = json.loads(document)
+        del document
     except (ValueError, UnicodeError):
         raise InventoryStorageError("invalid_inventory_storage_json") from None
     if not isinstance(logical, dict) or _MARKER in logical:
         raise InventoryStorageError("invalid_inventory_storage_logical_payload")
-    # The parsed tree owns its strings; decompressed bytes and inflater buffers
-    # are no longer needed while references and their checksum are expanded.
-    del raw, packed, inflater
     if pool_references:
         return _restore_pools(logical, size, checksum, copy_references=copy_references)
     return _expand_inventory(logical, expected_kind, size, checksum, storage_size,

@@ -34,7 +34,7 @@ from ..discovery.inventory import (
     refresh_candidate_inventory_coverage,
     store_candidate_inventory,
 )
-from ..discovery.source_registry import verify_materialized_supply
+from ..discovery.source_registry import catalog_source_batch, verify_materialized_supply
 from ..discovery.home_collections import has_home_playback_proof, home_theme_shortages
 from ..discovery.home_hypotheses import enabled as hypotheses_enabled
 from ..discovery.rotation_library import prepare_rotation_library
@@ -627,7 +627,8 @@ class CandidateSupplyService:
         # and coverage checks below still run, including revoked proofs.
         seen: set[str] = set(recent_ids) | {current.generation_id} if scan_completed else set()
         consolidated = current if scan_completed else None
-        freshness_source = current if scan_completed else None
+        # Keep the newest fragment's clocks without retaining its decoded pools.
+        freshness = (current.generated_at, current.expires_at) if scan_completed else (0.0, 0.0)
         pending_current = None if scan_completed else current
         album_facts: dict[str, dict[str, Any]] = {}
 
@@ -644,7 +645,7 @@ class CandidateSupplyService:
         retain_album_facts(current)
 
         def merge_fragment(fragment):
-            nonlocal consolidated, freshness_source
+            nonlocal consolidated, freshness
             if fragment is None or not fragment.generation_id or fragment.generation_id in seen:
                 return
             seen.add(fragment.generation_id)
@@ -652,13 +653,16 @@ class CandidateSupplyService:
             retain_album_facts(fragment)
             if consolidated is None:
                 consolidated = fragment
-                freshness_source = fragment
+                freshness = (fragment.generated_at, fragment.expires_at)
             else:
                 consolidated = merge_candidate_inventories(consolidated, fragment)
 
-        records = () if scan_completed else self._repositories.candidates.iter_recent(taste.user_scope_id, limit=12)
+        records = () if scan_completed else self._repositories.candidates.iter_recent(
+            taste.user_scope_id, limit=12, copy_references=False,
+        )
         for record in records:
             inventory = candidate_inventory_from_payload(dict(record.payload or {}))
+            del record
             if inventory is None:
                 continue
             if pending_current is not None and (
@@ -667,6 +671,8 @@ class CandidateSupplyService:
                 merge_fragment(pending_current)
                 pending_current = None
             merge_fragment(inventory)
+            # Drop the decoded fragment before the iterator inflates the next one.
+            del inventory
         merge_fragment(pending_current)
         if consolidated is None:
             return None, False
@@ -714,6 +720,7 @@ class CandidateSupplyService:
             return current, False
         now = time.time()
         migration_id = str(uuid.uuid4())
+        generated_at, expires_at = freshness
         migrated = replace(
             consolidated,
             profile_fingerprint=stable_profile,
@@ -722,11 +729,11 @@ class CandidateSupplyService:
             # Consolidation changes ownership, not freshness. Retain the
             # newest source generation's verification clock so an expired
             # profile fragment still enters the real revalidation path.
-            generated_at=float(freshness_source.generated_at or now),
+            generated_at=float(generated_at or now),
             expires_at=float(
-                freshness_source.expires_at
+                expires_at
                 or (
-                    float(freshness_source.generated_at or now)
+                    float(generated_at or now)
                     + CANDIDATE_SNAPSHOT_TTL_SECONDS
                 )
             ),
@@ -767,6 +774,7 @@ class CandidateSupplyService:
         return rebuild_album_views(replace(inventory,pools={**inventory.pools,'album':candidates},
             acquisition_ledger={**inventory.acquisition_ledger,'album_verification_backlog':backlog}))
 
+    @catalog_source_batch()
     def refresh(
         self,
         taste: Any,
@@ -988,6 +996,7 @@ class CandidateSupplyService:
             if known_verified is not None:
                 combined = dict(verified.diagnostics or {})
                 earlier = known_verified.diagnostics or {}
+                combined['new_catalog_matches'] = sum(int(m.get('new_catalog_matches') or 0) for m in (combined, earlier))
                 combined['source_verification_verified'] = sum(int(metrics.get('source_verification_verified') or 0)
                                                                for metrics in (combined, earlier))
                 combined['source_verification_deferred'] = bool(combined.get('source_verification_deferred')
@@ -1000,7 +1009,7 @@ class CandidateSupplyService:
             verification_deferred = bool(
                 (verified.diagnostics or {}).get("source_verification_deferred")
             )
-            proof_progress = int((verified.diagnostics or {}).get('source_verification_verified') or 0) > 0
+            proof_progress = any((verified.diagnostics or {}).get(k) for k in ('source_verification_verified', 'new_catalog_matches'))
             candidate = build_candidate_inventory(
                 self._server,
                 taste,
@@ -1222,7 +1231,7 @@ class CandidateSupplyService:
         snapshot_id = str(inventory.generation_id or "").strip()
         if not snapshot_id:
             raise ValueError("candidate inventory generation_id is required")
-        existing = self._repositories.candidates.get(snapshot_id)
+        existing = self._repositories.candidates.get(snapshot_id, copy_references=False)
         if existing is not None:
             existing_inventory = candidate_inventory_from_payload(
                 dict(existing.payload or {})

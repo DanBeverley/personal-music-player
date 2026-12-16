@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import time
 import unicodedata
 from difflib import SequenceMatcher
@@ -18,7 +19,12 @@ from ..domain.catalog import (
     normalize_track_title,
     normalized_popularity,
 )
-from ..recommend.store_runtime import open_recommendation_store_connection
+from ..recommend.store_runtime import (
+    open_recommendation_store_connection,
+    open_recommendation_store_connection_without_init,
+    pack_catalog_payload,
+)
+from ..recommend.turso_store import set_catalog_deadline
 from .canonical import canonical_track_fields, source_quality_score
 from .musicbrainz import (
     search_musicbrainz_album_items,
@@ -49,32 +55,6 @@ def _json_loads(value: Any) -> Dict[str, Any]:
     except Exception:
         return {}
     return dict(parsed) if isinstance(parsed, dict) else {}
-
-
-def link_provider_title_aliases(items: List[Dict[str, Any]]) -> None:
-    """Link bilingual provider titles only through exact native title + artist ID.
-
-    Alternate titles come from provider text, never the submitted query. An
-    artist name, duration or album match alone cannot bridge two recordings.
-    """
-    groups = {}
-    for item in items:
-        segments = [part.strip() for part in re.split(r"\s+(?:-|–|—|\||/)\s+", _text(item.get("title"))) if part.strip()]
-        if len(segments) < 2:
-            continue
-        artists = set(item.get("artist_ids") or []) | {item.get("artist_id")}
-        for segment in segments[:4]:
-            native = search_folded_key(segment)
-            if len(native) < 6 or sum(c.isalpha() and not c.isascii() for c in native) < 2:
-                continue
-            for artist in artists - {None, ""}:
-                groups.setdefault((artist, native), []).append((item, segments[:4]))
-    for matches in groups.values():
-        if len(matches) < 2:
-            continue
-        aliases = list(dict.fromkeys(title for _, parts in matches for title in parts))[:16]
-        for item, _ in matches:
-            item["title_aliases"] = list(dict.fromkeys([*search_title_aliases(item), *aliases]))[:32]
 
 
 def search_title_aliases(item: Dict[str, Any]) -> List[str]:
@@ -975,7 +955,7 @@ def load_catalog_artist_records(
         return {}
     # Reject legacy query/backfill aliases during reading. A metadata read
     # must never wait for a SQLite writer just to delete unrelated aliases.
-    placeholders = ",".join("?" for _ in artist_keys)
+    requested = ",".join("(?)" for _ in artist_keys)
     try:
         connection = open_recommendation_store_connection(server)
     except Exception:
@@ -983,25 +963,27 @@ def load_catalog_artist_records(
     try:
         rows = connection.execute(
             f"""
+            WITH requested(key) AS (VALUES {requested}), matched_aliases AS MATERIALIZED (
+                SELECT a.entity_key, a.alias_key, a.source, a.confidence
+                FROM requested r CROSS JOIN catalog_entity_aliases a
+                  ON a.alias_key = r.key AND a.entity_type = 'artist'
+            ), matches AS (
+                SELECT entity_key, alias_key, source, confidence FROM matched_aliases
+                UNION ALL
+                SELECT r.key, r.key, '', 0 FROM requested r
+                WHERE NOT EXISTS (SELECT 1 FROM matched_aliases a WHERE a.entity_key = r.key)
+            )
             SELECT e.entity_key, e.confidence, e.learned_popularity,
                    e.popularity, e.payload_json, e.updated_at,
-                   coalesce(a.alias_key, e.entity_key) AS matched_key,
+                   a.alias_key AS matched_key,
                    coalesce(a.source, '') AS alias_source,
                    coalesce(a.confidence, 0) AS alias_confidence
-            FROM catalog_entities e
-            LEFT JOIN catalog_entity_aliases a
-              ON a.entity_type = e.entity_type
-             AND a.entity_key = e.entity_key
-             AND a.alias_key IN ({placeholders})
-            WHERE e.entity_type = 'artist'
-              AND (
-                e.entity_key IN ({placeholders})
-                OR a.alias_key IS NOT NULL
-              )
+            FROM matches a CROSS JOIN catalog_entities e
+              ON e.entity_key = a.entity_key AND e.entity_type = 'artist'
             ORDER BY e.confidence DESC, e.learned_popularity DESC,
-                     e.popularity DESC, e.updated_at DESC
+                     e.popularity DESC, e.updated_at DESC, e.entity_key, a.alias_key
             """,
-            [*artist_keys, *artist_keys],
+            artist_keys,
         ).fetchall()
     except Exception:
         return {}
@@ -1139,6 +1121,52 @@ def query_mentions_artist(query: str, artist: str) -> bool:
     return exact or typo
 
 
+def _intrinsic_catalog_prefix_matches(connection, query_key, entity_type, limit):
+    """Read enough display metadata for typeahead without hydrating track bodies."""
+    matches = []
+    try:
+        for row in connection.execute(
+            """
+            SELECT a.entity_type, e.display_title, e.display_artist, e.display_album
+            FROM (
+                SELECT entity_type, entity_key FROM catalog_entity_aliases
+                WHERE alias_key >= ? AND alias_key < ?
+                  AND (? = '' OR entity_type = ?)
+                ORDER BY alias_key, score DESC, confidence DESC, updated_at DESC
+                LIMIT ?
+            ) a
+            JOIN catalog_entities e
+              ON e.entity_type = a.entity_type AND e.entity_key = a.entity_key
+            """,
+            [query_key, query_key + chr(0x10ffff), entity_type, entity_type,
+             max(8, min(16, limit))],
+        ):
+            kind, title, artist, album = row
+            if kind == "artist":
+                name = artist or title
+                payload = {"name": name}
+                keys = (search_query_key(name),)
+            elif kind == "album":
+                name = title or album
+                payload = {"title": name}
+                keys = (search_query_key(name),)
+            else:
+                payload = {"title": title, "artist": artist}
+                keys = tuple(map(search_query_key, (title, artist, f"{title} {artist}")))
+            if not any(key.startswith(query_key) for key in keys):
+                continue
+            matches.append({
+                "entity_type": kind,
+                "payload": payload,
+                "confidence": 1.0 if query_key in keys else 0.85,
+                "source": "catalog_entity_prefix",
+            })
+    except sqlite3.Error:
+        # A stalled read can interrupt the cursor after it has yielded a match.
+        pass
+    return matches[:max(1, limit)]
+
+
 def load_fuzzy_catalog_entity_memories(
     server: Any,
     *,
@@ -1146,6 +1174,7 @@ def load_fuzzy_catalog_entity_memories(
     entity_type: str = "",
     limit: int = 12,
     scan_limit: int = 1200,
+    deadline: float | None = None,
 ) -> List[Dict[str, Any]]:
     """Return the best typo/partial/alias matches from the existing catalog."""
     query_key = search_query_key(query)
@@ -1153,7 +1182,10 @@ def load_fuzzy_catalog_entity_memories(
     if not query_key:
         return []
     try:
-        connection = open_recommendation_store_connection(server)
+        connection = (
+            open_recommendation_store_connection(server) if deadline is None
+            else open_recommendation_store_connection_without_init(server)
+        )
     except Exception:
         return []
     # Keep short names on token boundaries.  A substring lookup for ``dio``
@@ -1204,33 +1236,68 @@ def load_fuzzy_catalog_entity_memories(
         max(int(limit or 0), 1) * 8,
         64,
     )
+    rows = []
+    verified_prefix = []
+    select_sql = """
+        SELECT a.alias_key, a.entity_type, a.entity_key, a.score,
+               a.confidence, a.source, e.display_title,
+               e.display_artist, e.display_album, e.learned_popularity,
+               e.popularity, e.payload_json, e.updated_at
+        FROM catalog_entity_aliases a
+        JOIN catalog_entities e
+          ON e.entity_type = a.entity_type AND e.entity_key = a.entity_key
+    """
     try:
-        rows = []
         trust_cache = {}
-        for requested_type in requested_types:
-            # The existing alias-key index can serve exact/prefix input without
-            # scanning every alias or decoding hundreds of payloads per key.
-            select_sql = """
+        if deadline is not None:
+            # Typeahead can still use history and provider suggestions when the
+            # catalog misses its budget. Avoid waiting behind schema migration.
+            set_catalog_deadline(connection, deadline)
+            intrinsic = _intrinsic_catalog_prefix_matches(connection, query_key, normalized_type, limit)
+            if intrinsic:
+                return intrinsic
+            if time.perf_counter() >= deadline:
+                return []
+            # Bound the alias index walk before joining full catalog rows.
+            # Read every entity type before starting any single type's FTS scan.
+            for row in connection.execute(
+                """
                 SELECT a.alias_key, a.entity_type, a.entity_key, a.score,
-                       a.confidence, a.source, e.display_title,
-                       e.display_artist, e.display_album, e.learned_popularity,
-                       e.popularity, e.payload_json, e.updated_at
-                FROM catalog_entity_aliases a
+                       a.confidence, a.source, e.display_title, e.display_artist,
+                       e.display_album, e.learned_popularity, e.popularity,
+                       e.payload_json, e.updated_at
+                FROM (
+                    SELECT alias_key, entity_type, entity_key, score, confidence, source
+                    FROM catalog_entity_aliases
+                    WHERE alias_key >= ? AND alias_key < ?
+                      AND (? = '' OR entity_type = ?)
+                    ORDER BY alias_key, score DESC, confidence DESC, updated_at DESC
+                    LIMIT ?
+                ) a
                 JOIN catalog_entities e
                   ON e.entity_type = a.entity_type AND e.entity_key = a.entity_key
-            """
-            prefix_rows = connection.execute(
-                select_sql + """
-                WHERE a.alias_key >= ? AND a.alias_key < ? AND a.entity_type = ?
-                ORDER BY CASE WHEN a.alias_key = ? THEN 1 ELSE 0 END DESC,
-                         a.score DESC, a.confidence DESC, e.learned_popularity DESC
-                LIMIT ?
                 """,
-                [query_key, query_key + chr(0x10ffff), requested_type, query_key,
-                 min(per_type_budget, max(limit * 4, 32))],
-            ).fetchall()
-            trusted_prefix = [row for row in prefix_rows
-                              if _trusted_catalog_alias(connection, row, row['alias_key'], trust_cache)]
+                [query_key, query_key + chr(0x10ffff), normalized_type, normalized_type,
+                 max(16, min(48, limit * 3))],
+            ).fetchall():
+                if _trusted_catalog_alias(connection, row, row["alias_key"], trust_cache):
+                    verified_prefix.append(row)
+        for requested_type in requested_types:
+            if deadline is not None:
+                trusted_prefix = [row for row in verified_prefix if row["entity_type"] == requested_type]
+            else:
+                prefix_rows = connection.execute(
+                    select_sql + """
+                    WHERE a.alias_key >= ? AND a.alias_key < ? AND a.entity_type = ?
+                    ORDER BY CASE WHEN a.alias_key = ? THEN 1 ELSE 0 END DESC,
+                             a.score DESC, a.confidence DESC, e.learned_popularity DESC
+                    LIMIT ?
+                    """,
+                    [query_key, query_key + chr(0x10ffff), requested_type, query_key,
+                     min(per_type_budget, max(limit * 4, 32))],
+                ).fetchall()
+                trusted_prefix = [row for row in prefix_rows
+                                  if _trusted_catalog_alias(connection, row, row["alias_key"], trust_cache)]
             # Missing domains/typos retain the existing broad similarity path.
             # Never let an unrelated prefix suppress a stronger fuzzy match.
             exact_prefix = any(row['alias_key'] == query_key for row in trusted_prefix)
@@ -1286,13 +1353,24 @@ def load_fuzzy_catalog_entity_memories(
                 ).fetchall()
             rows.extend(trusted_prefix)
             rows.extend(row for row in type_rows if _trusted_catalog_alias(connection, row, row["alias_key"], trust_cache))
+    except sqlite3.Error:
+        if deadline is None:
+            return []
+        rows = verified_prefix
     except Exception:
         return []
     finally:
         connection.close()
 
+    if deadline is not None and time.perf_counter() >= deadline:
+        # Finish only the small set of verified prefix hits already read. A
+        # slow fuzzy expansion should not erase them from typeahead.
+        rows = verified_prefix[:max(limit, 1)]
+        deadline = None
     best_by_entity: Dict[tuple[str, str], Dict[str, Any]] = {}
     for row in rows:
+        if deadline is not None and time.perf_counter() >= deadline:
+            break
         alias_key = _text(row["alias_key"])
         payload = _json_loads(row["payload_json"])
         similarity = max(search_text_similarity(query_key, alias_key),
@@ -2479,7 +2557,7 @@ def remember_catalog_entity(
                 safe_confidence,
                 max(normalized_popularity(stored_item), duplicate_popularity),
                 popularity_delta,
-                _json_dumps(stored_item),
+                pack_catalog_payload(_json_dumps(stored_item)),
                 now,
             ],
         )
@@ -2559,7 +2637,7 @@ def remember_catalog_entity(
                     _text(identity.get("source_key")),
                     _text(identity.get("authority")),
                     float(identity.get("confidence") or 0.0),
-                    _json_dumps(identity),
+                    pack_catalog_payload(_json_dumps(identity)),
                     now,
                 ],
             )

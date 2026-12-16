@@ -21,6 +21,7 @@ from .structured_providers import (
     CanonicalRecording,
     LastFmClient,
     ListenBrainzClient,
+    _artist,
 )
 
 
@@ -855,21 +856,6 @@ def canonicalize_materialized_pools(
         "canonical_supply_duplicates_removed": max(raw_count - len(global_identities), 0),
         "canonical_supply_identity_upgrades": identity_upgrades,
     }
-
-
-def _artist(item: Dict[str, Any]) -> str:
-    value = item.get("artist") or item.get("channel") or item.get("author")
-    if isinstance(value, dict):
-        value = value.get("name") or value.get("title")
-    if not value:
-        for entry in item.get("artists") or []:
-            if isinstance(entry, dict):
-                value = entry.get("name") or entry.get("title")
-            elif entry:
-                value = entry
-            if value:
-                break
-    return _text(value)
 
 
 def _unique(values: Iterable[str], *, limit: int) -> List[str]:
@@ -2019,7 +2005,7 @@ def _store_job(
     request: EnrichmentRequest,
     payload: Dict[str, Any],
 ) -> None:
-    from ..recommend.store_runtime import open_recommendation_store_connection
+    from ..recommend.store_runtime import open_recommendation_store_connection, pack_feature_payload
 
     now = time.time()
     value = {
@@ -2057,12 +2043,13 @@ def _store_job(
                 model_id = excluded.model_id,
                 payload_json = excluded.payload_json,
                 updated_at = excluded.updated_at
+            WHERE recommendation_feature_store.updated_at <= excluded.updated_at
             """,
             [
                 ACQUISITION_JOB_NAMESPACE,
                 _job_key(user_scope_id, request),
                 ACQUISITION_JOB_MODEL,
-                json.dumps(value, ensure_ascii=False),
+                pack_feature_payload(json.dumps(value, ensure_ascii=False, separators=(",", ":"))),
                 now,
             ],
         )

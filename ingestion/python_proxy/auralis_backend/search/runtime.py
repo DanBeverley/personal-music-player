@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .cache_runtime import (
+    SUGGESTION_CACHE_GRACE_SECONDS,
     lookup_search_result,
     store_search_result,
     lookup_persistent_suggestion_base,
@@ -21,6 +22,7 @@ from .upstream_runtime import (
 )
 
 _SUGGEST_UPSTREAM_TIMEOUT_SECONDS = 0.55
+_SUGGEST_CATALOG_TIMEOUT_SECONDS = 0.45
 
 def _resolve_server(server: Any | None = None) -> SearchServerAdapter:
     return adapt_search_server(server)
@@ -32,20 +34,6 @@ def trim_text(value: Optional[str]) -> str:
 
 def unique_strings(values, limit: Optional[int] = None) -> List[str]:
     return _resolve_server().unique_strings(values, limit)
-
-
-def _search_executor(server: Any):
-    executor = getattr(server, "search_executor", None)
-    return executor if executor is not None else server.recommendation_executor
-
-
-def _search_upstream_executor(server: Any):
-    executor = getattr(server, "search_upstream_executor", None)
-    return executor if executor is not None else _search_executor(server)
-
-
-
-
 
 
 def _search_cache_key(query: str, limit: int, *, server: Any | None = None) -> str:
@@ -500,15 +488,20 @@ def semantic_search_suggestion_items(
         return output[:limit]
     persistent_cache_ms = 0
     persistent_cache_hit = False
+    persistent = None
     if cached is None:
         persistent_cache_started_at = time.perf_counter()
-        cached = lookup_persistent_suggestion_base(server, cache_key)
+        persistent = lookup_persistent_suggestion_base(server, cache_key)
         persistent_cache_ms = int(
             (time.perf_counter() - persistent_cache_started_at) * 1000
         )
-        if cached is not None:
-            store_search_result("suggestions", cache_key, cached)
-            persistent_cache_hit = True
+        if persistent is not None:
+            saved_items, fresh_until = persistent
+            remaining = int(fresh_until - time.time())
+            if remaining > 0:
+                cached = saved_items
+                store_search_result("suggestions", cache_key, cached, ttl_seconds=remaining)
+                persistent_cache_hit = True
 
     normalized_query = server.normalize_text(query)
     candidates = {}
@@ -520,7 +513,11 @@ def semantic_search_suggestion_items(
     ) -> None:
         text = _usable_suggestion_text(raw_text)
         normalized = server.normalize_text(text)
-        if not text or not normalized or normalized == normalized_query:
+        if not text or not normalized:
+            return
+        # A verified artist or album can match everything the user typed.
+        # Repeating an unsupported provider or history query adds no result.
+        if normalized == normalized_query and suggestion_type == "query":
             return
         current = candidates.get(normalized)
         if current is None or float(source_score) > float(current.get("source_score") or 0.0):
@@ -561,6 +558,7 @@ def semantic_search_suggestion_items(
         query=query,
         limit=max(limit * 2, 8),
         scan_limit=600,
+        deadline=catalog_started_at + _SUGGEST_CATALOG_TIMEOUT_SECONDS,
     )):
         payload = dict(memory.get("payload") or {})
         entity_type = str(memory.get("entity_type") or "")
@@ -694,9 +692,19 @@ def semantic_search_suggestion_items(
     # intentionally overlaid above and never cached for another account.
     canonical_base = [item for item in results[:limit]
                       if item.get("source_name") != "recent_query_history"]
+    stale_cache_hit = False
     if cached is None and canonical_base:
         store_search_result("suggestions", cache_key, canonical_base)
         schedule_suggestion_base_write(server, cache_key, canonical_base)
+    elif not canonical_base and persistent is not None:
+        saved_items, fresh_until = persistent
+        remaining = int(fresh_until + SUGGESTION_CACHE_GRACE_SECONDS - time.time())
+        if remaining > 0:
+            canonical_base = saved_items
+            stale_cache_hit = True
+            # Keep the last good results through a transient failure while
+            # allowing another refresh attempt shortly afterward.
+            store_search_result("suggestions", cache_key, canonical_base, ttl_seconds=min(5, remaining))
     output = []
     seen_output = set()
     for item in direct_play_items:
@@ -725,6 +733,7 @@ def semantic_search_suggestion_items(
         "source_counts": source_counts,
         "memory_cache_hit": memory_cache_hit,
         "persistent_cache_hit": persistent_cache_hit,
+        "stale_cache_hit": stale_cache_hit,
     }
     if diagnostics_out is not None:
         diagnostics_out.update(diagnostics)

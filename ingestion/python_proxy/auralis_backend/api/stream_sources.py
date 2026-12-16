@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import hmac
 import os
+import secrets
 import shutil
 import time
 import urllib.parse
 import re
 import uuid
+from collections import deque
 from threading import (BoundedSemaphore, Lock, Thread, Event)
 from concurrent.futures import (Future)
 from typing import (Any)
@@ -19,6 +22,8 @@ import yt_dlp.plugins
 from yt_dlp.cookies import YoutubeDLCookieJar
 
 from .stream_cache import (opus_playback_enabled)
+from .acquisition_budget import allow_background_lookup, shared_admission
+from .music_health import for_server, generation_for
 
 
 from .stream_buffers import _keep_initial_read, store_stream_chunk, stream_representation_key
@@ -28,9 +33,19 @@ _direct_extraction_slots = BoundedSemaphore(2)
 BACKGROUND_EXTRACTION_CAPACITY = 1
 _direct_background_slots = BoundedSemaphore(BACKGROUND_EXTRACTION_CAPACITY)
 _background_acquisition = ContextVar('background_acquisition', default=False)
+_discovery_lookup = ContextVar('discovery_lookup', default=False)
+_DISCOVERY_STARTS_PER_MINUTE = 6
+_BOT_RETRY_SECONDS = 30
 _explicit_source_retry = ContextVar('explicit_source_retry', default=False)
+_renewing_video = ContextVar('renewing_video', default=None)
+_verified_foreground_start = ContextVar('verified_foreground_start', default=False)
 _direct_client_override = ContextVar('direct_client_override', default=None)
+_music_session_retry = ContextVar('music_session_retry', default=False)
+_music_reset_lock = Lock()
+_music_reset_attempts: dict[str, float] = {}
+_MUSIC_RESET_COOLDOWN_SECONDS = 60
 playback_trace_context = ContextVar('playback_trace_context', default=None)
+_MEDIA_TRACE_KEY = secrets.token_bytes(32)
 _startup_tools_lock = Lock()
 _startup_tools_thread = None
 _startup_tools_stop = Event()
@@ -265,12 +280,53 @@ class CachedStreamFailure(RuntimeError):
 
 
 @contextmanager
+def discovery_lookup():
+    token = _discovery_lookup.set(True)
+    try:
+        yield
+    finally:
+        _discovery_lookup.reset(token)
+
+
+def _admit_discovery_start(server):
+    """Bound fresh catalog lookups across batches in this process, without sleeping."""
+    with server.stream_failure_lock:
+        now = time.monotonic()
+        starts = getattr(server, '_discovery_starts', None)
+        if starts is None:
+            starts = server._discovery_starts = deque()
+        while starts and starts[0] <= now - 60:
+            starts.popleft()
+        if len(starts) >= _DISCOVERY_STARTS_PER_MINUTE:
+            return False
+        starts.append(now)
+        return True
+
+
+def _bot_challenge(payload):
+    facts = payload.get('diagnostics') or {}
+    return (payload.get('code') == 'source_blocked'
+            and facts.get('provider_reason') == 'bot_verification'
+            and not facts.get('http_status')
+            and facts.get('extractor_flags') == ['sign_in_required'])
+
+
+@contextmanager
 def explicit_source_retry(enabled: bool):
     token = _explicit_source_retry.set(enabled)
     try:
         yield
     finally:
         _explicit_source_retry.reset(token)
+
+
+@contextmanager
+def verified_foreground_start(enabled: bool):
+    token = _verified_foreground_start.set(enabled)
+    try:
+        yield
+    finally:
+        _verified_foreground_start.reset(token)
 
 
 def _stream_failure_payload(exc: Exception):
@@ -280,8 +336,22 @@ def _stream_failure_payload(exc: Exception):
     return {
         **classified,
         'diagnostics': stream_failure_diagnostics(exc),
+        'background': _background_acquisition.get(),
         "created_at": time.time(),
     }
+
+
+def can_retry_background_failure(code, diagnostics):
+    """Only transient failures are safe to reconsider when a listener presses Play."""
+    if diagnostics.get('http_status') == 429 or diagnostics.get('provider_reason') == 'private_video':
+        return False
+    if (code == 'source_blocked' and diagnostics.get('stage') == 'extraction'
+            and not diagnostics.get('http_status')
+            and diagnostics.get('extractor_flags') == ['sign_in_required']):
+        return True
+    return (code in {'preparation_busy', 'preparation_timeout', 'stream_failed'}
+            or (code == 'source_blocked' and diagnostics.get('stage') == 'media_preflight'
+                and diagnostics.get('http_status') in {401, 403}))
 
 
 def _get_stream_failure(server: Any, video_id: str, *, retry: bool = False):
@@ -291,11 +361,19 @@ def _get_stream_failure(server: Any, video_id: str, *, retry: bool = False):
         cached = server.stream_failure_cache.get(video_id)
         if cached and cached.get('code') not in {'video_unavailable', 'format_unavailable'}:
             cooldown = min(cooldown, 60)
+        # A challenge is transient. Allow a normal Play after the same delay
+        # as an explicit retry. Repeated taps must not extend this window.
+        if cached and _bot_challenge(cached) and not _background_acquisition.get():
+            cooldown = min(cooldown, _BOT_RETRY_SECONDS)
         if cached and (now - float(cached.get("created_at") or 0.0)) < cooldown:
-            # Only an explicit foreground Retry can bypass a temporary failure.
-            # Keep the reservation through another failure; repeated taps and
-            # speculative work cannot create an extraction retry loop.
-            if (retry and cached.get('code') not in {'video_unavailable', 'format_unavailable'}
+            if (cached.get('background') and not _background_acquisition.get()
+                    and can_retry_background_failure(cached['code'], cached.get('diagnostics') or {})):
+                # The caller already owns the per-recording acquisition lock.
+                # A failed foreground attempt replaces this with its own cooldown.
+                server.stream_failure_cache.pop(video_id)
+                return None
+            if (retry and not _bot_challenge(cached)
+                    and cached.get('code') not in {'video_unavailable', 'format_unavailable'}
                     and now >= float(cached.get('retry_after') or 0)):
                 cached['retry_after'] = now + 30
                 return None
@@ -307,7 +385,9 @@ def _get_stream_failure(server: Any, video_id: str, *, retry: bool = False):
 
 def _store_stream_failure(server: Any, video_id: str, exc: Exception) -> dict:
     payload = _stream_failure_payload(exc)
-    if isinstance(exc, CachedStreamFailure):
+    if (isinstance(exc, CachedStreamFailure)
+            or getattr(exc, '_neatie_music_integrity_denied', False)
+            or getattr(exc, '_neatie_music_deferred', False)):
         return payload
     if payload['code'] == 'preparation_busy':
         return payload  # Capacity pressure is not a bad source or a cooldown.
@@ -357,10 +437,13 @@ class _QuietYtDlpLogger:
 
 
 def _ytdlp_opts(server: Any) -> dict:
-    client = (_direct_client_override.get()
-              or os.environ.get('NEATIE_DIRECT_CLIENT', 'web_music')).lower()
-    if client not in {'web_music', 'web_creator'}:
-        client = 'web_music'
+    client = _direct_client_override.get()
+    if os.environ.get('NEATIE_STANDARD_ONLY') == '1':
+        client = 'default'
+    if client is None:
+        configured = os.environ.get('NEATIE_DIRECT_CLIENT', 'default').lower()
+        client = configured if configured in {'default', 'web_music', 'web_creator'} else 'default'
+    provider_url = str(getattr(server, "AURALIS_YTDLP_PO_PROVIDER_URL", "") or "").strip().rstrip("/")
     opts = {
         "format": ("bestaudio[ext=webm][acodec=opus][protocol=https]/" if opus_playback_enabled() else "")
                   + "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]",
@@ -378,6 +461,18 @@ def _ytdlp_opts(server: Any) -> dict:
             "player_skip": ["configs", "initial_data"],
         }},
     }
+    if client == 'default':
+        # Let yt-dlp choose its standard clients and bootstrap. The Music
+        # shortcuts can omit information the general YouTube route needs.
+        opts["neatie_fast_acquisition"] = False
+        youtube = opts["extractor_args"]["youtube"]
+        youtube.pop("player_js_variant")
+        youtube.pop("player_skip")
+    elif client == 'web_music' and _music_session_retry.get():
+        # Recover with the full recording challenge and a fresh extractor.
+        opts["neatie_fast_acquisition"] = False
+        opts["cachedir"] = False
+        opts["extractor_args"]["youtube"].pop("player_skip")
     js_runtime = str(
         getattr(server, "AURALIS_YTDLP_JS_RUNTIME", "node") or "node"
     ).strip().lower()
@@ -392,9 +487,6 @@ def _ytdlp_opts(server: Any) -> dict:
     cookies_path = str(getattr(server, "AURALIS_YTDLP_COOKIES_PATH", "") or "").strip()
     if cookies_path:
         opts["cookiefile"] = cookies_path
-    provider_url = str(
-        getattr(server, "AURALIS_YTDLP_PO_PROVIDER_URL", "") or ""
-    ).strip().rstrip("/")
     if provider_url:
         extractor_args = opts.setdefault("extractor_args", {})
         extractor_args["youtubepot-bgutilhttp"] = {
@@ -408,12 +500,29 @@ def _mark_failure_stage(exc: Exception, stage: str) -> None:
         exc._auralis_failure_stage = stage
 
 
+def _is_private_video_error(exc: Exception) -> bool:
+    return re.search(r"\b(?:private video(?:[.!?]|$)|this video is private\b)",
+                     str(exc).strip(), re.IGNORECASE) is not None
+
+
 def stream_failure_diagnostics(exc: Exception) -> dict:
     """Retain operational facts without URLs, provider messages or cookies."""
     stage = getattr(exc, "_auralis_failure_stage", "source_resolution")
     if stage not in {"cookie_load", "extraction", "media_preflight", "source_resolution"}:
         stage = "source_resolution"
     diagnostics = {"stage": stage, "exception_type": type(exc).__name__}
+    if _is_private_video_error(exc):
+        diagnostics['provider_reason'] = 'private_video'
+    elif stage == 'extraction':
+        # Keep the provider's reason distinct from the generic login flag.
+        # Never include the underlying message, URLs or account information.
+        reason = str(exc).casefold().replace('’', "'")
+        if 'not a bot' in reason:
+            diagnostics['provider_reason'] = 'bot_verification'
+        elif 'confirm your age' in reason or 'age-restricted' in reason:
+            diagnostics['provider_reason'] = 'age_verification'
+        elif 'login required' in reason or 'sign in to confirm' in reason:
+            diagnostics['provider_reason'] = 'login_required'
     errno = getattr(exc, "errno", None)
     if isinstance(errno, int):
         diagnostics["errno"] = errno
@@ -431,13 +540,21 @@ def record_resolution_metrics(trace, info, *, timings=True, extraction=True):
     if trace is None:
         return
     for field, key in [('acquisitionPath', 'acquisition_path'), ('directClient', 'direct_client'),
-                       ('audioCodec', 'audio_codec'), ('formatId', 'format_id')]:
+                       ('audioCodec', 'audio_codec'), ('formatId', 'format_id'),
+                       ('mediaClientLabel', 'media_client_label')]:
         value = info.get(key)
         if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', value):
             trace[field] = value
+    for field, key in [('mediaTokenPresent', 'media_token_present'),
+                       ('mediaRangeSigned', 'media_range_signed')]:
+        if isinstance(info.get(key), bool):
+            trace[field] = info[key]
     if not timings:
         return  # Do not repeat historical extraction as work on a warm request.
     if extraction:
+        expiry = info.get('provider_url_expiry')
+        if isinstance(expiry, int):
+            trace['providerLeaseSeconds'] = round(expiry - time.time())
         for field, key in [('extractorReused', 'extractor_reused'), ('bootstrapReused', 'session_bootstrap_reused')]:
             if isinstance(info.get(key), bool):
                 trace[field] = info[key]
@@ -454,7 +571,7 @@ def record_resolution_metrics(trace, info, *, timings=True, extraction=True):
         ('extraction_request_counts', [('tokenRequests', 'token'), ('playerRequests', 'player'), ('watchRequests', 'watch')]),
         ('validation_timings_ms', [('mediaHeadersMs', 'headers'), ('mediaFirstChunkMs', 'first_chunk'),
             ('mediaPrefixMs', 'prefix'), ('mediaPrefixBytes', 'bytes'), ('mediaStatus', 'status'),
-            ('mediaTotalBytes', 'total_bytes')]),
+            ('mediaTotalBytes', 'total_bytes'), ('mediaRangeEndByte', 'range_end')]),
     ]:
         if not extraction and key.startswith('extraction_'):
             continue
@@ -464,6 +581,70 @@ def record_resolution_metrics(trace, info, *, timings=True, extraction=True):
                 trace[field] = value
     if isinstance(info.get('startup_read_retained'), bool):
         trace['startupReadRetained'] = info['startup_read_retained']
+
+
+def _retain_media_observation(trace, row):
+    rows = trace.setdefault('providerMedia', [])
+    if len(rows) >= 8:
+        replace = next((index for index, prior in enumerate(rows)
+                        if prior['status'] not in {401, 403}), None)
+        rows.pop(replace if replace is not None else 0)
+    rows.append(row)
+
+
+def _media_lease_details(query):
+    media_client = query.get('c', [''])[0]
+    expiry = query.get('expire', [''])[0]
+    return (
+        media_client if re.fullmatch(r'[A-Z0-9_]{1,24}', media_client) else '',
+        int(expiry) if re.fullmatch(r'[0-9]{9,11}', expiry) else None,
+    )
+
+
+def record_media_response(info, response, *, phase, requested_range='', prefix_bytes=0):
+    """Keep comparable delivery facts without storing signed material or reading the error body."""
+    trace = playback_trace_context.get()
+    if trace is None:
+        return
+    status = response.status_code
+    if status not in {200, 206, 401, 403}:
+        return
+    url = str(info.get('url') or '')
+    row = {'phase': phase, 'status': status,
+           'leaseFingerprint': hmac.digest(_MEDIA_TRACE_KEY, url.encode(), 'sha256').hex()[:24],
+           'apiBytesSent': trace.get('bytes', 0), 'prefixBytesRead': prefix_bytes}
+    if info.get('music_generation'):
+        row['musicGeneration'] = info['music_generation']
+    for name in ('resolutionId', 'attempt'):
+        if name in trace:
+            row[name] = trace[name]
+    match = re.fullmatch(r'bytes=(\d{0,15})-\d{0,15}', requested_range)
+    if match:
+        row['providerRange'] = requested_range
+        if match[1]:
+            row['providerOffset'] = int(match[1])
+    for field, key in (('directClient', 'direct_client'), ('mediaClientLabel', 'media_client_label'),
+                       ('formatId', 'format_id'), ('audioCodec', 'audio_codec')):
+        value = info.get(key)
+        if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', value):
+            row[field] = value
+    expiry = info.get('provider_url_expiry')
+    if 'mediaClientLabel' not in row or expiry is None:
+        label, url_expiry = _media_lease_details(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query))
+        if label:
+            row.setdefault('mediaClientLabel', label)
+        if expiry is None:
+            expiry = url_expiry
+    if isinstance(expiry, int):
+        row['providerLeaseSeconds'] = round(expiry-time.time())
+    if status in {401, 403}:
+        for header in ('x-goog-error-code', 'x-error-code'):
+            code = response.headers.get(header, '')
+            if code in {'AccessDenied', 'ExpiredToken', 'InvalidToken', 'RequestExpired',
+                        'SignatureDoesNotMatch', 'InvalidSignature', 'PermissionDenied'}:
+                row['providerReasonCode'] = code
+                break
+    _retain_media_observation(trace, row)
 
 
 @contextmanager
@@ -552,9 +733,16 @@ def _ytdlp_extractor(options: dict):
     try:
         def factory():
             return _new_ytdlp(options, cookie_path, fast, refresh_bootstrap)
-        if fast and os.environ.get('NEATIE_DIRECT_POOL', '0') == '1':
+        # Standard retains yt-dlp's normal initialization. Only anonymous
+        # sessions are eligible, even if a configured cookie jar was rejected.
+        standard = (not fast and not configured_cookies
+                    and (os.environ.get('NEATIE_STANDARD_POOL') == '1'
+                         or (options.get('format') == '234' and os.getenv('NEATIE_HLS_POOL', '1') == '1'))
+                    and options.get('extractor_args', {}).get('youtube', {}).get('player_client') == ['default'])
+        if (fast or standard) and os.environ.get('NEATIE_DIRECT_POOL', '0') == '1':
             from .youtube_acquisition import reuse_extractor
-            manager = reuse_extractor(factory, options, cookie_path, refresh=refresh_bootstrap)
+            manager = reuse_extractor(factory, options, cookie_path,
+                                      refresh=refresh_bootstrap, standard=standard)
         else:
             manager = factory()
         setup_at = time.perf_counter()
@@ -586,9 +774,31 @@ def _ytdlp_extractor(options: dict):
             _direct_background_slots.release()
 
 
+def extract_hls_info(server, video_id, background=False):
+    """Choose the standard VOD audio playlist without changing normal AAC options."""
+    client = _direct_client_override.set('default')
+    task = _background_acquisition.set(background)
+    try:
+        opts = _ytdlp_opts(server)
+        opts.update(format='234', extractor_retries=0)
+        opts['extractor_args']['youtube']['skip'] = ['dash', 'translated_subs']
+        with _ytdlp_extractor(opts) as ydl:
+            info = ydl.extract_info(f'https://www.youtube.com/watch?v={video_id}', download=False)
+        if (info.get('id') != video_id or info.get('is_live') or info.get('format_id') != '234'
+                or info.get('protocol') not in ('m3u8_native', 'm3u8') or info.get('vcodec') != 'none'):
+            raise ValueError('unexpected HLS source')
+        return {'url': info['url'], 'headers': dict(info.get('http_headers') or {}),
+                'duration': info['duration']}
+    finally:
+        _background_acquisition.reset(task)
+        _direct_client_override.reset(client)
+
+
 def extract_stream_info(server: Any, video_id: str, refresh_bootstrap=False):
-    url = f"https://www.youtube.com/watch?v={video_id}"
     ydl_opts = _ytdlp_opts(server)
+    client = ydl_opts['extractor_args']['youtube']['player_client'][0]
+    host = 'music.youtube.com' if client == 'web_music' else 'www.youtube.com'
+    url = f'https://{host}/watch?v={video_id}'
     ydl_opts['neatie_refresh_bootstrap'] = refresh_bootstrap
     try:
         with _ytdlp_extractor(ydl_opts) as ydl:
@@ -649,7 +859,11 @@ def extract_stream_info(server: Any, video_id: str, refresh_bootstrap=False):
         if key and value:
             headers[str(key)] = str(value)
 
+    facts = urllib.parse.parse_qs(urllib.parse.urlsplit(selected['url']).query)
+    media_client, provider_expiry = _media_lease_details(facts)
+    generation = generation_for(facts.get('pot', [None])[0]) if media_client == 'WEB_REMIX' else None
     return {
+        **({'music_generation': generation} if generation else {}),
         "url": selected["url"],
         "headers": headers,
         "mime_type": selected.get("ext") or selected.get("acodec") or "audio/mp4",
@@ -663,10 +877,20 @@ def extract_stream_info(server: Any, video_id: str, refresh_bootstrap=False):
         "acquisition_path": 'direct_fast' if getattr(ydl, '_neatie_fast_acquisition', False) is True else 'direct_standard',
         "session_bootstrap_reused": getattr(ydl, '_neatie_bootstrap_reused', False) is True,
         "extractor_reused": getattr(ydl, '_neatie_extractor_reused', False) is True,
-        "direct_client": ydl_opts['extractor_args']['youtube']['player_client'][0],
+        "direct_client": client,
+        "media_client_label": media_client,
+        "provider_url_expiry": provider_expiry,
+        "media_token_present": bool(facts.get('pot')),
+        "media_range_signed": 'range' in facts,
         "format_id": str(selected.get('format_id') or ''),
         "audio_codec": str(selected.get('acodec') or ''),
     }
+
+
+def supports_open_ended_audio(stream_info: dict) -> bool:
+    return (stream_info.get('direct_client') == 'default'
+            and not stream_info.get('media_range_signed')
+            and not stream_info.get('compatibility'))
 
 
 def validate_stream_info(server: Any, video_id: str, stream_info: dict) -> dict:
@@ -677,10 +901,22 @@ def validate_stream_info(server: Any, video_id: str, stream_info: dict) -> dict:
     combined = (os.environ.get('NEATIE_COLD_COMBINED_READ', '1') != '0'
                 and not stream_info.get('compatibility'))
     retained = combined and not _background_acquisition.get() and os.environ.get('NEATIE_RETAIN_STARTUP_READ', '0') == '1'
-    request_last = 1048575 if retained else 65535
+    music_proof = _music_proof_media(stream_info)
+    long_probe = (combined and supports_open_ended_audio(stream_info)
+                  and float(stream_info.get('duration') or 0) >= 2000)
+    if long_probe:
+        retained = False
+    # Keep the first standard audio response open through the end of the file.
+    # Startup still reads only 64 KiB before handing its iterator to the player.
+    request_last = (262143 if long_probe else None if retained and supports_open_ended_audio(stream_info)
+                    else 1048575 if retained else 65535)
     headers['Accept-Encoding'] = 'identity'
-    headers["range"] = f'bytes=0-{request_last}' if combined else 'bytes=0-0'
+    headers["range"] = f'bytes=0-{request_last if request_last is not None else ""}' if combined else 'bytes=0-0'
+    trace = playback_trace_context.get()
+    if trace is not None:
+        trace['mediaPreflightRange'] = headers['range']
     kept = False
+    phase = 'preflight'
     started = time.perf_counter()
     metrics = {}
     try:
@@ -696,6 +932,7 @@ def validate_stream_info(server: Any, video_id: str, stream_info: dict) -> dict:
         _mark_failure_stage(exc, "media_preflight")
         raise
     metrics.update(headers=round((time.perf_counter()-started)*1000, 1), status=response.status_code)
+    record_media_response(stream_info, response, phase='preflight', requested_range=headers['range'])
     try:
         response.raise_for_status()
         content_type = str(response.headers.get("content-type") or "").casefold()
@@ -713,8 +950,10 @@ def validate_stream_info(server: Any, video_id: str, stream_info: dict) -> dict:
             if response.status_code != 206 or not match or int(match[1]) != 0:
                 raise ValueError('Combined preflight did not honor the byte range')
             total, last = int(match[3]), int(match[2])
-            metrics['total_bytes'] = total
-            if total <= 0 or last != min(request_last, total-1):
+            metrics.update(total_bytes=total, range_end=last)
+            if total <= 0 or not min(65535, total-1) <= last < total:
+                raise ValueError('Combined preflight returned an invalid audio range')
+            if request_last is not None and last != min(request_last, total-1):
                 raise ValueError('Combined preflight returned an invalid audio range')
             declared = response.headers.get('content-length')
             if declared is not None and int(declared) != last+1:
@@ -722,7 +961,7 @@ def validate_stream_info(server: Any, video_id: str, stream_info: dict) -> dict:
             if response.headers.get('content-encoding', 'identity').lower() != 'identity':
                 raise ValueError('Combined preflight changed the byte encoding')
             pieces, received = [], 0
-            target = min(65536, total)
+            target = min(262144 if long_probe else 65536, total)
             chunks = iter(response.iter_content(chunk_size=65536))
             for chunk in chunks:
                 if not chunk:
@@ -737,6 +976,29 @@ def validate_stream_info(server: Any, video_id: str, stream_info: dict) -> dict:
             first_chunk = b''.join(pieces)
             if received != target:
                 raise ValueError('Combined preflight returned incomplete audio')
+            music_fallback = (
+                stream_info.get('direct_client') == 'web_music'
+                and (_direct_client_override.get() == 'web_music'
+                     or os.environ.get('NEATIE_DIRECT_CLIENT', 'default').lower() == 'default')
+            )
+            if music_proof or long_probe:
+                phase = 'preflight_seek'
+                _validate_music_seek(server, stream_info, headers, total, received)
+            elif music_fallback and last + 1 < total:
+                # A Music fallback may serve the prefix and deny the next range.
+                # Check that boundary before exposing or caching the prefix.
+                continuation_end = min(last + 1048576, total - 1)
+                continuation_headers = {**headers, 'range': f'bytes={last + 1}-{continuation_end}'}
+                with server.upstream_http.get(stream_info['url'], headers=continuation_headers,
+                                              stream=True, timeout=(5, 10)) as continuation:
+                    record_media_response(stream_info, continuation, phase='preflight_continuation',
+                        requested_range=continuation_headers['range'], prefix_bytes=received)
+                    continuation.raise_for_status()
+                    if (continuation.status_code != 206 or continuation.headers.get('content-range')
+                            != f'bytes {last + 1}-{continuation_end}/{total}'):
+                        raise ValueError('Music fallback returned an invalid continuation range')
+                    if not next(continuation.iter_content(chunk_size=1), b''):
+                        raise ValueError('Music fallback returned an empty continuation range')
             metrics.update(prefix=round((time.perf_counter()-started)*1000, 1), bytes=received)
             store_stream_chunk(server, video_id, {'bytes': first_chunk,
                 'content_type': content_type.split(';')[0], 'total_length': total,
@@ -750,11 +1012,20 @@ def validate_stream_info(server: Any, video_id: str, stream_info: dict) -> dict:
             first_chunk = next((chunk for chunk in response.iter_content(chunk_size=1) if chunk), b'')
             if not first_chunk:
                 raise RuntimeError('stream_preflight_empty')
+            if music_proof:
+                match = re.fullmatch(r'bytes 0-0/(\d+)', response.headers.get('content-range', ''))
+                if response.status_code != 206 or not match or int(match[1]) < 1:
+                    raise ValueError('Music preflight returned an invalid audio range')
+                phase = 'preflight_seek'
+                _validate_music_seek(server, stream_info, headers, int(match[1]), len(first_chunk))
             metrics.update(first_chunk=round((time.perf_counter()-started)*1000, 1), bytes=len(first_chunk))
         validated['validation_timings_ms'] = dict(metrics)
         validated['startup_read_retained'] = kept
         return validated
     except Exception as exc:
+        if music_proof and getattr(getattr(exc, 'response', None), 'status_code', None) == 403:
+            exc._neatie_music_integrity_denied = True
+            exc._neatie_music_phase = phase
         _mark_failure_stage(exc, "media_preflight")
         raise
     finally:
@@ -762,6 +1033,74 @@ def validate_stream_info(server: Any, video_id: str, stream_info: dict) -> dict:
             'startup_read_retained': kept})
         if not kept:
             response.close()
+
+
+def _music_proof_media(stream_info: dict) -> bool:
+    media = urllib.parse.urlsplit(stream_info['url'])
+    if media.scheme != 'https' or not (media.hostname or '').endswith('.googlevideo.com'):
+        return False
+    fields = urllib.parse.parse_qs(media.query)
+    return fields.get('c') == ['WEB_REMIX'] and bool(fields.get('pot'))
+
+
+def _validate_music_seek(server, stream_info, headers, total, prefix_bytes):
+    # A retained response can advertise the entire file before we read it.
+    if prefix_bytes >= total:
+        return
+    # Opening bytes can be served even when the integrity proof is rejected.
+    first = max(prefix_bytes, total * 4 // 5)
+    last = min(first + 16383, total - 1)
+    headers = {**headers, 'range': f'bytes={first}-{last}'}
+    with server.upstream_http.get(stream_info['url'], headers=headers, stream=True,
+                                  timeout=(3, 5)) as seek:
+        record_media_response(stream_info, seek, phase='preflight_seek',
+                              requested_range=headers['range'], prefix_bytes=prefix_bytes)
+        seek.raise_for_status()
+        if seek.status_code != 206 or seek.headers.get('content-range') != f'bytes {first}-{last}/{total}':
+            raise ValueError('Music seek preflight returned an invalid audio range')
+        expected = last - first + 1
+        received = 0
+        for chunk in seek.iter_content(chunk_size=16384):
+            received += len(chunk)
+            if received > expected:
+                break
+        if received != expected:
+            raise ValueError('Incomplete seek response')
+
+
+def _reset_music_integrity_session(server: Any) -> bool:
+    """One bounded repair of Neatie's own helper after a protected media read fails."""
+    helper = str(getattr(server, 'AURALIS_YTDLP_PO_PROVIDER_URL', '') or '').strip().rstrip('/')
+    parts = urllib.parse.urlsplit(helper)
+    if (_background_acquisition.get() or parts.scheme not in {'http', 'https'}
+            or not parts.hostname or parts.query or parts.fragment or parts.username):
+        return False
+    if not _music_reset_lock.acquire(blocking=False):
+        return False
+    try:
+        now = time.monotonic()
+        last = _music_reset_attempts.get(helper)
+        if last is not None and now - last < _MUSIC_RESET_COOLDOWN_SECONDS:
+            return False
+        for key, deadline in list(_music_reset_attempts.items()):
+            if now - deadline >= _MUSIC_RESET_COOLDOWN_SECONDS:
+                _music_reset_attempts.pop(key)
+        _music_reset_attempts[helper] = now
+        from yt_dlp.extractor.youtube.pot._builtin.memory_cache import MemoryLRUPCP, initialize_global_cache
+
+        for path in ('invalidate_it', 'invalidate_caches'):
+            with server.upstream_http.post(f'{helper}/{path}', timeout=(1, 2),
+                                           allow_redirects=False) as response:
+                if not 200 <= response.status_code < 300:
+                    return False
+        cache, lock, _ = initialize_global_cache(MemoryLRUPCP.DEFAULT_CACHE_SIZE)
+        with lock:
+            cache.clear()
+        return True
+    except (ImportError, ValueError, OSError):
+        return False
+    finally:
+        _music_reset_lock.release()
 
 
 def is_stream_info_cached(server: Any, video_id: str):
@@ -785,7 +1124,9 @@ def classify_stream_failure(exc: Exception):
     lowered = message.lower()
     response = getattr(exc, "response", None)
     status_code = getattr(response, "status_code", None)
-    if "video unavailable" in lowered or "this video is not available" in lowered:
+    if _is_private_video_error(exc) or any(phrase in lowered for phrase in (
+        "video unavailable", "this video is not available", "this video is unavailable",
+    )):
         return {
             "code": "video_unavailable",
             "message": "This recording is unavailable",
@@ -828,6 +1169,23 @@ def selected_stream_info(server: Any, video_id: str, session: str = ''):
     return None
 
 
+def retire_rejected_stream(server: Any, video_id: str, stream_info: dict) -> None:
+    """Keep retired session identities so another file cannot answer their ranges."""
+    rejected_url = stream_info['url']
+    with server.stream_info_lock:
+        current = server.stream_info_cache.get(video_id)
+        replaceable = current is None or current['payload'].get('url') == rejected_url
+        if replaceable:
+            server.stream_info_cache.pop(video_id, None)
+        for key, entry in server.stream_info_cache.items():
+            if (key.startswith('selected:') and key.endswith(f':{video_id}')
+                    and entry['payload'].get('url') == rejected_url):
+                entry['expires_at'] = 0
+    if replaceable:
+        cutoff = float(stream_info.get('validated_at') or time.time())
+        _defer_stream_store(server, _delete_stream_info_before, video_id, cutoff)
+
+
 def _remember_selected_stream(server, video_id, session, payload, expires_at):
     with server.stream_info_lock:
         keys = [key for key in server.stream_info_cache if key.startswith('selected:')]
@@ -836,6 +1194,10 @@ def _remember_selected_stream(server, video_id, session, payload, expires_at):
         server.stream_info_cache[f'selected:{session}:{video_id}'] = {
             'payload': payload, 'expires_at': expires_at,
         }
+
+
+class _BackgroundResolution(Future):
+    """A shared lookup started by speculative work."""
 
 
 def get_stream_info(server: Any, video_id: str, *, background=False, session=''):
@@ -847,7 +1209,11 @@ def get_stream_info(server: Any, video_id: str, *, background=False, session='')
         if request_trace is not None:
             request_trace['resolutionOrigin'] = 'pinned' if session else 'memory'
         return selected
+    # Distinct selection owners still share the underlying acquisition. A
+    # listener must be able to recover if a speculative owner lost its slot.
     key = f'selected:{session}:{video_id}'
+    if background:
+        key = 'background:' + key
     with server.stream_info_lock:
         pending = server.stream_info_inflight.get(key)
         owner = pending is None
@@ -899,7 +1265,7 @@ def _resolve_stream_info(server: Any, video_id: str, *, background=False):
         _background_acquisition.reset(token)
 
 
-def _get_primary_stream_info(server: Any, video_id: str):
+def _get_primary_stream_info(server: Any, video_id: str, *, allow_takeover=True):
     now = time.time()
     request_trace = playback_trace_context.get()
     with server.stream_info_lock:
@@ -912,13 +1278,15 @@ def _get_primary_stream_info(server: Any, video_id: str):
             if cached_failure is not None:
                 if request_trace is not None:
                     request_trace.update(resolutionOrigin='failure_cache')
+                    if _bot_challenge(cached_failure):
+                        request_trace['verificationRequired'] = True
                 raise CachedStreamFailure(cached_failure)
             cached = server.stream_info_cache.get(video_id)
             if cached and cached["expires_at"] > now + 90 and not retrying:
                 if request_trace is not None:
                     request_trace.update(resolutionOrigin='memory')
                 return cached["payload"]
-            pending = Future()
+            pending = _BackgroundResolution() if _background_acquisition.get() else Future()
             server.stream_info_inflight[video_id] = pending
             should_extract = True
         else:
@@ -930,6 +1298,16 @@ def _get_primary_stream_info(server: Any, video_id: str):
             request_trace['resolutionOrigin'] = 'shared'
         try:
             return pending.result(timeout=25)
+        except Exception as exc:
+            if (not allow_takeover or _background_acquisition.get()
+                    or not isinstance(pending, _BackgroundResolution) or not pending.done()
+                    or not can_retry_background_failure(
+                        classify_stream_failure(exc)['code'], stream_failure_diagnostics(exc))):
+                raise
+            with server.stream_info_lock:
+                if server.stream_info_inflight.get(video_id) is pending:
+                    server.stream_info_inflight.pop(video_id)
+            return _get_primary_stream_info(server, video_id, allow_takeover=False)
         finally:
             if request_trace is not None:
                 request_trace['sharedResolutionWaitMs'] = round((time.perf_counter()-started)*1000, 1)
@@ -946,67 +1324,200 @@ def _get_primary_stream_info(server: Any, video_id: str):
         finally:
             timings[name] = timings.get(name, 0) + int((time.perf_counter()-started)*1000)
     def fresh_resolution():
+        if _background_acquisition.get():
+            discovery = _discovery_lookup.get()
+            allowed = allow_background_lookup(discovery)
+            if allowed is False or (allowed is None and discovery and not _admit_discovery_start(server)):
+                raise RuntimeError('audio_resolver_busy')
+        primary_client = _ytdlp_opts(server)['extractor_args']['youtube']['player_client'][0]
+        route = getattr(server, 'AURALIS_YTDLP_PO_PROVIDER_URL', '') or ''
+        music_health = for_server(server)
+        pressure = music_health.pressure(route)
+        background = _background_acquisition.get()
         retry_client = None
-        for attempt in range(2):
+        # Limit only new audio acquisition. Cached audio, pinned sessions,
+        # metadata and the standard route do not depend on Music health.
+        if primary_client == 'web_music' and (pressure >= 2 or (background and pressure)):
+            primary_client = retry_client = 'default'
+            if request_trace is not None:
+                request_trace['musicPriority'] = 'standard_first'
+        retry_music_session = False
+        retry_standard = False
+        denied_standard_key = ''
+        denied_standard_error = None
+        previous_error = None
+        for attempt in range(3):
+            if retry_client == 'web_music':
+                if os.environ.get('NEATIE_STANDARD_ONLY') == '1':
+                    # A disabled route must not spend another attempt on the
+                    # same rejected resource or obscure the original failure.
+                    raise previous_error
+                # Recheck after a slow standard lookup. Another recording
+                # may have tripped the circuit, or its window may have ended.
+                if music_health.pressure(route) >= (1 if background else 2):
+                    if request_trace is not None:
+                        request_trace['musicPriority'] = (
+                            'background_deferred' if background else 'cooldown')
+                    # Do not turn a route cooldown into a cached song failure.
+                    if not background and previous_error is not None:
+                        previous_error._neatie_music_deferred = True
+                        raise previous_error
+                    raise RuntimeError('audio_resolver_busy')
             if request_trace is not None:
                 request_trace['resolutionAttempts'] = attempt+1
             info = None
             validation = None
             before = dict(timings)
             attempt_started = time.perf_counter()
-            observed = {'resolutionId': resolution_id} if request_trace is not None else None
+            observed = {'resolutionId': resolution_id, 'attempt': attempt+1} if request_trace is not None else None
             observed_context = playback_trace_context.set(observed)
             outcome = {'result': 'failed'}
             client_token = _direct_client_override.set(retry_client)
+            recovering_music = retry_music_session
+            music_token = _music_session_retry.set(recovering_music)
+            retry_music_session = False
             try:
                 # Rejection invalidates that client's context, not a separately
                 # keyed alternate client's still-valid generic setup.
-                refresh = retrying or (attempt and retry_client is None)
+                refresh = retrying or retry_standard or (attempt and retry_client is None)
                 info = (measured('extraction', extract_stream_info, server, video_id, True)
                         if refresh else measured('extraction', extract_stream_info, server, video_id))
                 record_resolution_metrics(observed, info)
+                if retry_standard and stream_representation_key(info) == denied_standard_key:
+                    raise denied_standard_error
                 validation = measured('validation', validate_stream_info, server, video_id, info)
+                if (not background and request_trace and request_trace.get('trackKey')
+                        and info.get('direct_client') == 'default'):
+                    shared_admission(recovered=True)
+                if info.get('direct_client') == 'web_music' and _music_proof_media(info):
+                    music_health.record(route, info.get('music_generation'), video_id, denied=False)
                 outcome = {'result': 'validated'}
                 return validation
             except Exception as exc:
+                previous_error = exc
                 facts = stream_failure_diagnostics(exc)
                 outcome.update(failureStage=facts['stage'], exceptionType=facts['exception_type'])
                 if 'http_status' in facts:
                     outcome['failureHttpStatus'] = facts['http_status']
                 if facts.get('extractor_flags'):
                     outcome['failureFlags'] = ','.join(facts['extractor_flags'])
+                if 'provider_reason' in facts:
+                    outcome['failureProviderReason'] = facts['provider_reason']
+                if facts.get('provider_reason') == 'private_video':
+                    raise
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
+                media_denial = facts['stage'] == 'media_preflight' and status in {401, 403}
                 flags = getattr(exc, '_auralis_extractor_flags', ())
                 invalid_auth = 'cookies_invalid' in flags
                 if invalid_auth and request_trace is not None:
                     request_trace['providerSessionInvalid'] = True
+                integrity_denied = getattr(exc, '_neatie_music_integrity_denied', False)
+                if integrity_denied:
+                    outcome['failurePhase'] = exc._neatie_music_phase
+                    music_health.record(route, info.get('music_generation'), video_id, denied=True)
+                    if background:
+                        raise RuntimeError('audio_resolver_busy') from exc
+                    if (primary_client == 'web_music' and not attempt
+                            and (pressure or _verified_foreground_start.get())):
+                        # Do not spend the listener's startup budget on a
+                        # second Music request before trying standard audio.
+                        retry_client = 'default'
+                        if request_trace is not None:
+                            request_trace.update(freshRetryReason='music_degraded',
+                                                 freshRetryClient='default')
+                        continue
+                if (attempt < 2 and not retry_standard and media_denial and info
+                        and (retry_client or primary_client) == 'default'
+                        and _verified_foreground_start.get() and not background):
+                    # A slow first denial still gets one standard renewal.
+                    # Count the time already spent towards the retry delay.
+                    denied_standard_key = stream_representation_key(info)
+                    denied_standard_error = exc
+                    retry_standard = True
+                    retry_client = 'default'
+                    if request_trace is not None:
+                        request_trace.update(freshRetryReason='standard_media_denied',
+                                             freshRetryClient='default')
+                    remaining = .75 - (time.perf_counter() - resolution_started)
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    continue
+                if (integrity_denied and attempt < 2 and not recovering_music
+                        and not pressure
+                        and _reset_music_integrity_session(server)):
+                    retry_client = 'web_music'
+                    retry_music_session = True
+                    if request_trace is not None:
+                        request_trace.update(freshRetryReason='music_integrity_denied',
+                                             freshRetryClient='web_music')
+                    continue
+                if recovering_music and attempt == 1 and primary_client == 'web_music':
+                    retry_client = 'default'
+                    if request_trace is not None:
+                        request_trace.update(freshRetryReason='music_session_recovery_failed',
+                                             freshRetryClient='default')
+                    continue
+                failure_code = classify_stream_failure(exc)['code'] if info is None else ''
+                missing_audio_format = failure_code == 'format_unavailable'
+                route_unavailable = (failure_code == 'video_unavailable'
+                                     and primary_client in {'default', 'web_music'})
+                if attempt == 1 and retry_standard and (
+                        media_denial or missing_audio_format or route_unavailable):
+                    # Keep the last slot for Music even if the extractor returned
+                    # the same rejected lease and we skipped its validation.
+                    retry_standard = False
+                    retry_client = 'web_music'
+                    if request_trace is not None:
+                        request_trace.update(freshRetryReason='standard_retry_failed',
+                                             freshRetryClient=retry_client)
+                    continue
                 if attempt:
                     raise
-                missing_audio_format = (
-                    info is None and classify_stream_failure(exc)['code'] == 'format_unavailable'
-                )
                 expired_context = (info or {}).get('acquisition_path') == 'direct_fast' and status in {401, 403}
-                if not (invalid_auth or missing_audio_format or expired_context and not retrying):
+                music_denied = (primary_client == 'web_music' and not expired_context
+                                and facts['stage'] == 'media_preflight' and status in {401, 403})
+                standard_denied = primary_client == 'default' and media_denial
+                if not (invalid_auth or missing_audio_format or route_unavailable
+                        or standard_denied or music_denied or integrity_denied or expired_context and not retrying):
                     raise
-                if missing_audio_format or expired_context:
+                if primary_client == 'default' and (route_unavailable or missing_audio_format or standard_denied):
+                    retry_client = 'web_music'
+                elif route_unavailable or music_denied or integrity_denied:
+                    retry_client = 'default'
+                elif missing_audio_format or expired_context:
                     # Try the same recording with the other client before
                     # publishing audio or caching a failure.
                     client = (info or {}).get('direct_client') or _ytdlp_opts(server)['extractor_args']['youtube']['player_client'][0]
                     retry_client = 'web_creator' if client == 'web_music' else 'web_music'
+                    if expired_context and client == 'web_music':
+                        from .youtube_acquisition import cookie_session
+                        cookie_path, _ = cookie_session(_ytdlp_opts(server).get('cookiefile'))
+                        if not cookie_path:
+                            # Creator requires a signed-in session. Use the
+                            # standard public clients for this same recording.
+                            retry_client = 'default'
                 if request_trace is not None:
                     request_trace['freshRetryReason'] = (
                         'invalid_session' if invalid_auth else
-                        'format_unavailable' if missing_audio_format else 'media_denied'
+                        ('youtube_route_unavailable' if primary_client == 'default' else 'music_route_unavailable')
+                        if route_unavailable else
+                        'format_unavailable' if missing_audio_format else
+                        'music_integrity_denied' if integrity_denied else 'media_denied'
                     )
                     if retry_client:
                         request_trace['freshRetryClient'] = retry_client
                 # One fresh attempt before publication. An explicitly rejected
                 # jar is quarantined in memory until its file contents change.
             finally:
+                _music_session_retry.reset(music_token)
                 _direct_client_override.reset(client_token)
                 playback_trace_context.reset(observed_context)
                 if request_trace is not None:
                     record_resolution_metrics(observed, validation or info or {})
+                    if (info or {}).get('music_generation'):
+                        observed['musicGeneration'] = info['music_generation']
+                    for media in observed.pop('providerMedia', []):
+                        _retain_media_observation(request_trace, media)
                     request_trace.update(observed)
                     row = {**observed, **outcome, 'sourceId': video_id,
                         'resolutionId': resolution_id, 'attempt': attempt+1,
@@ -1023,7 +1534,12 @@ def _get_primary_stream_info(server: Any, video_id: str):
                     else:
                         request_trace['acquisitionAttemptsDropped'] = request_trace.get('acquisitionAttemptsDropped', 0)+1
     try:
-        persisted = None if retrying else measured('persisted_lookup', _load_persisted_stream_info, server, video_id)
+        # Deletion is asynchronous. A renewal must never pick the just-rejected
+        # row back up while its invalidation is still queued.
+        skip_disk = retrying or _renewing_video.get() == video_id
+        persisted = None if skip_disk else measured('persisted_lookup', _load_persisted_stream_info, server, video_id)
+        if persisted and os.environ.get('NEATIE_STANDARD_ONLY') == '1' and persisted[0].get('direct_client') != 'default':
+            persisted = None
         if request_trace is not None:
             request_trace.update(persistedUrlAtStart=persisted is not None,
                                  resolutionOrigin='persisted' if persisted is not None else 'fresh')
@@ -1064,12 +1580,17 @@ def _get_primary_stream_info(server: Any, video_id: str):
         return payload
     except Exception as exc:
         failed = _store_stream_failure(server, video_id, exc)
+        if _bot_challenge(failed):
+            shared_admission(challenge=True)
+            if request_trace is not None:
+                request_trace['verificationRequired'] = True
         facts = failed.get('diagnostics') or {}
         print(f'[EBB:resolution-failed] track={video_id} resolution={resolution_id} code={failed["code"]} '
               f'stage={facts.get("stage", "source_resolution")} '
               f'error={facts.get("exception_type", type(exc).__name__)} '
               f'httpStatus={facts.get("http_status", 0)} '
               f'flags={",".join(facts.get("extractor_flags", [])) or "none"} '
+              f'providerReason={facts.get("provider_reason", "unknown")} '
               f'extractionMs={timings.get("extraction", 0)} '
               f'validationMs={timings.get("validation", 0)}', flush=True)
         pending.set_exception(exc)
@@ -1098,7 +1619,11 @@ def refresh_stream_info(server: Any, video_id: str, *, background=False):
         server.stream_info_cache.pop(video_id, None)
         server.stream_info_cache.pop(f'selected::{video_id}', None)
     _delete_persisted_stream_info(server, video_id)
-    return get_stream_info(server, video_id, background=True) if background else get_stream_info(server, video_id)
+    token = _renewing_video.set(video_id)
+    try:
+        return get_stream_info(server, video_id, background=True) if background else get_stream_info(server, video_id)
+    finally:
+        _renewing_video.reset(token)
 
 
 def should_refresh_stream_info(exc: Exception):

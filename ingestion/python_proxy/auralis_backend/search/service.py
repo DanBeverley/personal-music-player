@@ -14,7 +14,7 @@ from uuid import uuid4
 from typing import Any, Dict, List
 
 from ..domain.catalog import cache_search_payload, normalize_artist_name
-from ..recommend.store_runtime import open_recommendation_store_connection
+from ..recommend.store_runtime import open_recommendation_store_connection, pack_feature_payload
 from ..storage.cache_runtime import retained_size
 from .intelligence import search_query_key, load_catalog_artist_records
 from ..storage.artist_artwork import register_artist_metadata_listener, attach_persisted_artist_artwork, artist_artwork_is_pending
@@ -114,7 +114,8 @@ def _persist(server, key, snapshot):
             ON CONFLICT(snapshot_key) DO UPDATE SET payload_json=excluded.payload_json,
             revision=excluded.revision,last_accessed=excluded.last_accessed,updated_at=excluded.updated_at
             WHERE search_snapshots.revision <= excluded.revision''',
-            (key,json.dumps(snapshot,ensure_ascii=False),snapshot['revision'],time.time(),time.time()))
+            (key,pack_feature_payload(json.dumps(snapshot,ensure_ascii=False)),
+             snapshot['revision'],time.time(),time.time()))
         # This namespace owns its retention; older rollback snapshots are untouched.
         connection.execute('''DELETE FROM search_snapshots WHERE snapshot_key IN (
             SELECT snapshot_key FROM search_snapshots WHERE snapshot_key LIKE ?

@@ -52,6 +52,7 @@ services:
 
   api:
     <<: *backend-common
+    image: neatie-api:${NEATIE_RELEASE_ID:-local}
     mem_limit: 2304m
     environment:
       AURALIS_RUNTIME_DIR: /var/lib/neatie/runtime
@@ -59,8 +60,21 @@ services:
       PORT: "8000"
       AURALIS_YTDLP_JS_RUNTIME: node
       AURALIS_YTDLP_PO_PROVIDER_URL: http://pot-provider:4416
+      NEATIE_DEMAND_DRIVEN: "1"
+      NEATIE_STANDARD_ONLY: "1"
+      NEATIE_ACQUISITION_BUDGET: /var/lib/neatie/runtime/acquisition-budget.sqlite3
+      NEATIE_HLS_PRIMARY: "1"
+      NEATIE_HLS_POOL: "1"
+      NEATIE_HLS_SHARE: "1"
+      NEATIE_HLS_CAPTURE: "1"
+      NEATIE_FOREGROUND_RENEWAL: "1"
+      NEATIE_SHARED_AAC_REPLAY: "1"
+      NEATIE_CONTINUITY: "1"
       NEATIE_FAST_ACQUISITION: "1"
-      NEATIE_DIRECT_CLIENT: web_music
+      NEATIE_DIRECT_CLIENT: default
+      NEATIE_DIRECT_CACHED_AUDIO: "1"
+      NEATIE_AAC_PLAYBACK: "1"
+      NEATIE_VERIFIED_IOS_AUDIO: "1"
       NEATIE_DIRECT_POOL: "1"
       NEATIE_DIRECT_CONTEXT_TTL: "900"
       NEATIE_RETAIN_STARTUP_READ: "1"
@@ -89,6 +103,8 @@ services:
 
   recommendation-worker:
     <<: *backend-common
+    image: neatie-recommendation-worker:${NEATIE_RELEASE_ID:-local}
+    cpu_shares: 256
     mem_limit: 3g
     command: ["python", "worker_main.py"]
     environment:
@@ -96,8 +112,11 @@ services:
       AURALIS_PROXY_RUNTIME_DIR: /var/lib/neatie/runtime
       AURALIS_YTDLP_JS_RUNTIME: node
       AURALIS_YTDLP_PO_PROVIDER_URL: http://pot-provider:4416
+      NEATIE_DEMAND_DRIVEN: "1"
+      NEATIE_STANDARD_ONLY: "1"
+      NEATIE_ACQUISITION_BUDGET: /var/lib/neatie/runtime/acquisition-budget.sqlite3
       NEATIE_FAST_ACQUISITION: "1"
-      NEATIE_DIRECT_CLIENT: web_music
+      NEATIE_DIRECT_CLIENT: default
       NEATIE_DIRECT_POOL: "1"
       NEATIE_DIRECT_CONTEXT_TTL: "900"
       NEATIE_MEMORY_DIAGNOSTICS: "1"

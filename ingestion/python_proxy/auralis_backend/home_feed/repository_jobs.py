@@ -262,6 +262,27 @@ class HomeJobRepository(_Repository):
         connection = self._connect()
         changed = 0
         try:
+            # Service and helper processes share the queue. A healthy queue
+            # should be readable even while another connection is writing.
+            needs_repair = connection.execute(
+                """
+                WITH actionable AS (
+                    SELECT job_type, user_scope_id, status, generation_key, priority
+                    FROM home_feed_jobs WHERE status IN ('pending', 'retry', 'running')
+                )
+                SELECT 1 FROM actionable WHERE job_type = 'compose_feed'
+                  AND (priority <> 100 OR
+                       (status <> 'running' AND generation_key NOT LIKE 'compose:slot:%'))
+                UNION ALL
+                SELECT 1 FROM actionable
+                WHERE job_type IN ('refresh_candidates', 'refresh_radio', 'repair_artwork')
+                GROUP BY job_type, user_scope_id
+                HAVING COUNT(*) > 1 AND SUM(status <> 'running') > 0
+                LIMIT 1
+                """
+            ).fetchone()
+            if needs_repair is None:
+                return 0
             connection.execute("BEGIN IMMEDIATE")
             # Pre-slot schedulers keyed compose work by every supply pair.
             # Those durable retries can race the current queue-slot owner
@@ -289,7 +310,7 @@ class HomeJobRepository(_Repository):
             # enrichment left by a previous process.
             updated = connection.execute(
                 "UPDATE home_feed_jobs SET priority = 100, updated_at = ? "
-                "WHERE job_type = ? AND status IN (?, ?, ?)",
+                "WHERE job_type = ? AND status IN (?, ?, ?) AND priority <> 100",
                 [timestamp, HomeJobType.COMPOSE_FEED.value,
                  HomeJobStatus.PENDING.value, HomeJobStatus.RETRY.value,
                  HomeJobStatus.RUNNING.value],

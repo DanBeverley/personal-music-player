@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollDirection;
+import 'package:flutter/rendering.dart' show ScrollCacheExtent, ScrollDirection;
 import '../logic/track_metadata.dart';
 import 'catalog_api.dart';
 import 'catalog_detail.dart';
@@ -138,9 +138,6 @@ class _CatalogScreenState extends State<CatalogScreen> {
   DateTime? lastPreparedAt;
   bool prepareInFlight = false, prepareAgain = false, launchedHome = false;
   bool homeStatusInFlight = false, homeAwaitingPreparation = false;
-  int? pendingHomeRefreshVersion;
-  String pendingHomeRefreshToken = '';
-  bool completingHomeRefresh = false;
   bool homePaintReported = false;
   bool _restoredHome = false;
   List<Map<String, dynamic>> _publicCollections = const [];
@@ -290,8 +287,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
   bool _hasHomeRows(Map<String, dynamic> feed) =>
       _visibleHomeRows(feed).any((row) => maps(row['items']).isNotEmpty);
 
-  bool get _needsHomeWait =>
-      pendingHomeRefreshVersion != null || !_hasHomeRows(data);
+  bool get _needsHomeWait => !_hasHomeRows(data);
 
   List<Map<String, dynamic>> _orderedHomeRows(
     Map<String, dynamic> feed, {
@@ -367,10 +363,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
       ...known.take(36), ...old, ...known.skip(36),
     ].where((track) => ids.add(extractTrackId(track))).take(48).toList();
     if (!retry && _quickPlay.isEmpty) {
-      unawaited(widget.api.familiar(known: evidence, limit: 4, quickPreview: true)
+      unawaited(widget.api.familiar(known: evidence, limit: 8, quickPreview: true)
           .then<void>((preview) {
         if (!current() || !homeActive || _quickPlay.isNotEmpty ||
-            preview.tracks.length != 4) return;
+            preview.tracks.isEmpty) return;
         setState(() {
           _quickPlay = preview.tracks;
           _showingQuickPreview = true;
@@ -383,18 +379,15 @@ class _CatalogScreenState extends State<CatalogScreen> {
       setState(() {
         _eligibleKnown = result.eligibleKnown;
         if (result.tracks.isNotEmpty) {
-          if (_showingQuickPreview) {
-            final seen = <String?>{};
-            final combined = [..._quickPlay, ...result.tracks]
-                .where((track) => seen.add(extractTrackId(track)))
-                .take(result.tracks.length).toList();
-            _quickPlay = combined.take(combined.length ~/ 4 * 4).toList();
-          } else {
-            _quickPlay = result.tracks;
-          }
+          _quickPlay = result.tracks;
           _showingQuickPreview = false;
         }
       });
+      if (!retry && result.supplyPending && result.tracks.length < 64) {
+        _familiarRetry = Timer(const Duration(seconds: 30), () {
+          if (current()) unawaited(_loadHomeFamiliar(retry: true));
+        });
+      }
     } catch (_) {
       // These shelves are optional utility views of the signed-in library.
       // A failed request must not interrupt the backend-owned Home snapshot.
@@ -630,7 +623,12 @@ class _CatalogScreenState extends State<CatalogScreen> {
     data = feed;
     if (editionChanged) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && identical(data, feed)) unawaited(_loadCommunityPicks());
+        if (!mounted || !identical(data, feed)) return;
+        widget.api.onDiagnostic?.call('home-edition-rendered', {
+          'feedVersion': _homeVersion(feed),
+          'feedAction': feed['feed_action'],
+        });
+        unawaited(_loadCommunityPicks());
       });
     }
     _homeFullResponseAt = widget.api.clock();
@@ -887,13 +885,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
 
   void _selectFilter(String value) {
     if (filter == value) return;
-    generation++;
-    _cancelSearchRequests();
-    poll?.cancel();
+    // Every Search response includes all surfaces and their cursors.
     setState(() => filter = value);
-    if (submitted && query.text.trim().isNotEmpty) {
-      unawaited(load());
-    }
   }
 
   @override
@@ -986,11 +979,6 @@ class _CatalogScreenState extends State<CatalogScreen> {
       return;
     }
     lastHomeRevalidatedAt = widget.api.clock();
-    if (pendingHomeRefreshVersion != null) {
-      homeAwaitingPreparation = true;
-      unawaited(_pollHomeStatus(generation, wait: false));
-      return;
-    }
     // A return is an opportunity, not a forced refresh. The backend applies
     // the durable age/ready-bundle gates across tabs and devices.
     if (detail != null || _homeShelf != null) {
@@ -1049,7 +1037,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
       homeAwaitingPreparation = _needsHomeWait && _homePreparing(result);
       if (homeAwaitingPreparation) _scheduleHomeStatus(version);
     } catch (_) {
-      // Keep the active feed; a later return or manual refresh retries.
+      // Keep the active feed until the next return check.
     } finally {
       homeStatusInFlight = false;
     }
@@ -1088,30 +1076,6 @@ class _CatalogScreenState extends State<CatalogScreen> {
       '${tracks.length} ${tracks.length == 1 ? 'song' : 'songs'}',
       if (duration.isNotEmpty) duration,
     ].join(' · ');
-  }
-
-  List<String> _artwork(Map<String, dynamic> item, String type) {
-    final candidates = [
-      item['thumbnail'],
-      item['thumbnail_url'],
-      item['artwork_url'],
-      if (type == 'artists' || type == 'radio' || type == 'mix')
-        item['artist_thumbnail'],
-      if (type == 'radio' || type == 'mix') ...[
-        if (item['collage_images'] is List) ...item['collage_images'] as List,
-        ..._collectionTracks(item).map((track) => track['thumbnail']),
-      ],
-    ];
-    return <String>{
-      ...widget.api.artworkUrls(item, type),
-      if (type == 'radio' || type == 'mix')
-        for (final value in candidates)
-          if (value is String && widget.api.artworkUri(value) != null)
-            widget.api.artworkUri(value)!.toString(),
-      if (type == 'radio' || type == 'mix')
-        for (final track in _collectionTracks(item))
-          ...widget.api.artworkUrls(track, 'track'),
-    }.toList();
   }
 
   Widget _homeCollectionCard(
@@ -1406,8 +1370,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     },
                   ),
                   ListTile(
-                    leading: const Icon(Icons.playlist_play),
-                    title: const Text('Play next'),
+                    leading: const Icon(songNextIcon),
+                    title: const Text(songNextLabel),
                     enabled: track['playable'] != false,
                     onTap: () {
                       Navigator.pop(sheet);
@@ -1420,9 +1384,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     leading: Icon(
                       _isLiked(track) ? Icons.favorite : Icons.favorite_border,
                     ),
-                    title: Text(
-                      _isLiked(track) ? 'Remove from likes' : 'Add to likes',
-                    ),
+                    title: Text(songLikeLabel(_isLiked(track))),
                     onTap: () {
                       Navigator.pop(sheet);
                       unawaited(widget.onLike(track));
@@ -1430,8 +1392,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
                   ),
                   if (widget.onAddToPlaylist != null)
                     ListTile(
-                        leading: const Icon(Icons.playlist_add_rounded),
-                        title: const Text('Add to playlist'),
+                        leading: const Icon(songPlaylistIcon),
+                        title: const Text(songPlaylistLabel),
                         onTap: () {
                           Navigator.pop(sheet);
                           if (mounted && widget.api.userScopeId == accountScope)
@@ -1440,8 +1402,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                   if (widget.onDownload != null && track['offline_local'] != true)
                     ListTile(
                       leading: const Icon(Icons.download_outlined),
-                      title: Text(track['offline_download_allowed'] == true
-                          ? 'Download song' : 'Save for offline…'),
+                      title: Text(songDownloadLabel(track)),
                       onTap: () {
                         Navigator.pop(sheet);
                         if (mounted && widget.api.userScopeId == accountScope) {
@@ -1564,19 +1525,15 @@ class _CatalogScreenState extends State<CatalogScreen> {
 
   Future<void> load(
       {bool refresh = false,
+      bool retryHome = false,
       bool autoCorrect = true,
       bool manualSearch = false}) async {
     if (widget.home && busy) return;
     if (!widget.home && query.text.trim().isEmpty) return;
     if (widget.home) {
       homeRetry?.cancel();
-      homeWaitStartedAt = widget.api.clock();
-      if (refresh) homeFailures = 0;
-      if (refresh && pendingHomeRefreshVersion == null) {
-        pendingHomeRefreshVersion = _homeVersion(data);
-        pendingHomeRefreshToken =
-            '$launchToken:refresh:${widget.api.clock().microsecondsSinceEpoch}';
-      }
+      if (!retryHome) homeWaitStartedAt = widget.api.clock();
+      if (!retryHome) homeFailures = 0;
     }
     if (!widget.home) {
       if (refresh || submittedQuery != query.text.trim()) {
@@ -1620,14 +1577,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
       pagination = {};
     });
     try {
-      final promoteOnLaunch = widget.home && !refresh && !launchedHome;
-      final refreshIntent = pendingHomeRefreshToken;
       final result = widget.home
           ? await catalog.home(
-              refresh: refresh,
-              refreshFromVersion: refresh ? pendingHomeRefreshVersion : null,
-              refreshToken: pendingHomeRefreshToken,
-              launchToken: promoteOnLaunch ? launchToken : '',
+              launchToken: !launchedHome ? launchToken : '',
               signals: widget.homeSignals?.call() ?? const {})
           : await catalog.search(submittedQuery,
               autoCorrect: automatic,
@@ -1636,17 +1588,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
               cancel: searchCancel!.future,
               continuation: filter == 'all' ? null : {'result_type': filter});
       if (!mounted || version != generation) return;
-      if (widget.home && refresh && refreshIntent != pendingHomeRefreshToken)
-        return;
       if (widget.home) {
         homeFailures = 0;
         launchedHome = true;
         lastHomeRevalidatedAt = widget.api.clock();
-        if (pendingHomeRefreshVersion != null &&
-            _homeVersion(result) > pendingHomeRefreshVersion!) {
-          pendingHomeRefreshVersion = null;
-          pendingHomeRefreshToken = '';
-        }
       }
       if (!widget.home && manualSearch)
         widget.api.setManualSearchContext(submittedQuery);
@@ -1710,8 +1655,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         _scheduleEnrichment(version, 0);
       } else if (_needsHomeWait && _homeFailed(result)) {
         _finishHomeWait(_homeStatusMessage(result));
-      } else if (_needsHomeWait &&
-          (_homePreparing(result) || pendingHomeRefreshVersion != null)) {
+      } else if (_needsHomeWait && _homePreparing(result)) {
         homeAwaitingPreparation = true;
         _scheduleHomeStatus(version);
       } else {
@@ -1721,13 +1665,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
     } catch (_) {
       if (mounted && version == generation)
         setState(() {
-          error =
-              'Could not load ${widget.home ? 'Home' : 'search'}. Please retry.';
+          error = 'Could not load ${widget.home ? 'Home' : 'search'}. Please retry.';
           if (!widget.home && displayedQuery != submittedQuery) data = {};
-          if (widget.home) {
-            pendingHomeRefreshVersion = null;
-            pendingHomeRefreshToken = '';
-          }
         });
       if (widget.home) _scheduleHomeRetry(version);
     } finally {
@@ -1741,7 +1680,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
       return;
     homeFailures++;
     homeRetry = Timer(Duration(seconds: 1 << homeFailures), () {
-      if (mounted && homeActive && version == generation) unawaited(load());
+      if (mounted && homeActive && version == generation)
+        unawaited(load(retryHome: true));
     });
   }
 
@@ -1778,24 +1718,12 @@ class _CatalogScreenState extends State<CatalogScreen> {
         setState(() => data['diagnostics'] = {...current, ...incoming});
         _reportHomeHypotheses(incoming);
       }
-      // Background preparation builds a successor. A visible Home with no
-      // explicit refresh intent does not need to wait for that work.
+      // Background preparation builds a successor while the active feed stays visible.
       if (!_needsHomeWait) return;
       if ((incoming['queue_revision'] as num? ?? 0) >=
               (current['queue_revision'] as num? ?? 0) &&
           _homeReady(response)) {
-        if (pendingHomeRefreshVersion != null) {
-          await _completeHomeRefresh(version);
-        } else if (maps(data['rows']).isEmpty) {
-          await _loadHomeArtifact(version);
-        } else {
-          homePoll?.cancel();
-          setState(() {
-            homeAwaitingPreparation = false;
-            homeWaitStartedAt = null;
-            error = null;
-          });
-        }
+        await _loadHomeArtifact(version);
         if (homeAwaitingPreparation) _scheduleHomeStatus(version);
         return;
       }
@@ -1893,11 +1821,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         'readyCount': incomingDiagnostics['ready_feed_count'],
         'feedVersion': _homeVersion(status),
       });
-      if (pendingHomeRefreshVersion != null &&
-          (_homeReady(status) ||
-              _homeVersion(status) > pendingHomeRefreshVersion!)) {
-        await _completeHomeRefresh(version);
-      } else if ('${incomingDiagnostics['active_artifact_id'] ?? ''}'.isNotEmpty &&
+      if ('${incomingDiagnostics['active_artifact_id'] ?? ''}'.isNotEmpty &&
           (maps(data['rows']).isEmpty ||
               homeAwaitingPreparation && _homeVersion(status) > _homeVersion(data))) {
         await _loadHomeArtifact(version);
@@ -1921,7 +1845,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         _scheduleHomeStatus(version);
       } else {
         homeAwaitingPreparation = false;
-        if (pendingHomeRefreshVersion != null || _homeFailed(status) && !_hasHomeRows(data)) {
+        if (_homeFailed(status) && !_hasHomeRows(data)) {
           _finishHomeWait(_homeStatusMessage(status));
         }
       }
@@ -1968,8 +1892,6 @@ class _CatalogScreenState extends State<CatalogScreen> {
     setState(() {
       homeAwaitingPreparation = false;
       homeWaitStartedAt = null;
-      pendingHomeRefreshVersion = null;
-      pendingHomeRefreshToken = '';
       error = message;
     });
   }
@@ -1989,40 +1911,6 @@ class _CatalogScreenState extends State<CatalogScreen> {
               (payload['diagnostics'] as Map?)?['feed_version'] as num? ??
               0)
           .toInt();
-
-  Future<void> _completeHomeRefresh(int version) async {
-    if (completingHomeRefresh || pendingHomeRefreshVersion == null) return;
-    completingHomeRefresh = true;
-    final baseline = pendingHomeRefreshVersion!;
-    final intent = pendingHomeRefreshToken;
-    try {
-      final result = await catalog.home(
-          refresh: true,
-          refreshFromVersion: baseline,
-          refreshToken: pendingHomeRefreshToken,
-          signals: widget.homeSignals?.call() ?? const {});
-      if (!mounted || !homeActive || version != generation) return;
-      if (pendingHomeRefreshVersion != baseline ||
-          pendingHomeRefreshToken != intent) return;
-      if (_homeVersion(result) > baseline && _hasHomeRows(result)) {
-        setState(() {
-          _acceptHome(result);
-          error = null;
-          pagedItems.clear();
-          pagedCursors.clear();
-          pendingHomeRefreshVersion = null;
-          pendingHomeRefreshToken = '';
-          homeAwaitingPreparation = false;
-        });
-      } else {
-        homeAwaitingPreparation = true;
-      }
-    } catch (_) {
-      homeAwaitingPreparation = true;
-    } finally {
-      completingHomeRefresh = false;
-    }
-  }
 
   bool _homeFailed(Map<String, dynamic> payload) {
     final diagnostics = payload['diagnostics'] is Map
@@ -2424,20 +2312,27 @@ class _CatalogScreenState extends State<CatalogScreen> {
         : '';
   }
 
-  Widget _listeningShelves() => LayoutBuilder(builder: (context, bounds) {
-    final quick = QuickPlayShelf(
+  QuickPlayShelf _quickShelf({bool desktop = false}) => QuickPlayShelf(
+      desktop: desktop,
       key: const ValueKey('home-quick-play'),
       api: widget.api,
       tracks: _quickPlay,
       initialPage: _quickPlayPage,
       onPageChanged: (page) => _quickPlayPage = page,
       onMenu: _trackOptions,
+      onPlayAll: _showingQuickPreview ? null : () {
+        widget.api.clearSearchContext();
+        unawaited(widget.player.startQueue(
+          _quickPlay, 0, 'Quick Play', allowRelated: false,
+        ));
+      },
       onPlay: (track) {
         widget.api.clearSearchContext();
         unawaited(widget.player.startFamiliar(track));
       },
     );
-    final likes = HomeLikesSection(
+
+  HomeLikesSection _likesShelf() => HomeLikesSection(
       api: widget.api,
       tracks: widget.likedTracks,
       onOpen: () => _openHomeShelf({
@@ -2453,6 +2348,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
         unawaited(widget.player.startQueue(tracks, 0, 'Your likes'));
       },
     );
+
+  Widget _listeningShelves() => LayoutBuilder(builder: (context, bounds) {
+    final quick = _quickShelf();
+    final likes = _likesShelf();
     if (_quickPlay.isEmpty) return likes;
     if (bounds.maxWidth < 740) return Column(children: [quick, likes]);
     return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -2653,12 +2552,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
               child: Column(
                 crossAxisAlignment: person ? CrossAxisAlignment.center : CrossAxisAlignment.start,
                 children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(person ? 100 : 8),
-                    child: HomeArtwork(api: widget.api, item: item,
-                        kind: person ? 'artist' : 'album',
-                        size: person ? width.clamp(0.0, 76.0).toDouble() : width),
-                  ),
+                  HomeArtwork(api: widget.api, item: item,
+                      kind: person ? 'artist' : 'album',
+                      size: person ? width.clamp(0.0, 76.0).toDouble() : width),
                   const SizedBox(height: 6),
                   Text('${item['name'] ?? item['title'] ?? ''}', maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -2796,7 +2692,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     tooltip: 'Add $title to playlist',
                     onPressed: () =>
                         widget.onAddToPlaylist!(normalizeTrack(item)),
-                    icon: const Icon(Icons.playlist_add_rounded)),
+                    icon: const Icon(songPlaylistIcon)),
             ],
           );
         },
@@ -2907,11 +2803,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
           ),
           LayoutBuilder(
             builder: (context, bounds) {
-              final width = prominent ? _rotationWidth(bounds.maxWidth) : 202.0;
+              final width = NeatieDesign.isMobile(context)
+                  ? (bounds.maxWidth * .41).clamp(126.0, 172.0).toDouble()
+                  : prominent ? _rotationWidth(bounds.maxWidth) : 202.0;
               final height = kind == 'artist'
                   ? 216.0
                   : width -
-                      38 +
+                      (NeatieDesign.isMobile(context) ? 14 : 38) +
                       (kind == 'mix' ? 128 : 118) +
                       (MediaQuery.textScalerOf(context).scale(16) / 16 - 1)
                               .clamp(0.0, double.infinity) *
@@ -2976,12 +2874,19 @@ class _CatalogScreenState extends State<CatalogScreen> {
     }
 
     return ListeningMixShelf(
-      key: ValueKey((row['id'], tracks.map(extractTrackId).join('|'))),
+      desktop: widget.home && NeatieDesign.desktopHome(context),
+      key: ValueKey((widget.api.userScopeId, row['id'], tracks.map(extractTrackId).join('|'))),
       api: widget.api,
       title: _moreLikeTitle,
       tracks: tracks,
-      onPlay: (index) => unawaited(widget.player.startQueue(
-          tracks, index, _moreLikeTitle, allowRelated: false)),
+      anchors: [
+        ...?widget.listeningHistory?.call(),
+        ...widget.api.knownTracks,
+        ...widget.likedTracks,
+      ],
+      onPlay: (track) => _playHomeShelfTrack(row, [track], 0, _moreLikeTitle),
+      isLiked: _isLiked,
+      onLike: widget.onLike,
       onMenu: _trackOptions,
       caption: _listeningReason,
     );
@@ -3338,7 +3243,28 @@ class _CatalogScreenState extends State<CatalogScreen> {
       });
     }
     final policy = widget.api.preparationPolicy();
-    final horizontalPadding = MediaQuery.sizeOf(context).width >= 850 ? 36.0 : 20.0;
+    final desktopHome = widget.home && NeatieDesign.desktopHome(context);
+    final horizontalPadding = desktopHome ? NeatieDesign.homePadding(context)
+        : NeatieDesign.isMobile(context) ? 16.0 : 36.0;
+    final desktopRows = desktopHome
+        ? groupRotationRows(rows, publicCards: _publicCollections)
+        : const <Map<String, dynamic>>[];
+    final featured = rows.any((r) => r['kind'] == 'featured_new_albums');
+    final likedShelf = _likesShelf();
+    final hero = HomeAlbumHero(
+      key: const ValueKey('home-album-hero'),
+      desktop: desktopHome,
+      api: widget.api,
+      albums: heroAlbums,
+      active: homeActive && widget.motionActive && detail == null,
+      onOpen: (album) => _openHomeItem('album', album),
+      onArtworkOpen: (album, rect) => open(
+        'album', _homeDetailId(album, 'album'),
+        '${album['title'] ?? album['name'] ?? ''}',
+        seed: album, origin: rect,
+      ),
+      onPlay: _playHomeAlbum,
+    );
     final warmArtwork = widget.active && widget.foreground &&
         widget.motionActive && !widget.player.busy &&
         policy != PreparationPolicy.dataSaver;
@@ -3355,7 +3281,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
             key: PageStorageKey(
                 'catalog:${widget.api.userScopeId}:${widget.home ? 'home' : 'search'}'),
             controller: _catalogScroll,
-            cacheExtent: 700,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(700),
             padding: EdgeInsets.fromLTRB(
               horizontalPadding,
               0,
@@ -3364,7 +3290,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
             ),
             children: [
               if (!widget.home) ...[
-                const SizedBox(height: 20),
+                SizedBox(height: NeatieDesign.isMobile(context) ? 8 : 20),
                 Semantics(
                   label: 'Search songs',
                   child: TextField(
@@ -3521,35 +3447,28 @@ class _CatalogScreenState extends State<CatalogScreen> {
                   child: Text('Based on your previous selection'),
                 ),
               if (widget.home) ...[
-                if (_hasHomeRows(data))
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton.icon(
-                      onPressed: busy || pendingHomeRefreshVersion != null
-                          ? null
-                          : () => load(refresh: true),
-                      icon: const Icon(Icons.refresh_rounded, size: 18),
-                      label: Text(pendingHomeRefreshVersion != null
-                          ? 'Refreshing Home…'
-                          : 'Refresh Home'),
-                    ),
-                  ),
-                HomeAlbumHero(
-                  key: const ValueKey('home-album-hero'),
-                  api: widget.api,
-                  albums: heroAlbums,
-                  active: homeActive && widget.motionActive && detail == null,
-                  onOpen: (album) => _openHomeItem('album', album),
-                  onArtworkOpen: (album, rect) => open(
-                    'album',
-                    _homeDetailId(album, 'album'),
-                    '${album['title'] ?? album['name'] ?? ''}',
-                    seed: album,
-                    origin: rect,
-                  ),
-                  onPlay: _playHomeAlbum,
-                ),
-                _listeningShelves(),
+                if (desktopHome && selectedLane == 'all')
+                  DesktopHome(
+                    api: widget.api,
+                    rows: desktopRows,
+                    featured: featured && heroAlbums.isNotEmpty ? hero : null,
+                    quick: _quickPlay.isEmpty ? null : _quickShelf(desktop: true),
+                    likes: widget.likedTracks,
+                    community: _communityPicks,
+                    communityFallback: _communityLoaded || _communityUnavailable ? _communityShelf() : null,
+                    onMenu: _trackOptions,
+                    onPlay: (row, tracks, i) => _playHomeShelfTrack(row, tracks, i, '${row['title'] ?? ''}'),
+                    onLike: widget.onLike,
+                    isLiked: _isLiked,
+                    open: (kind, item) => kind == 'community'
+                        ? _openCommunityPlaylist(item) : _openHomeItem(kind, item),
+                    playLikes: likedShelf.onPlay,
+                    openLikes: likedShelf.onOpen,
+                    shuffleLikes: likedShelf.onShuffle,
+                    renderRow: homeRow,
+                    openShelf: _openHomeShelf,
+                  )
+                else ...[hero, _listeningShelves()],
                 if (!busy && error == null && rows.isEmpty)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 24),
@@ -3564,7 +3483,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       ],
                     ),
                   ),
-                if (selectedLane == 'all') ...[
+                if (!desktopHome && selectedLane == 'all') ...[
                   for (final row in groupRotationRows(rows, publicCards: _publicCollections))
                     if (row['kind'] != 'featured_new_albums' &&
                         (row['kind'] != 'recommended_albums' ||
@@ -3578,7 +3497,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       ),
                   if (_communityLoaded || _communityUnavailable)
                     _communityShelf(),
-                ] else ...[
+                ] else if (selectedLane != 'all') ...[
                   homeRow({
                     'kind': 'discoveries',
                     'item_type': 'track',

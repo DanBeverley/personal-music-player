@@ -8,8 +8,8 @@ class WebAuth extends ChangeNotifier {
   WebAuth._(this._client, {required this.configured}) {
     _syncFromClient();
     _subscription = _client?.auth.onAuthStateChange.listen((state) {
-      _session = state.session ?? _client?.auth.currentSession;
-      _user = _session?.user ?? _client?.auth.currentUser;
+      _session = state.session ?? _client.auth.currentSession;
+      _user = _session?.user ?? _client.auth.currentUser;
       if (state.event == AuthChangeEvent.signedOut) {
         _session = null;
         _user = null;

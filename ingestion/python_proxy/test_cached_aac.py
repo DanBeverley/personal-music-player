@@ -1,8 +1,7 @@
-
-from auralis_backend.api import stream_sources, stream_buffers, stream_cached_audio
-"""AAC variant contracts using synthetic metadata; no real media or provider data."""
+"""Cached audio variants, exact-file delivery and legacy relay contracts."""
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import urlencode
 from threading import Lock
 from pathlib import Path
 import json
@@ -11,7 +10,10 @@ import hashlib
 
 import pytest
 from botocore.exceptions import ClientError
+from fastapi import HTTPException
+from starlette.requests import Request
 
+from auralis_backend.api import stream_buffers, stream_cached_audio, stream_sources
 from auralis_backend.api import stream_cache as cache_module
 from auralis_backend.api import stream_core_runtime as core
 from auralis_backend.api import stream_runtime as runtime
@@ -27,6 +29,37 @@ def audio(variant='aac-v1', **changes):
               'metadata': tags}
     result.update(changes)
     return result
+
+
+def test_read_only_r2_serves_existing_aac_without_opening_an_upload_file(monkeypatch):
+    client = Mock()
+    metadata = audio()['metadata']
+    client.head_object.return_value = {
+        'ContentLength': 8, 'ContentType': 'audio/mp4', 'ETag': '"etag-one"',
+        'Metadata': metadata,
+    }
+    server = SimpleNamespace(
+        AURALIS_STREAM_CACHE_BACKEND='r2-read-only',
+        AURALIS_STREAM_CACHE_BUCKET='fixture-cache',
+        AURALIS_R2_ENDPOINT_URL='https://fixture.r2.cloudflarestorage.com',
+        AURALIS_R2_ACCESS_KEY_ID='test-key',
+        AURALIS_R2_SECRET_ACCESS_KEY='test-secret',
+    )
+    monkeypatch.setattr(cache_module.boto3, 'client', lambda *args, **kwargs: client)
+    monkeypatch.setattr(cache_module, '_STREAM_CACHE_CLIENTS', {})
+    backend = cache_module.get_stream_cache(server)
+    assert backend.enabled and backend.read_only
+    found = backend.head_variant('generated', 'aac-v1')
+    assert cache_module.current_audio_index(found)
+    assert cache_module.cached_audio_duration(found) == 123.5
+
+    temporary = Mock(side_effect=AssertionError('Read-only cache started an upload'))
+    monkeypatch.setattr(cache_module.tempfile, 'NamedTemporaryFile', temporary)
+    assert list(cache_module.iter_and_store_full_stream(
+        server, 'generated', [b'aacbytes'], content_type='audio/mp4')) == [b'aacbytes']
+    assert not backend.put_file('generated', 'missing-file', content_type='audio/mp4')
+    temporary.assert_not_called()
+    client.put_object.assert_not_called()
 
 
 def test_aac_is_opt_in_and_default_selection_does_not_probe_aac(monkeypatch):
@@ -371,3 +404,309 @@ def test_cold_aac_demand_is_bounded_and_full_upload_uses_existing_warm_owner(mon
         schedule.reset_mock()
         cache_module._schedule_demanded_aac(server, backend, '0')
         schedule.assert_not_called()
+
+
+def backend():
+    cache = object.__new__(cache_module.R2StreamCache)
+    cache.bucket, cache.prefix = 'fixture', 'streams'
+    cache.verified_audio_enabled = False
+    cache._client = Mock()
+    cache._client.generate_presigned_url.return_value = 'https://' + 'a' * 32 + '.r2.cloudflarestorage.com/fixture/object?private=capability'
+    return cache
+
+
+@pytest.mark.parametrize('variant', ['aac-v1', 'opus-v1'])
+def test_only_create_only_validated_derivatives_are_signed(monkeypatch, variant):
+    monkeypatch.setenv('NEATIE_DIRECT_CACHED_AUDIO', '1')
+    cache = backend()
+    item = audio(variant)
+    with patch.object(cache_module.time, 'time', return_value=1000):
+        delivery = cache.direct_delivery('generated', item)
+    assert delivery['delivery_version'] == cache_module.cached_resource_version(item)
+    assert delivery['delivery_expires_at'] == 4600
+    args = cache._client.generate_presigned_url.call_args
+    assert args.kwargs['Params']['Key'] == item['key']
+    assert args.kwargs['ExpiresIn'] == 3600
+    cache._client.head_object.assert_not_called()
+
+
+@pytest.mark.parametrize('change', [
+    {'key': 'streams/generated.bin'}, {'key': 'streams/other.bin.aac-v1'},
+    {'etag': ''}, {'content_type': 'video/mp4'}, {'metadata': {}},
+])
+def test_unproven_or_mutable_objects_keep_validator_relay(monkeypatch, change):
+    monkeypatch.setenv('NEATIE_DIRECT_CACHED_AUDIO', '1')
+    cache = backend()
+    assert cache.direct_delivery('generated', audio(**change)) == {}
+    cache._client.generate_presigned_url.assert_not_called()
+
+
+def test_opt_in_and_signing_failure_preserve_ordinary_delivery(monkeypatch, capsys):
+    cache = backend()
+    monkeypatch.delenv('NEATIE_DIRECT_CACHED_AUDIO', raising=False)
+    assert cache.direct_delivery('generated', audio()) == {}
+    monkeypatch.setenv('NEATIE_DIRECT_CACHED_AUDIO', '1')
+    cache._client.generate_presigned_url.side_effect = RuntimeError('private-capability')
+    assert cache.direct_delivery('generated', audio()) == {}
+    assert 'private-capability' not in capsys.readouterr().out
+
+
+def test_optional_direct_descriptor_preserves_preparation_for_legacy_clients(monkeypatch):
+    monkeypatch.setenv('NEATIE_DIRECT_CACHED_AUDIO', '1')
+    cache, server = backend(), SimpleNamespace(STREAM_CHUNK_TTL_SECONDS=1200)
+    with patch.object(core, 'get_stream_cache', return_value=cache), \
+         patch.object(core, 'prepared_cached_object', return_value=audio()), \
+         patch.object(core, 'schedule_cached_audio_repair') as repair, \
+         patch.object(core, 'warm_cached_object_prefix', return_value={
+             'bytes': b'prefix', 'startup_ready': True, 'object_proven_until': time.time()+600}) as warm, \
+         patch.object(core, 'record_prepare_metric'):
+        result = core.prepare_stream_track(server, 'generated', 65536, True)
+    assert result['delivery_url'] and not result['chunk_deferred']
+    assert result['cached_prefix_bytes'] == 6 and result['startup_ready_until'] > time.time()
+    assert 'cache_version=' in result['playback_path']
+    warm.assert_called_once()
+    repair.assert_called_once()
+
+
+@pytest.mark.parametrize('variant', ['opus-v1', 'aac-v1'])
+def test_all_direct_eligible_writes_are_create_only(tmp_path, variant):
+    cache = backend()
+    path = tmp_path / 'generated.audio'
+    path.write_bytes(b'generated fixture')
+    item = audio(variant)
+    with patch.object(cache, 'invalidate'):
+        assert cache.put_file('generated', str(path), content_type=item['content_type'], metadata=item['metadata'])
+    args = cache._client.put_object.call_args.kwargs
+    assert args['IfNoneMatch'] == '*'
+    assert args['Key'] == item['key']
+    cache._client.upload_file.assert_not_called()
+
+
+def request(**extra):
+    values={'preferred_cached_variant':'aac-v1','direct_cached':'1','playback_session':'generated-session',**extra}
+    byte_range=values.pop('range',None)
+    return Request({'type':'http','method':'GET','path':'/playback/stream/generated',
+        'query_string':urlencode(values).encode(),
+        'headers':[(b'range',byte_range.encode())] if byte_range else []})
+
+
+def test_retry_uses_verified_audio_without_resolving_provider(monkeypatch, tmp_path):
+    from auralis_backend.api.stream_verified_audio import VerifiedAudio
+
+    file = tmp_path / 'verified.m4a'
+    file.write_bytes(b'0123456789')
+    item = VerifiedAudio(file, 10, 123.5, time.monotonic() + 60)
+    server = SimpleNamespace(stream_info_lock=Lock(), stream_info_cache={})
+    monkeypatch.setenv('NEATIE_VERIFIED_IOS_AUDIO', '1')
+    monkeypatch.setattr(runtime.verified_audio, 'find', Mock(return_value=item))
+    with patch.object(runtime, 'get_stream_info') as provider:
+        response = runtime._proxy_stream(server, 'generated', request(
+            retry_source='1', duration=123, range='bytes=0-1'))
+        try:
+            assert response.status_code == 206
+            assert response.headers['x-auralis-stream-cache'] == 'verified_local'
+            assert response.headers['content-range'] == 'bytes 0-1/10'
+        finally:
+            response.opened_source.close()
+        response = runtime._proxy_stream(server, 'generated', request(
+            retry_source='1', duration=123, range='bytes=6-'))
+        try:
+            assert response.headers['content-range'] == 'bytes 6-9/10'
+        finally:
+            response.opened_source.close()
+        with pytest.raises(HTTPException) as failure:
+            runtime._proxy_stream(server, 'generated', request(
+                playback_session='another-session', retry_source='1', duration=250))
+        assert failure.value.detail['code'] == 'playback_duration_mismatch'
+    provider.assert_not_called()
+
+
+def test_verified_playback_reports_upstream_denial_before_recording_validation(monkeypatch):
+    import requests
+    from auralis_backend.api.stream_verified_audio import VerifiedAudioCache
+
+    server = SimpleNamespace(stream_info_lock=Lock(), stream_info_cache={})
+    monkeypatch.setenv('NEATIE_VERIFIED_IOS_AUDIO', '1')
+    monkeypatch.setattr(runtime, 'verified_audio', VerifiedAudioCache())
+    monkeypatch.setattr(runtime, 'get_stream_cache', lambda _: cache_module.NullStreamCache())
+    response = requests.Response()
+    response.status_code = 403
+    denied = requests.HTTPError(response=response)
+    stream_sources._mark_failure_stage(denied, 'media_preflight')
+    monkeypatch.setattr(runtime.verified_audio, '_prepare', Mock(side_effect=denied))
+    with pytest.raises(HTTPException) as failure:
+        runtime._proxy_stream(server, 'generated', request(retry_source='1'))
+    assert failure.value.detail['code'] == 'source_blocked'
+    assert failure.value.detail['diagnostics']['http_status'] == 403
+    assert failure.value.detail['diagnostics']['stage'] == 'media_preflight'
+
+
+def test_verified_r2_replay_survives_a_new_reader_and_respects_capacity(monkeypatch, tmp_path):
+    import io
+    from email.utils import formatdate
+    from auralis_backend.api.stream_verified_audio import VerifiedAudio, VerifiedAudioCache
+
+    monkeypatch.setenv('NEATIE_VERIFIED_R2_CACHE', '1')
+    monkeypatch.setenv('NEATIE_VERIFIED_R2_WRITE_ACCESS_KEY_ID', 'fixture-writer')
+    monkeypatch.setenv('NEATIE_VERIFIED_R2_WRITE_SECRET_ACCESS_KEY', 'fixture-writer-secret')
+    monkeypatch.setenv('NEATIE_DIRECT_CACHED_AUDIO', '1')
+    server = SimpleNamespace(
+        AURALIS_STREAM_CACHE_BUCKET='fixture', AURALIS_R2_ACCOUNT_ID='fixture',
+        AURALIS_R2_ACCESS_KEY_ID='fixture-reader', AURALIS_R2_SECRET_ACCESS_KEY='fixture-reader-secret',
+    )
+    objects = {}
+    client = Mock()
+    client.generate_presigned_url.return_value = 'https://fixture.r2.cloudflarestorage.com/object'
+
+    def put(**args):
+        assert args['IfNoneMatch'] == '*'
+        data = args['Body'].read()
+        assert len(data) == args['ContentLength']
+        objects[args['Key']] = {'ContentLength': len(data), 'ContentType': args['ContentType'],
+                                'Metadata': args['Metadata'], 'ETag': '"fixture-etag"',
+                                'Expiration': 'expiry-date="' + formatdate(time.time() + 86400,
+                                                                          usegmt=True) + '"'}
+
+    def head(**args):
+        if args['Key'] not in objects:
+            raise ClientError({'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+        return objects[args['Key']]
+
+    client.list_objects_v2.side_effect = lambda **_: {'Contents': [
+        {'Key': k, 'Size': v['ContentLength']} for k, v in objects.items()]}
+    client.put_object.side_effect = put
+    client.head_object.side_effect = head
+    monkeypatch.setattr(cache_module.boto3, 'client', Mock(return_value=client))
+    reader = cache_module.R2StreamCache(server, read_only=True)
+    monkeypatch.setattr('auralis_backend.api.stream_verified_audio.get_stream_cache', lambda _: reader)
+    local = VerifiedAudioCache()
+    file = tmp_path / 'verified.m4a'
+    file.write_bytes(b'verified')
+    item = VerifiedAudio(file, 8, 123.5, time.monotonic() + 90)
+    local.ready['fixture'] = item
+    local.persist_replay(server, 'fixture', item)
+    local.publisher.shutdown(wait=True)
+    assert list(objects) == ['verified-audio-v1/fixture.bin.aac-v1']
+    fresh_reader = cache_module.R2StreamCache(server, read_only=True)
+    meta = fresh_reader.head_variant('fixture', 'aac-v1')
+    assert cache_module.current_audio_index(meta)
+    assert fresh_reader.direct_delivery('fixture', meta)['delivery_url']
+    assert not fresh_reader.direct_delivery('other', meta)
+    assert not fresh_reader.direct_delivery('fixture', {**meta, 'object_expires_at': time.time() + 5})
+    client.list_objects_v2.side_effect = None
+    client.list_objects_v2.return_value = {'IsTruncated': True}
+    assert not local.writer.publish_verified_audio('other', io.BytesIO(b'other'), 5, 123.5)
+    client.put_object.assert_called_once()
+
+
+@pytest.mark.parametrize('same_lease', [False, True])
+def test_cold_retry_restarts_verification_from_a_new_lease(monkeypatch, tmp_path, same_lease):
+    import requests
+    from auralis_backend.api.stream_verified_audio import VerifiedAudio, VerifiedAudioCache
+
+    server = SimpleNamespace(stream_info_lock=Lock(), stream_info_cache={})
+    local_cache = VerifiedAudioCache()
+    old = {'url': 'https://media.example/old', 'duration': 123.5}
+    new = old if same_lease else {**old, 'url': 'https://media.example/new'}
+    denied = requests.Response()
+    denied.status_code = 403
+    calls = []
+
+    def transfer(_server, _video_id, info):
+        calls.append(info['url'])
+        if info['url'] == old['url']:
+            yield b'incomplete-old-data'
+            try:
+                denied.raise_for_status()
+            except requests.HTTPError as error:
+                raise stream_sources.PlaybackSourceExpired('media denied') from error
+        yield b'complete-new-data'
+
+    def verify(source):
+        data = b''.join(source())
+        path = tmp_path / 'verified.m4a'
+        path.write_bytes(data)
+        return VerifiedAudio(path, len(data), 123.5, time.monotonic() + 60)
+
+    monkeypatch.setenv('NEATIE_VERIFIED_IOS_AUDIO', '1')
+    monkeypatch.setattr(runtime, 'verified_audio', local_cache)
+    monkeypatch.setattr(local_cache, '_prepare', verify)
+    monkeypatch.setattr(runtime, 'get_stream_cache', lambda _: SimpleNamespace(
+        backend_name='none', enabled=False, head=lambda _: None))
+    monkeypatch.setattr(core, 'preferred_cached_audio', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime, 'prepared_cached_object', lambda *args: None)
+    monkeypatch.setattr(runtime, 'get_cached_stream_chunk', lambda *args: None)
+    monkeypatch.setattr(runtime, 'get_stream_info', Mock(return_value=old))
+    monkeypatch.setattr(runtime, 'refresh_stream_info', Mock(return_value=new))
+    monkeypatch.setattr(runtime, 'iter_upstream_stream', transfer)
+    playback_request = request(retry_source='1', duration=123, range='bytes=0-1')
+    if same_lease:
+        with pytest.raises(HTTPException) as failure:
+            runtime._proxy_stream(server, 'fixture', playback_request)
+        assert failure.value.status_code == 410
+        assert calls == [old['url']]
+        assert local_cache.find('fixture') is None
+    else:
+        response = runtime._proxy_stream(server, 'fixture', playback_request)
+        with response.opened_source as handle:
+            assert handle.read() == b'complete-new-data'
+        assert calls == [old['url'], new['url']]
+    runtime.refresh_stream_info.assert_called_once_with(server, 'fixture')
+
+
+@pytest.fixture
+def setup(monkeypatch):
+    monkeypatch.setenv('NEATIE_DIRECT_CACHED_AUDIO','1')
+    cache=backend();head=audio('aac-v1');head['content_length']=1024
+    server=SimpleNamespace(stream_info_lock=Lock(),stream_info_cache={})
+    monkeypatch.setattr(runtime,'get_stream_cache',lambda _:cache)
+    monkeypatch.setattr(core,'preferred_cached_audio',lambda *a,**kw:dict(head))
+    monkeypatch.setattr(core,'schedule_cached_audio_repair',lambda *a,**kw:None)
+    return cache,head,server
+
+def test_initial_range_redirect_pins_exact_cached_object_without_reading_audio(setup):
+    cache,head,server=setup
+    response=runtime._proxy_stream(server,'generated',request(range='bytes=0-1'))
+    assert response.status_code==307 and response.headers['cache-control']=='no-store'
+    assert response.headers['location'].startswith('https://')
+    assert server.stream_info_cache['selected:generated-session:generated']['payload']['cached_object']==head
+    cache._client.get_object.assert_not_called()
+    # A continuation retains the first file even if current cache preference changes.
+    response=runtime._proxy_stream(server,'generated',request(range='bytes=128-255'))
+    assert response.status_code==307
+    assert cache._client.generate_presigned_url.call_count==1
+
+def test_pinned_cache_path_skips_source_lookup():
+    video = 'fixture0001'
+    pinned = request(source_id=video, cache_variant='aac-v1', cache_version='v1-' + 'a' * 32)
+    with patch.object(runtime, 'playback_source_candidates') as lookup, \
+         patch.object(runtime, 'proxy_stream') as deliver:
+        assert runtime.playback_stream(None, video, pinned) is deliver.return_value
+    lookup.assert_not_called()
+    deliver.assert_called_once_with(None, video, pinned)
+
+
+def test_unknown_session_continuation_cannot_redirect_to_a_new_file(setup):
+    cache,_,server=setup
+    with pytest.raises(HTTPException) as failure:
+        runtime._proxy_stream(server,'generated',request(range='bytes=128-255'))
+    assert failure.value.status_code==410
+    cache._client.generate_presigned_url.assert_not_called()
+
+@pytest.mark.parametrize('mode',['legacy-client','disabled','unverified'])
+def test_ineligible_redirect_preserves_existing_relay(setup,monkeypatch,mode):
+    cache,head,server=setup
+    if mode=='disabled':monkeypatch.delenv('NEATIE_DIRECT_CACHED_AUDIO')
+    if mode=='unverified':head['metadata']={}
+    class RelayReached(HTTPException):
+        def __init__(self):super().__init__(status_code=418,detail='fixture relay reached')
+    monkeypatch.setattr(core,'schedule_cached_audio_repair',Mock(side_effect=RelayReached))
+    with pytest.raises(RelayReached):
+        runtime._proxy_stream(server,'generated',request(direct_cached='' if mode=='legacy-client' else '1'))
+
+def test_pinned_live_representation_is_not_replaced_by_a_cached_redirect(setup):
+    cache,_,server=setup
+    with pytest.raises(HTTPException) as failure:
+        runtime._proxy_stream(server,'generated',request(stream_version='a'*64))
+    assert failure.value.status_code==410
+    cache._client.generate_presigned_url.assert_not_called()

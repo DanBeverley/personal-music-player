@@ -7,20 +7,15 @@ import 'web_player.dart';
 
 /// Presentation for Android's existing /lyrics contract; shares the live player.
 class LyricsPanel extends StatefulWidget {
-  const LyricsPanel(
-      {super.key,
-      required this.player,
-      this.onClose,
-      this.onAsk,
-      this.onAskLine,
-      this.active = true,
-      this.minimalHeader = false});
+  const LyricsPanel({
+    super.key,
+    required this.player,
+    required this.onAskLine,
+    this.active = true,
+  });
   final WebPlayer player;
-  final VoidCallback? onClose;
-  final VoidCallback? onAsk;
-  final ValueChanged<String?>? onAskLine;
+  final ValueChanged<String?> onAskLine;
   final bool active;
-  final bool minimalHeader;
   @override
   State<LyricsPanel> createState() => _LyricsPanelState();
 }
@@ -90,15 +85,21 @@ class _LyricsPanelState extends State<LyricsPanel> {
           active >= lineKeys.length) return;
       final context = lineKeys[active].currentContext;
       final line = context?.findRenderObject();
-      if (context != null && line != null && line.attached &&
+      if (context != null &&
+          line != null &&
+          line.attached &&
           _lyricsScroll.hasClients) {
         // Following a line must only move the lyrics, even inside Now Playing.
-        unawaited(_lyricsScroll.position.ensureVisible(line,
+        unawaited(
+          _lyricsScroll.position.ensureVisible(
+            line,
             alignment: .5,
             duration: MediaQuery.disableAnimationsOf(context)
                 ? Duration.zero
                 : const Duration(milliseconds: 400),
-            curve: Curves.easeInOutCubic));
+            curve: Curves.easeInOutCubic,
+          ),
+        );
       }
     });
   }
@@ -173,46 +174,40 @@ class _LyricsPanelState extends State<LyricsPanel> {
     return Padding(
       key: lineKeys[index],
       padding: const EdgeInsets.symmetric(vertical: 5),
-      child: AnimatedContainer(
-        duration: motion,
-        curve: Curves.easeOutCubic,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(8),
-          color: NeatieDesign.accent.withValues(alpha: highlighted ? .10 : 0),
-        ),
-        child: TextButton(
-          style: TextButton.styleFrom(
-            alignment: Alignment.centerLeft,
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      child: TextButton(
+        style: TextButton.styleFrom(
+          alignment: Alignment.centerLeft,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8),
           ),
-          onPressed: canSeek
-              ? () => widget.player.seek(start.toDouble() / 1000)
-              : null,
-          child: AnimatedSlide(
-            offset: highlighted && motion != Duration.zero
-                ? const Offset(.022, 0)
-                : Offset.zero,
+          padding: const EdgeInsets.symmetric(vertical: 10),
+        ),
+        onPressed:
+            canSeek ? () => widget.player.seek(start.toDouble() / 1000) : null,
+        child: AnimatedSlide(
+          offset: highlighted && motion != Duration.zero
+              ? const Offset(.022, 0)
+              : Offset.zero,
+          duration: motion,
+          curve: Curves.easeOutCubic,
+          child: AnimatedDefaultTextStyle(
             duration: motion,
             curve: Curves.easeOutCubic,
-            child: AnimatedDefaultTextStyle(
-              duration: motion,
-              curve: Curves.easeOutCubic,
-              style: const TextStyle(
-                      fontFamily: 'NeatieSans',
-                      fontSize: 23,
-                      height: 1.4,
-                      fontWeight: FontWeight.w600)
-                  .copyWith(
-                color: !synced
-                    ? NeatieDesign.ink
-                    : highlighted
-                        ? NeatieDesign.accent
-                        : NeatieDesign.muted,
-              ),
-              child: Text('${line['text']}'),
+            style: TextStyle(
+              fontFamily: 'NeatieSans',
+              fontSize:
+                  (MediaQuery.sizeOf(context).width * .02).clamp(19.0, 31.0),
+              height: 1.35,
+              letterSpacing: -.8,
+              fontWeight: FontWeight.w800,
+            ).copyWith(
+              color: !synced
+                  ? NeatieDesign.ink
+                  : highlighted
+                      ? NeatieDesign.accent
+                      : const Color(0xff868681),
             ),
+            child: Text('${line['text']}'),
           ),
         ),
       ),
@@ -226,95 +221,63 @@ class _LyricsPanelState extends State<LyricsPanel> {
         : const Duration(milliseconds: 290);
     final currentLines = lines;
     final hasLyrics = data['has_lyrics'] == true && currentLines.isNotEmpty;
-    final ask = widget.onAskLine == null
-        ? widget.onAsk
-        : () {
-            final line = active >= 0 && active < currentLines.length
-                ? currentLines[active]['text']?.toString()
-                : null;
-            widget.onAskLine!(line);
-          };
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      if (widget.minimalHeader)
-        Align(
-            alignment: Alignment.centerRight,
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              if (ask != null)
-                IconButton(
-                    tooltip: 'Ask about the lyrics',
-                    iconSize: 18,
-                    onPressed: ask,
-                    icon: const Icon(Icons.auto_awesome_outlined)),
-              TooltipVisibility(
-                  visible: widget.active,
-                  child: IconButton(
-                      tooltip: 'Close lyrics',
-                      iconSize: 16,
-                      onPressed: () {
-                        Tooltip.dismissAllToolTips();
-                        (widget.onClose ?? () => Navigator.pop(context))();
-                      },
-                      icon: const Icon(Icons.close)))
-            ]))
-      else
-        Padding(
-            padding: const EdgeInsets.fromLTRB(24, 12, 16, 12),
-            child: Row(children: [
-              Expanded(
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                    Text('Lyrics', style: NeatieDesign.display(28)),
-                    Text('${widget.player.current?['title'] ?? ''}',
-                        maxLines: 1, overflow: TextOverflow.ellipsis),
-                    if (hasLyrics)
-                      Text(
-                          '${synced ? 'Synced lyrics' : 'Lyrics'}${data['source'] == null ? '' : ' · ${data['source']}'}',
-                          style: const TextStyle(
-                              color: NeatieDesign.muted, fontSize: 12)),
-                  ])),
+    void ask() {
+      final line = active >= 0 && active < currentLines.length
+          ? currentLines[active]['text']?.toString()
+          : null;
+      widget.onAskLine(line);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+                child: Text('Lyrics',
+                    style: NeatieDesign.display(
+                        MediaQuery.sizeOf(context).width > 1000 ? 32 : 24))),
+            if (synced)
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                    shape: const StadiumBorder(),
+                    minimumSize: const Size(0, 42)),
+                onPressed: () {
+                  setState(() => follow = !follow);
+                  if (follow) _scroll();
+                },
+                icon: const Icon(Icons.graphic_eq, size: 17),
+                label: Text(follow ? 'Following' : 'Follow'),
+              ),
+            if (failed)
               IconButton(
                   tooltip: 'Retry lyrics',
-                  onPressed: loading ? null : () => _load(refresh: true),
+                  onPressed: () => _load(refresh: true),
                   icon: const Icon(Icons.refresh)),
-              if (ask != null)
-                IconButton(
-                  tooltip: 'Behind the lyrics',
-                  onPressed: ask,
-                  icon: const Icon(Icons.forum_outlined),
-                ),
-              IconButton(
-                  tooltip: 'Close lyrics',
-                  onPressed: widget.onClose ?? () => Navigator.pop(context),
-                  icon: const Icon(Icons.close)),
-            ])),
-      if (synced && !follow)
-        Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-                onPressed: () {
-                  setState(() => follow = true);
-                  _scroll();
-                },
-                child: const Text('Follow lyrics'))),
-      Expanded(
+          ],
+        ),
+        Expanded(
           child: loading
               ? const Center(
-                  child:
-                      NeatieLoading(label: 'Finding lyrics', showLabel: true))
+                  child: NeatieLoading(
+                    label: 'Finding lyrics',
+                    showLabel: true,
+                  ),
+                )
               : !hasLyrics
                   ? Center(
                       child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Text(
-                              failed
-                                  ? (widget.minimalHeader
-                                      ? 'Lyrics are unavailable right now. Please try again later.'
-                                      : 'Lyrics are unavailable right now. Tap Retry to try again.')
-                                  : data['lyrics_status'] == 'instrumental'
-                                      ? 'This recording is instrumental.'
-                                      : 'No lyrics found for this recording.',
-                              textAlign: TextAlign.center)))
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          failed
+                              ? 'Lyrics are unavailable right now. Tap Retry to try again.'
+                              : data['lyrics_status'] == 'instrumental'
+                                  ? 'This recording is instrumental.'
+                                  : 'No lyrics found for this recording.',
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    )
                   : NotificationListener<UserScrollNotification>(
                       onNotification: (notification) {
                         if (follow &&
@@ -323,16 +286,57 @@ class _LyricsPanelState extends State<LyricsPanel> {
                         }
                         return false;
                       },
-                      child: SingleChildScrollView(
-                          controller: _lyricsScroll,
-                          primary: false,
-                          padding: const EdgeInsets.fromLTRB(24, 16, 24, 40),
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                for (var i = 0; i < currentLines.length; i++)
-                                  _line(currentLines[i], i, motion),
-                              ])))),
-    ]);
+                      child: LayoutBuilder(
+                          builder: (_, bounds) => ShaderMask(
+                              blendMode: BlendMode.dstIn,
+                              shaderCallback: (rect) => const LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: [
+                                        Colors.transparent,
+                                        Colors.black,
+                                        Colors.black,
+                                        Colors.transparent
+                                      ],
+                                      stops: [
+                                        0,
+                                        .15,
+                                        .85,
+                                        1
+                                      ]).createShader(rect),
+                              child: SingleChildScrollView(
+                                controller: _lyricsScroll,
+                                physics: synced && follow
+                                    ? const NeverScrollableScrollPhysics()
+                                    : null,
+                                primary: false,
+                                padding: EdgeInsets.symmetric(
+                                    vertical: synced && follow
+                                        ? bounds.maxHeight * .46
+                                        : bounds.maxHeight * .13),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    for (var i = 0;
+                                        i < currentLines.length;
+                                        i++)
+                                      _line(currentLines[i], i, motion),
+                                  ],
+                                ),
+                              ))),
+                    ),
+        ),
+        Align(
+            alignment: Alignment.centerRight,
+            child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                    shape: const StadiumBorder(),
+                    minimumSize: const Size(0, 42)),
+                onPressed: ask,
+                icon: const Icon(Icons.lyrics_outlined, size: 17),
+                label: const Text('Behind the Line'))),
+      ],
+    );
   }
 }

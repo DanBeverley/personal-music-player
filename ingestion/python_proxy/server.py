@@ -8,6 +8,7 @@ from concurrent.futures import (
     as_completed,
     wait,
 )
+from functools import lru_cache
 from threading import BoundedSemaphore, Event, Lock, Thread
 from typing import Any, Dict, List, Optional
 
@@ -66,17 +67,25 @@ try:
 except Exception:
     psycopg = None
 
-try:
-    from langgraph_assistant import (
-        langgraph_runtime_available,
-        run_langgraph_assistant,
-    )
-except Exception as exc:
-    def langgraph_runtime_available() -> bool:
-        return False
+@lru_cache(maxsize=1)
+def _load_langgraph_assistant():
+    try:
+        import langgraph_assistant
+    except Exception:
+        return None
+    return langgraph_assistant
 
-    def run_langgraph_assistant(req: Any, deps: Dict[str, Any]):
-        raise RuntimeError(f"LangGraph assistant import failed: {exc}")
+
+def langgraph_runtime_available() -> bool:
+    assistant = _load_langgraph_assistant()
+    return assistant is not None and assistant.langgraph_runtime_available()
+
+
+def run_langgraph_assistant(req: Any, deps: Dict[str, Any]):
+    assistant = _load_langgraph_assistant()
+    if assistant is None:
+        raise RuntimeError("LangGraph assistant is unavailable")
+    return assistant.run_langgraph_assistant(req, deps)
 
 from auralis_backend.details.detail_runtime import (
     build_album_details_payload as _detail_build_album_details_payload,

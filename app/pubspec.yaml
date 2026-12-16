@@ -40,9 +40,6 @@ flutter:
     - family: NeatieSans
       fonts:
         - asset: assets/fonts/Manrope.ttf
-    - family: NeatieDisplay
-      fonts:
-        - asset: assets/fonts/DMSerifDisplay.ttf
   assets:
     - assets/mix_covers/
     - path: assets/branding/neatie_3rd.png

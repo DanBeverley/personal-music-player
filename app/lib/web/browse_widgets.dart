@@ -1,6 +1,25 @@
 import 'package:flutter/material.dart';
 import 'design_system.dart';
 
+const songPlaylistIcon = Icons.playlist_add_rounded;
+const songNextIcon = Icons.playlist_play;
+const songPlaylistLabel = 'Add to playlist';
+const songNextLabel = 'Play next';
+
+String songDownloadLabel(Map<String, dynamic> track) =>
+    track['offline_download_allowed'] == true
+        ? 'Download song'
+        : 'Save for offline…';
+
+String songLikeLabel(bool liked) => liked ? 'Remove from likes' : 'Add to likes';
+
+PopupMenuItem<VoidCallback> songMenuItem(
+  String label,
+  VoidCallback action, {
+  bool enabled = true,
+}) =>
+    PopupMenuItem(value: action, enabled: enabled, child: Text(label));
+
 abstract final class BrowsePalette {
   static const paper = NeatieDesign.background;
   static const ink = NeatieDesign.ink;
@@ -144,7 +163,9 @@ class BrowseHero extends StatelessWidget {
               maxLines: artist ? 2 : 3,
               overflow: TextOverflow.ellipsis,
               style: NeatieDesign.display(narrow
-                      ? (compact ? 30 : 44)
+                      ? (NeatieDesign.isMobile(context)
+                          ? (compact ? 23 : 30)
+                          : (compact ? 30 : 44))
                       : (artist
                           ? (spotlight ? 42 : 82)
                           : compact
@@ -399,13 +420,17 @@ class BrowseSectionHeading extends StatelessWidget {
   final String? caption;
   final Widget? action;
   @override
-  Widget build(BuildContext context) => Padding(
-      padding: const EdgeInsets.only(top: 36, bottom: 18),
+  Widget build(BuildContext context) {
+    final mobile = NeatieDesign.isMobile(context);
+    return Padding(
+      padding: mobile
+          ? const EdgeInsets.only(top: 22, bottom: 12)
+          : const EdgeInsets.only(top: 36, bottom: 18),
       child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
         Expanded(
             child:
                 Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(title, style: NeatieDesign.display(28)),
+          Text(title, style: NeatieDesign.display(mobile ? 20 : 28)),
           if (caption != null) ...[
             const SizedBox(height: 6),
             Text(caption!,
@@ -414,6 +439,7 @@ class BrowseSectionHeading extends StatelessWidget {
         ])),
         if (action != null) action!,
       ]));
+  }
 }
 
 class BrowsePageStack extends StatelessWidget {

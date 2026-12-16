@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import time
 import traceback
@@ -12,6 +13,12 @@ from auralis_backend.storage.postgres import ensure_backend_schema
 
 
 def main() -> int:
+    if sys.platform == "linux":
+        try:
+            # Yield CPU to interactive requests when both processes are runnable.
+            os.nice(max(0, 5 - os.nice(0)))
+        except OSError:
+            print("Could not lower recommendation worker CPU priority", file=sys.stderr)
     server = resolve_server()
     ensure_backend_schema()
     print("Auralis Recommendation Worker")

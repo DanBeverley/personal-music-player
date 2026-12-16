@@ -9,6 +9,18 @@ import 'playback_diagnostics.dart';
 import 'diagnostic_archive.dart';
 import '../logic/track_metadata.dart';
 
+const _segmented = bool.fromEnvironment('NEATIE_DEMAND_DRIVEN') &&
+    bool.fromEnvironment('NEATIE_HLS_PRIMARY', defaultValue: true);
+
+@JS('neatieHls.attach')
+external bool _attachHls(web.HTMLAudioElement audio, String url, JSFunction changed);
+@JS('neatieHls.release')
+external void _releaseHls(web.HTMLAudioElement audio);
+@JS('neatieHls.managed')
+external bool _managedHls(web.HTMLAudioElement audio);
+@JS('neatieHls.play')
+external JSPromise<JSAny?> _playHls(web.HTMLAudioElement audio);
+
 extension type _MediaAction(JSObject _) implements JSObject {
   external double? get seekTime;
   external double? get seekOffset;
@@ -314,6 +326,7 @@ class BrowserAudio extends PlaybackPort {
       _sourceAssignments = _sourceReloads = 0;
       _expectedDuration = 0;
       _progress.stop(PlaybackPhase.idle);
+      if (_segmented) _releaseHls(element);
       element.removeAttribute('src');
       element.textContent = '';
       _typedSource = null;
@@ -561,11 +574,16 @@ class BrowserAudio extends PlaybackPort {
             requests.isNotEmpty &&
             requests.last is Map) {
           final last = requests.last as Map;
-          final code = last['failureCode'];
-          if (last['status'] is num &&
-              last['status'] >= 400 &&
+          final code = last['failureCode'] == 'source_blocked' &&
+                  last['verificationRequired'] == true
+              ? 'provider_verification'
+              : last['failureCode'];
+          final rejected = last['status'] is num && last['status'] >= 400 ||
+              code == 'playback_source_expired' && last['result'] == 'delivery_failed';
+          if (rejected &&
               const {
                 'source_blocked',
+                'provider_verification',
                 'video_unavailable',
                 'format_unavailable',
                 'preparation_busy',
@@ -573,6 +591,7 @@ class BrowserAudio extends PlaybackPort {
                 'stream_failed',
                 'playback_source_expired',
                 'playback_source_missing',
+                'playback_duration_mismatch',
                 'playback_sources_failed'
               }.contains(code) &&
               _sourceFailureCode != code) {
@@ -628,7 +647,7 @@ class BrowserAudio extends PlaybackPort {
         ..sort((a, b) => a.startTime.compareTo(b.startTime));
       if (entries.isEmpty)
         return {'resourceTimingCount': 0, 'resourceEntriesCompletedOnly': true};
-      final latest = entries.last as web.PerformanceResourceTiming;
+      final latest = entries.last;
       final server = <String, web.PerformanceServerTiming>{};
       var timingSupported = false;
       try {
@@ -1153,6 +1172,7 @@ class BrowserAudio extends PlaybackPort {
           PlaybackStartFailure.interrupted, 'stage-cancelled'));
     }
     candidate.element.pause();
+    if (_segmented) _releaseHls(candidate.element);
     candidate.element.removeAttribute('src');
     candidate.element.textContent = '';
     candidate.element.load();
@@ -1212,7 +1232,13 @@ class BrowserAudio extends PlaybackPort {
     }).toJS;
     candidate.canPlay = ((web.Event event) {
       if (requireRunway ? _hasHandoffRunway(audio) : event.type == 'canplay') {
-        finish();
+        if (!uri.path.startsWith('/playback/stream/window/') &&
+            trackDurationDisagrees(trackDurationSeconds(track), audio.duration)) {
+          finish(const PlaybackStartException(
+              PlaybackStartFailure.failed, 'duration-mismatch'));
+        } else {
+          finish();
+        }
       }
     }).toJS;
     candidate.error = ((web.Event _) => finish(const PlaybackStartException(
@@ -1239,7 +1265,7 @@ class BrowserAudio extends PlaybackPort {
     _resourceAttempts[trace] =
         (source: candidate.source?.src ?? audio.src, start: candidate.start, end: null);
     _trimResourceAttempts();
-    audio.load();
+    if (!_segmented || !_managedHls(audio)) audio.load();
     record('stage-start', {'candidateTraceId': trace,
       'requestedTrack': extractTrackId(track),
       'candidateMediaType': candidate.declaredMediaType});
@@ -1307,7 +1333,7 @@ class BrowserAudio extends PlaybackPort {
     try {
       candidate.playCallMs = candidate.watch.elapsedMilliseconds;
       await Future.any<void>([
-        candidate.element.play().toDart.then<void>((_) {}),
+        (_segmented ? _playHls(candidate.element).toDart : candidate.element.play().toDart).then<void>((_) {}),
         candidate.sourceFailed.future.then((_) => throw const PlaybackStartException(
             PlaybackStartFailure.failed, 'stage-media-error')),
         candidate.cancelled.future.then((_) =>
@@ -1363,6 +1389,7 @@ class BrowserAudio extends PlaybackPort {
     for (final entry in _listeners.entries) {
       element.addEventListener(entry.key, entry.value);
     }
+    if (_segmented) _releaseHls(previous);
     previous.removeAttribute('src');
     previous.textContent = '';
     previous.load();
@@ -1451,6 +1478,7 @@ class BrowserAudio extends PlaybackPort {
     _session = uri.queryParameters['playback_session'] ??
         '${DateTime.now().microsecondsSinceEpoch}-$_attempt';
     if (adopting == null) {
+      if (_segmented) _releaseHls(element);
       element.removeAttribute('src');
       element.textContent = '';
     }
@@ -1466,7 +1494,7 @@ class BrowserAudio extends PlaybackPort {
     _resourceAttempts[_traceId] =
         (source: _expectedSource, start: _performanceStart, end: null);
     _trimResourceAttempts();
-    if (adopting == null) element.load();
+    if (adopting == null && (!_segmented || !_managedHls(element))) element.load();
     record('load', {
       'sourceMutationReason': adopting == null ? 'track-load' : 'staged-handoff'
     });
@@ -1475,6 +1503,9 @@ class BrowserAudio extends PlaybackPort {
 
   web.HTMLSourceElement? _assignSource(web.HTMLAudioElement target, Uri uri,
       String? mimeType, void Function(web.HTMLSourceElement) onError) {
+    if (_segmented && _attachHls(target, uri.toString(), ((String src) {
+      if (identical(target, element)) _expectedSource = src;
+    }).toJS)) return null;
     if (const {'audio/mp4', 'audio/webm', 'audio/mpeg', 'audio/ogg', 'audio/wav'}
             .contains(mimeType) &&
         target.canPlayType(mimeType!).isNotEmpty) {
@@ -1669,7 +1700,7 @@ class BrowserAudio extends PlaybackPort {
     try {
       _nativePlayCallMs ??= _loadWatch?.elapsedMilliseconds;
       _nativePlayWallAt ??= DateTime.now();
-      final pending = element.play().toDart;
+      final pending = _segmented ? _playHls(element).toDart : element.play().toDart;
       _updateSession();
       _watchdog?.cancel();
       // Observation only: this timer does not keep a background page alive.
@@ -1993,6 +2024,7 @@ class BrowserAudio extends PlaybackPort {
       web.window.navigator.mediaSession.setActionHandler(action, null);
     }
     element.pause();
+    if (_segmented) _releaseHls(element);
     element.removeAttribute('src');
     element.textContent = '';
     element.load();

@@ -127,6 +127,11 @@ class HomeFeedApi:
             action = "promoted_prepared" if promoted else "preparing_initial"
 
         _home_stage(trace, 'promotion', promotion_started)
+        if asynchronous_refresh and state.active_version > refresh_from_version and not promoted:
+            return self._serve_or_prepare(
+                request, state, request_id=request_id, action="served_active",
+                reason="refresh_version_advanced", trace=trace,
+            )
         if promoted:
             self._replenish_after_delivery(request, state, reason="post_promotion",
                                           background_tasks=background_tasks)
@@ -140,11 +145,9 @@ class HomeFeedApi:
             )
 
         if force and state.active_artifact_id and not state.ready_artifact_ids:
-            # New clients retain the user's intent and follow metadata status.
-            # Preparation uses the existing post-response owner, not a second
-            # job or an eight-second blocking request on every poll.
-            if not asynchronous_refresh:
-                self._ensure_successors(request, state, reason="pull_to_refresh")
+            # Acknowledge a manual refresh only after its urgent job is saved.
+            # Routine replenishment deduplication must not swallow the click.
+            self._ensure_successors(request, state, reason="pull_to_refresh")
             wait_ms = 0 if asynchronous_refresh else self._refresh_wait_ms(request)
             deadline = time.monotonic() + wait_ms / 1000.0
             while wait_ms > 0 and time.monotonic() < deadline:
@@ -166,13 +169,13 @@ class HomeFeedApi:
                         )
             action = "unchanged_no_rotation"
 
-        self._replenish_after_delivery(
-            request,
-            state,
-            reason=('pull_to_refresh' if asynchronous_refresh else
-                    "launch_missing_successor" if launch else "serve_replenish"),
-            background_tasks=background_tasks,
-        )
+        else:
+            self._replenish_after_delivery(
+                request, state,
+                reason=("pull_to_refresh" if asynchronous_refresh else
+                        "launch_missing_successor" if launch else "serve_replenish"),
+                background_tasks=background_tasks,
+            )
         return self._serve_or_prepare(
             request,
             state,
@@ -289,8 +292,6 @@ class HomeFeedApi:
         # Status must not decode the same full bundles a second time.
         complete_bundle_ids = list(state.ready_artifact_ids)
         depth = len(complete_bundle_ids)
-        compose_active = self._repositories.jobs.has_runnable(
-            state.user_scope_id, job_types=(HomeJobType.COMPOSE_FEED,))
         latest_compose = self._repositories.jobs.latest_for_type(
             state.user_scope_id, HomeJobType.COMPOSE_FEED)
         blocked_reason = ""
@@ -305,11 +306,9 @@ class HomeFeedApi:
             "ready"
             if depth
             else "building"
-            if compose_active
+            if active_jobs
             else "blocked"
             if blocked_reason
-            else "building"
-            if active_jobs
             else "idle"
         )
         return {
@@ -329,7 +328,7 @@ class HomeFeedApi:
             "ready_feed_session_ids": complete_bundle_ids,
             "queue_build_inflight": phase == "building",
             "background_supply_inflight": active_jobs,
-            "preparation_blocked_reason": blocked_reason if not depth else "",
+            "preparation_blocked_reason": blocked_reason if phase == "blocked" else "",
             "queue_phase": phase,
             "preparation_state": phase,
             "prepared_candidate_available": bool(state.ready_artifact_ids),
@@ -508,7 +507,7 @@ class HomeFeedApi:
         )
         restore_home_artist_reserve(artifact)
         artifact = self._visible_artifact(artifact)
-        _attach_inventory_portraits(artifact.rows, None, self._server)
+        _attach_inventory_portraits(artifact.rows, self._server)
         artifact.rows = qualify_home_artist_rows(artifact.rows)
         if not stale_fallback:
             exposure_started = time.perf_counter()
@@ -555,7 +554,7 @@ class HomeFeedApi:
             raise HTTPException(status_code=404, detail="Discovery row is not available")
         restore_home_artist_reserve(artifact)
         artifact = self._visible_artifact(artifact)
-        _attach_inventory_portraits(artifact.rows, None, self._server)
+        _attach_inventory_portraits(artifact.rows, self._server)
         artifact.rows = qualify_home_artist_rows(artifact.rows)
         attach_mix_covers(self._server, artifact.rows)
         response = row_page_response_from_artifact(

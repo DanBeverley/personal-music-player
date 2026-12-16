@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 from ..storage.postgres import db_available, get_connection
 from .feature_store import (
     SCENE_GRAPH_VERSION,
+    _json_loads,
     ensure_feature_schema,
     hot_runtime_cache_get,
     hot_runtime_cache_put,
@@ -16,18 +17,6 @@ from .feature_store import (
     request_runtime_cache_put,
 )
 from .store_runtime import open_recommendation_store_connection
-
-
-def _json_loads(value: Any) -> Dict[str, Any]:
-    if isinstance(value, dict):
-        return dict(value)
-    if not value:
-        return {}
-    try:
-        parsed = json.loads(value)
-    except Exception:
-        return {}
-    return dict(parsed) if isinstance(parsed, dict) else {}
 
 
 def _json_dumps(value: Any) -> str:

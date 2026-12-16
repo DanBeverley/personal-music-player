@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from . import stream_hls
+from .acquisition_budget import demand_driven, successor_request
+
 import json
+import math
 import os
 import re
 import sys
@@ -14,10 +18,12 @@ from threading import BoundedSemaphore, Lock
 from typing import Any
 
 import yt_dlp
+from requests import RequestException
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse, Response, RedirectResponse
 
 from .stream_cache import (
+    cached_audio_duration,
     cached_response_headers,
     cached_resource_version,
     cached_variant,
@@ -51,6 +57,9 @@ from .stream_core_runtime import (
     record_resolution_metrics,
     schedule_cached_audio_repair,
 )
+from .stream_sources import _remember_selected_stream, refresh_stream_info, verified_foreground_start
+from .stream_verified_audio import MAX_AUDIO_BYTES, verified_audio, VerifiedAudioBusy
+from . import stream_longform, stream_hybrid, continuity
 
 # Short-lived, bounded operational traces addressed by an opaque browser token.
 # No URLs, credentials, account IDs, database writes or unbounded event lists.
@@ -494,6 +503,7 @@ def prepare_playback_tracks(
     *,
     limit: int,
     current_track_key: str | None = None,
+    current_track_identity: dict | None = None,
     active_queue: bool = False,
     defer_all_chunks: bool = False,
     cached_only: bool = False,
@@ -514,6 +524,14 @@ def prepare_playback_tracks(
         ordered.insert(0, current_track_key)
 
     selected = playback_source_candidates_batch(server, ordered)
+    if (not cached_only and not defer_all_chunks and current_track_key in ordered
+            and not selected.get(current_track_key) and current_track_identity
+            and current_track_identity.get('track_key') == current_track_key):
+        try:
+            selected[current_track_key] = [playback_resolve(server, **current_track_identity)]
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
     if cached_only:
         cache = get_stream_cache(server)
         if cache.backend_name != 'r2':
@@ -574,7 +592,7 @@ def prepare_playback_tracks(
             list(youtube_first.values()),
             limit=len(youtube_first) or 1,
             current_video_id=youtube_first.get(current_track_key or ""),
-            active_queue=active_queue,
+            active_queue=active_queue and not defer_all_chunks,
             defer_all_chunks=defer_all_chunks,
             preferred_cached_variant=preferred_cached_variant,
         )
@@ -818,6 +836,8 @@ def proxy_stream(server: Any, video_id: str, request: Request):
             result = 'complete'
         except Exception as exc:
             result = type(exc).__name__
+            if trace is not None and isinstance(exc, PlaybackSourceExpired):
+                trace['failureCode'] = 'playback_source_expired'
             raise
         finally:
             # The measured wrapper owns the underlying audio iterator. Closing
@@ -837,6 +857,184 @@ def proxy_stream(server: Any, video_id: str, request: Request):
     return response
 
 
+def _duration_mismatch(expected, observed):
+    try:
+        expected, observed = float(expected), float(observed or 0)
+    except (TypeError, ValueError):
+        return False
+    return (0 < expected <= 86400 and math.isfinite(observed) and observed > 0
+            and abs(expected - observed) > max(12, expected * .10))
+
+
+def _verified_audio_expired():
+    return HTTPException(410, detail={'code': 'playback_source_expired',
+                                     'diagnostics': {'stage': 'verified_audio'}})
+
+
+def _verified_audio_response(server, video_id, request, session, selected, expected, *, ready=None):
+    pinned = (selected or {}).get('verified_audio')
+    item = pinned or ready
+    if item is None:
+        upstream = None
+        opening = None
+        background = request.query_params.get('background', '').lower() in {'1', 'true', 'yes'}
+
+        def read(info, first=None):
+            if _duration_mismatch(expected, info.get('duration')):
+                raise HTTPException(422, detail={'code': 'playback_duration_mismatch',
+                    'diagnostics': {'stage': 'recording_validation'}})
+            prefix = get_cached_stream_chunk(server, video_id)
+            total = (info.get('validation_timings_ms') or {}).get('total_bytes', 0)
+            if _native_hls(request) and total > MAX_AUDIO_BYTES and not stream_chunk_matches(prefix, info):
+                # The in-memory URL can outlive its preflight bytes.
+                data = b''.join(iter_upstream_stream(server, video_id, {**info, 'pinned': True},
+                    end=65535, expected_total_length=total))
+                raise stream_longform.IndexedAudio(stream_longform.parse_mix(video_id, info, data, total))
+            if stream_chunk_matches(prefix, info) and prefix.get('total_length'):
+                data = prefix['bytes']
+                if prefix['total_length'] > MAX_AUDIO_BYTES and _native_hls(request):
+                    mix = stream_longform.parse_mix(video_id, info, data, prefix['total_length'])
+                    raise stream_longform.IndexedAudio(mix)
+                def original():
+                    yield data
+                    if len(data) < prefix['total_length']:
+                        yield from iter_initial_read(server, video_id, info, prefix, len(data))
+
+                if (first is not None and info.get('startup_read_retained')
+                        and info.get('direct_client') == 'default' and not info.get('media_range_signed')):
+                    try:
+                        mix = stream_longform.parse_mix(video_id, info, data, prefix['total_length'])
+                    except ValueError:
+                        pass  # Unsupported indexes use the existing full verification path.
+                    else:
+                        if not _duration_mismatch(expected, mix.duration):
+                            yield from stream_hybrid.tee(mix, original(), first)
+                            return
+                yield from original()
+            else:
+                yield from iter_upstream_stream(server, video_id, {**info, 'pinned': True})
+
+        def source():
+            nonlocal upstream
+            with verified_foreground_start(not background):
+                upstream = selected or get_stream_info(server, video_id, background=background)
+            yield from read(upstream, opening)
+
+        def recover(rejected):
+            status = getattr(getattr(rejected.__cause__, 'response', None), 'status_code', None)
+            if upstream is None or status not in {401, 403}:
+                raise rejected
+            replacement = (refresh_stream_info(server, video_id, background=True) if background
+                           else refresh_stream_info(server, video_id))
+            if stream_representation_key(replacement) == stream_representation_key(upstream):
+                raise rejected
+            trace = playback_trace_context.get()
+            if trace is not None:
+                trace['verificationReacquired'] = True
+            yield from read(replacement)
+
+        def verify(first):
+            nonlocal opening
+            opening = first
+            return verified_audio.prepare(video_id, source, recover, background=background)
+
+        try:
+            if (_native_hls(request) and not background and not selected
+                    and request.query_params.get('retry_source') != '1'):
+                item = _delivery_stage('audioVerificationMs', lambda: stream_hybrid.prepare(video_id, verify))
+            else:
+                item = _delivery_stage('audioVerificationMs', lambda: verify(None))
+        except stream_longform.IndexedAudio as indexed:
+            if not _native_hls(request) or _duration_mismatch(expected, indexed.mix.duration):
+                raise HTTPException(422, detail={'code': 'playback_duration_mismatch'})
+            if (continuity.store and not background and session
+                    and indexed.mix.info.get('direct_client') == 'default'
+                    and not getattr(server, 'AURALIS_YTDLP_COOKIES_PATH', '')):
+                indexed.mix.capture_session = session
+            response = stream_longform.start_mix(indexed.mix)
+            if indexed.mix.read_local:
+                _remember_selected_stream(server, video_id, session,
+                    {'hybrid_location': response.headers['location']}, time.time()+3600)
+            return response
+        except (HTTPException, PlaybackSourceExpired, RequestException):
+            raise
+        except TimeoutError as exc:
+            raise HTTPException(504, detail={'code': 'preparation_timeout'}) from exc
+        except VerifiedAudioBusy as exc:
+            raise HTTPException(503, detail={'code': 'audio_verification_busy'}) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(502, detail={'code': 'audio_verification_failed',
+                'diagnostics': {'stage': 'recording_validation'}}) from exc
+    if _duration_mismatch(expected, item.duration):
+        raise HTTPException(422, detail={'code': 'playback_duration_mismatch',
+            'diagnostics': {'stage': 'recording_validation'}})
+    range_header = request.headers.get('range')
+    bounds = parse_byte_range(range_header, item.size)
+    if range_header and bounds is None:
+        raise HTTPException(416, detail={'code': 'invalid_range'},
+                            headers={'Content-Range': f'bytes */{item.size}'})
+    start, end = bounds or (0, item.size - 1)
+    if (start > 0 and not pinned and not selected) or item.expires <= time.monotonic():
+        raise _verified_audio_expired()
+    try:
+        file = item.path.open('rb')
+    except FileNotFoundError as exc:
+        raise _verified_audio_expired() from exc
+    if not pinned:
+        _remember_selected_stream(server, video_id, session,
+            {'verified_audio': item, 'verified_source_version': request.query_params.get('stream_version', ''),
+             'pinned': True},
+            time.time() + max(0, item.expires - time.monotonic()))
+        if ready is not None and item.size <= MAX_AUDIO_BYTES:
+            verified_audio.persist_replay(server, video_id, item,
+                explicit_retry=request.query_params.get('retry_source') == '1')
+    headers, status = cached_response_headers(
+        {'content_type': 'audio/mp4', 'content_length': item.size, 'backend': 'verified_local'},
+        start=start, end=end, ranged=bool(range_header))
+    trace = playback_trace_context.get()
+    if trace is not None:
+        trace.update(cacheTier='verified_local', verifiedDurationSeconds=round(item.duration, 3))
+
+    def chunks():
+        file.seek(start)
+        remaining = end - start + 1
+        while remaining:
+            chunk = file.read(min(remaining, 65536))
+            if not chunk:
+                raise IOError('Incomplete verified audio file')
+            remaining -= len(chunk)
+            yield chunk
+
+    return _audio_response(chunks(), opened_source=file, headers=headers, status_code=status)
+
+
+def _native_hls(request):
+    agent = request.headers.get('user-agent', '')
+    return (any(device in agent for device in ('iPhone', 'iPad', 'iPod')) or
+            ('Macintosh' in agent and ('Mobile/' in agent or 'Version/' in agent and 'Safari/' in agent)))
+
+
+def _requires_verified_audio(request):
+    if not request.query_params.get('playback_session') or os.environ.get('NEATIE_VERIFIED_IOS_AUDIO') != '1':
+        return False
+    retry = (request.query_params.get('retry_source') == '1'
+             and request.query_params.get('background', '').lower() not in {'1', 'true', 'yes'})
+    return retry or _native_hls(request)
+
+
+def _renew_foreground_source(request):
+    """Allow one fresh standard lease for an interactive, unpinned start."""
+    query = request.query_params
+    return bool(
+        os.environ.get('NEATIE_FOREGROUND_RENEWAL') == '1'
+        and query.get('playback_session')
+        and query.get('background', '').lower() not in {'1', 'true', 'yes'}
+        and not query.get('cache_version')
+        and not query.get('stream_version')
+        and request.headers.get('range', '').lower() in {'', 'bytes=0-', 'bytes=0-1'}
+    )
+
+
 def _proxy_stream(server: Any, video_id: str, request: Request):
     try:
         trace = playback_trace_context.get()
@@ -852,13 +1050,19 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
             raise HTTPException(status_code=422, detail='Invalid playback session')
         # Only an active play session may keep us on an upstream representation.
         # Legacy resolver/preparation entries must not bypass completed audio.
+        continuity.renew_if_expiring(server, video_id, session, request)
         selected = selected_stream_info(server, video_id, session) if session else None
+        if (selected and selected.get('hybrid_location')
+                and not any(request.query_params.get(k) for k in
+                            ('stream_version', 'cache_variant', 'cache_version', 'retry_source'))):
+            return RedirectResponse(selected['hybrid_location'], status_code=302)
         source_version = request.query_params.get('stream_version', '')
         if source_version:
             if (not session or not re.fullmatch(r'[a-f0-9]{64}', source_version)
                     or request.query_params.get('cache_variant') or request.query_params.get('cache_version')):
                 raise HTTPException(status_code=422, detail='Invalid prepared representation')
-            if not selected or stream_representation_key(selected) != source_version:
+            if not selected or (
+                    selected.get('verified_source_version') or stream_representation_key(selected)) != source_version:
                 raise PlaybackSourceExpired('Prepared playback resource is unavailable')
         if selected and selected.get('compatibility'):
             raise PlaybackSourceExpired('Browser capture has been retired; start playback again')
@@ -874,12 +1078,68 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
         preferred = request.query_params.get('preferred_cached_variant', '')
         if preferred not in {'', 'opus-v1', 'aac-v1'}:
             raise HTTPException(status_code=422, detail='Invalid cached preference')
+        retry = (request.query_params.get('retry_source') == '1'
+                 and request.query_params.get('background', '').lower() not in {'1', 'true', 'yes'})
+        mode = request.query_params.get('hls')
+        mse = mode == 'mse'
+        use_hls = (demand_driven() and os.environ.get('NEATIE_HLS_PRIMARY', '1') == '1'
+                   and mode in ('native', 'mse') and session and not retry
+                   and not selected and not variant and not source_version
+                   and (not range_header or range_header.lower().startswith('bytes=0-')))
+        if mse and not use_hls:
+            return Response(status_code=204)
+        verify_audio = _requires_verified_audio(request)
+        expected_duration = request.query_params.get('duration', '0')
+        if selected and selected.get('verified_audio'):
+            return _verified_audio_response(server, video_id, request, session, selected, expected_duration)
+        # Reuse an already verified AAC recording on other web clients too.
+        # Only choose a representation at session start, never during a seek.
+        replay_start = (
+            os.environ.get('NEATIE_SHARED_AAC_REPLAY') == '1'
+            and session and not selected and preferred == 'aac-v1'
+            and (request.query_params.get('background', '').lower() not in {'1', 'true', 'yes'}
+                 or (request.query_params.get('stage_next') == '1'
+                     and re.fullmatch(r'next-[0-9]+-[0-9]+', session)))
+            and (not range_header or range_header.lower().startswith('bytes=0-'))
+        )
+        if (verify_audio or replay_start) and not variant and not (selected or {}).get('cached_object'):
+            ready = verified_audio.find(video_id)
+            if not ready and continuity.store and replay_start:
+                ready = continuity.store.lookup(video_id)
+                if ready and _native_hls(request) and not _duration_mismatch(expected_duration, ready.duration):
+                    with ready.path.open('rb') as file:
+                        mix = stream_longform.parse_mix(video_id, {}, file.read(262144), ready.size)
+                    def read_local(offset, length):
+                        with ready.path.open('rb') as file:
+                            file.seek(offset)
+                            return file.read(length)
+                    mix.read_local = read_local
+                    response = stream_longform.start_mix(mix)
+                    _remember_selected_stream(server, video_id, session,
+                        {'hybrid_location': response.headers['location']}, time.time()+ready.duration+1200)
+                    return response
+            if ready is not None and (verify_audio or not _duration_mismatch(expected_duration, ready.duration)):
+                if mse:
+                    return Response(status_code=204)
+                return _verified_audio_response(
+                    server, video_id, request, session, selected, expected_duration, ready=ready)
         from .stream_core_runtime import preferred_cached_audio
         stream_cache_meta = _delivery_stage('cacheLookupMs', lambda: (selected.get('cached_object') if selected else
+            prepared_cached_object(server, video_id, 'aac-v1') or stream_cache.head_variant(video_id, 'aac-v1')
+            if verify_audio and not variant and stream_cache.backend_name == 'r2' else
             preferred_cached_audio(server, video_id, preferred, schedule=True) if preferred == 'aac-v1' and not variant else
             prepared_cached_object(server, video_id, variant)
             or (stream_cache.head_variant(video_id, variant) if variant and stream_cache.backend_name == 'r2'
                 else stream_cache.head(video_id))))
+        if verify_audio and stream_cache_meta and not (
+                cached_variant(stream_cache_meta) == 'aac-v1' and current_audio_index(stream_cache_meta)):
+            if variant or selected:
+                raise PlaybackSourceExpired('Playback must be renewed with verified audio')
+            stream_cache_meta = None
+        if stream_cache_meta and _duration_mismatch(expected_duration, cached_audio_duration(stream_cache_meta)):
+            if selected or variant:
+                raise PlaybackSourceExpired('Cached recording duration disagrees with the catalog')
+            stream_cache_meta = None
         if trace is not None:
             if selected and not selected.get('cached_object'):
                 trace['resolutionOrigin'] = 'pinned'
@@ -897,6 +1157,8 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
             actual_variant = cached_variant(stream_cache_meta)
             if actual_variant != variant:
                 raise PlaybackSourceExpired('Cached playback representation changed')
+        if mse and stream_cache_meta:
+            return Response(status_code=204)
         if stream_cache_meta:
             # Initial browser selection already reaches this owner within the
             # Play gesture. Hand off the verified immutable object here rather
@@ -916,7 +1178,6 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
                             if safe_redirect else {})
                 if delivery.get('delivery_url'):
                     if session and selected is None:
-                        from .stream_sources import _remember_selected_stream
                         _remember_selected_stream(server, video_id, session,
                             {'cached_object': dict(stream_cache_meta),
                              'cached_delivery': delivery, 'pinned': True},
@@ -1041,11 +1302,24 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
                 f"range={range_header or 'full'}"
             )
 
-        retry = (request.query_params.get('retry_source') == '1'
-                 and request.query_params.get('background', '').lower() not in {'1', 'true', 'yes'})
-        with explicit_source_retry(retry):
+        background = request.query_params.get('background', '').lower() in {'1', 'true', 'yes'}
+        if use_hls:
+            playlist = stream_hls.start(server, video_id, session, background,
+                                        expected_duration, _duration_mismatch, inline=mse)
+            if playlist is not None:
+                return playlist
+            if mse:
+                # The browser can now assign the existing AAC route directly.
+                return Response(status_code=204)
+        with explicit_source_retry(retry), verified_foreground_start(_renew_foreground_source(request)):
+            if verify_audio and not variant:
+                return _verified_audio_response(server, video_id, request, session, selected, expected_duration)
             stream_info = _delivery_stage('resolutionWaitMs', lambda: selected or (
-                get_stream_info(server, video_id, session=session) if session else get_stream_info(server, video_id)))
+                get_stream_info(server, video_id, session=session, background=background)
+                if session or background else get_stream_info(server, video_id)))
+        if _duration_mismatch(expected_duration, stream_info.get('duration')):
+            raise HTTPException(status_code=422, detail={'code': 'playback_duration_mismatch',
+                'diagnostics': {'stage': 'recording_validation'}})
         trace = playback_trace_context.get()
         if trace is not None:
             if 'resolutionId' in stream_info:
@@ -1061,6 +1335,12 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
         if not stream_chunk_matches(cached_chunk, stream_info):
             cached_chunk = None
 
+        if not background and not source_version and not variant:
+            continuity.attach(stream_info, cached_chunk, session)
+        capture_long = (continuity.store and not background and session and not variant
+                        and stream_info.get('direct_client') == 'default'
+                        and stream_info.get('mime_type') == 'audio/mp4'
+                        and not getattr(server, 'AURALIS_YTDLP_COOKIES_PATH', ''))
         if cached_chunk and int(cached_chunk.get('total_length') or 0) >= len(cached_chunk.get('bytes') or b'') > 0:
             cached_bytes = cached_chunk.get("bytes") or b""
             content_type = cached_chunk.get("content_type") or stream_info.get("mime_type") or "audio/mp4"
@@ -1115,6 +1395,8 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
                         resp_headers["Content-Length"] = str(max(end - start + 1, 0))
 
                     response_iter = generate_cached_then_upstream()
+                    if capture_long and total_length and total_length > MAX_AUDIO_BYTES:
+                        response_iter = continuity.capture(response_iter, video_id, session, total_length, start)
                     if should_cache_full_response(start, end, total_length):
                         response_iter = iter_and_store_full_stream(
                             server,
@@ -1158,6 +1440,8 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
                 end=end,
                 initial_response=upstream_response,
             )
+            if capture_long and total_length and total_length > MAX_AUDIO_BYTES:
+                chunks = continuity.capture(chunks, video_id, session, total_length, start)
             if should_cache_full_response(start, end, total_length):
                 yield from iter_and_store_full_stream(
                     server,
@@ -1210,6 +1494,11 @@ def _proxy_stream(server: Any, video_id: str, request: Request):
         )
 
 
+def _preparation_busy():
+    return HTTPException(503, detail={"code": "preparation_busy"},
+                         headers={"Retry-After": "1", "Cache-Control": "no-store"})
+
+
 def playback_resolve(
     server: Any,
     track_key: str,
@@ -1220,12 +1509,15 @@ def playback_resolve(
     duration: int = 0,
     source_id: str = "",
     source_provider: str = "youtube",
+    foreground: bool = True,
+    for_stream: bool = False,
 ):
     sources = _delivery_stage('sourceCandidateMs', lambda: playback_source_candidates(server, track_key))
     if not sources and str(track_key or "").startswith(
         ("recording:", "musicbrainz:recording:")
     ):
         from ..discovery.source_registry import (
+            SourcePreparationError,
             resolve_user_requested_playback_source,
         )
 
@@ -1239,7 +1531,13 @@ def playback_resolve(
                 duration=duration,
                 source_id=source_id,
                 source_provider=source_provider,
+                foreground=foreground,
             )
+        except SourcePreparationError as exc:
+            if exc.code == 'preparation_busy':
+                raise _preparation_busy() from exc
+            raise HTTPException(504 if exc.code == 'preparation_timeout' else 502,
+                                detail={'code': exc.code}, headers={'Cache-Control': 'no-store'}) from exc
         except Exception as exc:
             print(
                 "[EBB:playback-source] "
@@ -1263,6 +1561,10 @@ def playback_resolve(
     for source in sources:
         provider = source["provider"]
         source_id = source["source_id"]
+        if for_stream:
+            # The stream handler performs its own version-aware lookup. Do not
+            # repeat the registry's cache probes and resolution here.
+            return source
         if provider == "audius":
             return {
                 "status": "success",
@@ -1279,7 +1581,7 @@ def playback_resolve(
             if cached:
                 stream_info = {"mime_type": cached.get("content_type"), "duration": duration}
             else:
-                stream_info = get_stream_info(server, source_id)
+                stream_info = get_stream_info(server, source_id, background=not foreground)
             return {
                 "status": "success",
                 "track_key": track_key,
@@ -1296,7 +1598,10 @@ def playback_resolve(
                 "source_kind": f"{cache.backend_name}_proxy" if cached else "youtube_proxy",
             }
         except Exception as exc:
-            failures.append(str(classify_stream_failure(exc)))
+            failure = classify_stream_failure(exc)
+            if failure.get('code') == 'preparation_busy':
+                raise _preparation_busy() from exc
+            failures.append(str(failure))
     raise HTTPException(
         status_code=502,
         detail={
@@ -1348,12 +1653,41 @@ def _proxy_audius(server: Any, source_id: str, request: Request):
 
 
 def playback_stream(server: Any, track_key: str, request: Request):
+    query = request.query_params
+    successor = (query.get("stage_next") == "1"
+                 and query.get("background", "").lower() in {"1", "true", "yes"}
+                 and bool(re.fullmatch(r"next-[0-9]+-[0-9]+", query.get("playback_session", ""))))
+    with successor_request(successor):
+        return _playback_stream(server, track_key, request)
+
+
+def _playback_stream(server: Any, track_key: str, request: Request):
+    segment = stream_hls.PART.fullmatch(track_key)
+    if segment:
+        return stream_hls.serve(server, *segment.groups())
+    part = stream_longform.PART.fullmatch(track_key)
+    if part:
+        return stream_longform.serve_part(server, *part.groups(), request)
     trace = playback_trace_context.get()
     if trace is not None:
         trace['trackKey'] = track_key[:160]
         trace['routeWaitMs'] = round((time.perf_counter()-request.scope['neatie_playback_started'])*1000, 1)
+    # Prepared cache descriptors identify the exact YouTube object directly.
+    # The version checks in proxy_stream prevent this path from resolving live audio.
+    if (re.fullmatch(r'[A-Za-z0-9_-]{11}', track_key)
+            and request.query_params.get('cache_version')
+            and request.query_params.get('source_id') == track_key):
+        return proxy_stream(server, track_key, request)
     sources = _delivery_stage('sourceCandidateMs', lambda: playback_source_candidates(server, track_key))
-    if not sources and request.query_params.get("resolve") == "1" and not request.query_params.get("background"):
+    background = request.query_params.get("background", "").lower() in {"1", "true", "yes"}
+    stage_next = background and request.query_params.get("stage_next") == "1"
+    youtube_blocked = False
+    if background:
+        from ..discovery.source_registry import youtube_background_resolution_blocked
+        youtube_blocked = youtube_background_resolution_blocked(server)
+        if stage_next and youtube_blocked and not sources:
+            raise _preparation_busy()
+    if not sources and request.query_params.get("resolve") == "1" and (not background or stage_next):
         # Direct browser playback must start within the user's tap. Reuse the
         # POST resolver here only when the canonical source is still missing.
         from ..contracts import PlaybackResolveRequest
@@ -1361,7 +1695,10 @@ def playback_stream(server: Any, track_key: str, request: Request):
             identity = PlaybackResolveRequest(**{**dict(request.query_params), "track_key": track_key})
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid playback identity")
-        sources = [_delivery_stage('sourceResolveMs', lambda: playback_resolve(server, **identity.model_dump()))]
+        with verified_foreground_start(not background and (_requires_verified_audio(request) or _renew_foreground_source(request))), \
+                explicit_source_retry(not background and request.query_params.get('retry_source') == '1'):
+            sources = [_delivery_stage('sourceResolveMs', lambda: playback_resolve(
+                server, **identity.model_dump(), foreground=not background, for_stream=True))]
     if trace is not None:
         trace['sourceCandidates'] = len(sources)
     if not sources:
@@ -1371,16 +1708,6 @@ def playback_stream(server: Any, track_key: str, request: Request):
         )
     failures: list[str] = []
     failure_details: list[dict] = []
-    background = str(request.query_params.get("background") or "").casefold() in {
-        "1",
-        "true",
-        "yes",
-    }
-    youtube_blocked = False
-    if background:
-        from ..discovery.source_registry import youtube_background_resolution_blocked
-
-        youtube_blocked = youtube_background_resolution_blocked(server)
     for source in sources:
         try:
             if trace is not None:
@@ -1388,17 +1715,51 @@ def playback_stream(server: Any, track_key: str, request: Request):
             if source["provider"] == "audius":
                 return _proxy_audius(server, source["source_id"], request)
             if background and youtube_blocked:
+                # Once adopted, this session may be serving the active song.
+                # A later provider cooldown must not interrupt pinned bytes.
+                if stage_next and request.query_params.get('playback_session'):
+                    try:
+                        pinned = selected_stream_info(
+                            server, source['source_id'], request.query_params['playback_session'])
+                    except PlaybackSourceExpired:
+                        pinned = None
+                    if pinned and (pinned.get('verified_audio') or pinned.get('cached_object')
+                                   or pinned.get('hybrid_location')):
+                        return proxy_stream(server, source['source_id'], request)
+                    from ..discovery.source_registry import admit_next_track_probe
+                    from .stream_sources import is_stream_info_cached
+                    # Only the imminent queue transition can probe. Keep the
+                    # background flag so normal priority and cooldowns apply.
+                    session = request.query_params['playback_session']
+                    if re.fullmatch(r'next-\d+-\d+', session) and (
+                            is_stream_info_cached(server, source['source_id'])
+                            or admit_next_track_probe(server)):
+                        if trace is not None:
+                            trace['nextTrackDuringCooldown'] = True
+                        return proxy_stream(server, source['source_id'], request)
                 failures.append("youtube_temporarily_blocked")
                 continue
             return proxy_stream(server, source["source_id"], request)
         except HTTPException as exc:
+            if request.query_params.get('hls') and exc.status_code in {403, 410, 422, 429}:
+                # Preserve explicit restrictions so the browser does not retry AAC.
+                raise
             if (request.query_params.get('cache_version')
-                    or request.query_params.get('stream_version')):
+                    or request.query_params.get('stream_version')
+                    or exc.status_code == 410 and isinstance(exc.detail, dict)
+                    and (exc.detail.get('diagnostics') or {}).get('stage') == 'verified_audio'):
                 # Both URLs pin one representation. Preserve 410 so the
                 # player can refresh its session; another source cannot
                 # satisfy this version and must not become a generic 502.
                 raise
             detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if detail.get('code') in {'preparation_busy', 'audio_verification_busy'}:
+                raise _preparation_busy() from exc
+            if detail.get('code') == 'preparation_timeout':
+                raise
+            if (demand_driven() and detail.get("code") == "source_blocked"
+                    and (detail.get("diagnostics") or {}).get("provider_reason") == "bot_verification"):
+                raise
             if background and detail.get("code") == "source_blocked":
                 from ..discovery.source_registry import record_youtube_background_failures
 

@@ -325,11 +325,16 @@ class RecommendedArtistsNotifier
         'recommended start surface=$surface force=$forceRefresh hints=${compactDiagnosticValue(requestArtistHints)} anchors=${normalizedAnchorTracks.length}',
       );
 
+      final scope = activeStorageScopeId;
       final res = await proxyControlHttpClient
           .post(
             buildProxyUri('/recommended_artists'),
-            headers: {'Content-Type': 'application/json'},
+            headers: {
+              'Content-Type': 'application/json',
+              ...proxyAccountHeaders(scope),
+            },
             body: jsonEncode({
+              'user_scope_id': scope,
               'query': canonicalQueries.isEmpty ? '' : canonicalQueries.first,
               'limit': 8,
               'surface': surface,

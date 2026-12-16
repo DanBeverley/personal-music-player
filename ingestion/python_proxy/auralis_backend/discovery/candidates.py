@@ -15,7 +15,7 @@ from ..domain.catalog import (
     normalized_track_payload,
 )
 from .config import DISCOVERY_UNIVERSE_TARGET, LANE_RECIPES, TRACK_POOL_QUOTAS
-from .schema import DiscoveryCandidate, TasteProfile
+from .schema import DiscoveryCandidate, TasteProfile, composition_value
 
 if TYPE_CHECKING:
     from .enrichment import MaterializedCandidateSupply
@@ -61,8 +61,13 @@ def trim(server: Any, value: Any) -> str:
         return str(value or "").strip()
 
 
+@composition_value(maxsize=8192)
+def _normalize_string(text: str) -> str:
+    return " ".join(text.strip().lower().split())
+
+
 def normalize_text(value: Any) -> str:
-    return " ".join(str(value or "").strip().lower().split())
+    return _normalize_string(str(value or ""))
 
 
 def music_genre_label(value: Any) -> str:
@@ -79,15 +84,22 @@ def music_genre_label(value: Any) -> str:
     return label
 
 
+@composition_value(maxsize=128)
+def _token_pattern(phrase: str) -> re.Pattern[str]:
+    words = r"\s+".join(re.escape(part) for part in phrase.split())
+    return re.compile(r"(?<![a-z0-9])" + words + r"(?![a-z0-9])")
+
+
+@composition_value(maxsize=16384)
+def _matches_token_phrase(text: str, phrase: str) -> bool:
+    return _token_pattern(phrase).search(text) is not None
+
+
 def _contains_token_phrase(text: str, phrase: Any) -> bool:
     normalized_text = normalize_text(text)
     normalized_phrase = normalize_text(phrase)
-    if not normalized_text or not normalized_phrase:
-        return False
-    pattern = r"(?<![a-z0-9])" + r"\s+".join(
-        re.escape(part) for part in normalized_phrase.split()
-    ) + r"(?![a-z0-9])"
-    return re.search(pattern, normalized_text) is not None
+    return bool(normalized_text and normalized_phrase
+                and _matches_token_phrase(normalized_text, normalized_phrase))
 
 
 def track_id(track: Dict[str, Any] | None) -> str:

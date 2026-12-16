@@ -26,13 +26,14 @@ import 'guest_home_state.dart';
 import 'catalog_api.dart';
 import 'chart_region.dart';
 import 'design_system.dart';
+import 'desktop_navigation_icon.dart';
 import 'playback_dock.dart';
 import 'listening_room.dart';
 import 'playback_diagnostics.dart';
 import 'ui_performance.dart';
 import 'artwork_image.dart';
 
-const webBuild = '2026-11-30-foreground-resume';
+const webBuild = '2026-12-16-demand-hls';
 
 PreparationPolicy _browserPreparationPolicy() {
   final connection = web.window.navigator.getProperty<JSObject?>('connection'.toJS);
@@ -88,7 +89,6 @@ class _PlayerPageState extends State<_PlayerPage> {
   late final WebPlayer player;
   bool _roomOpen = false;
   bool _roomVisited = false;
-  ListeningRoomPane _roomPane = ListeningRoomPane.sleeves;
   ({ListeningRoomPane? pane, int revision}) _roomDestination =
       (pane: null, revision: 0);
   final _likesRevision = ValueNotifier<int>(0);
@@ -157,9 +157,11 @@ class _PlayerPageState extends State<_PlayerPage> {
     api.catalogMediaHints = true;
     api.preparationPolicy = _browserPreparationPolicy;
     final format = Uri.base.queryParameters['audio_format'];
+    final supportsAac = web.HTMLAudioElement()
+        .canPlayType('audio/mp4; codecs="mp4a.40.2"').isNotEmpty;
     api.preferredCachedVariant = format == 'opus'
         ? 'opus-v1'
-        : format == 'aac' || defaultTargetPlatform == TargetPlatform.iOS ||
+        : format == 'aac' || supportsAac || defaultTargetPlatform == TargetPlatform.iOS ||
                 const bool.fromEnvironment('NEATIE_INDEXED_AUDIO_WINDOW') &&
                     defaultTargetPlatform == TargetPlatform.android
             ? 'aac-v1'
@@ -184,7 +186,7 @@ class _PlayerPageState extends State<_PlayerPage> {
     ].map(extractTrackId).whereType<String>().toList();
     api.familiarTrackSnapshots = () => [
       ..._listeningHistory.frequentSnapshots.take(12),
-      for (final liked in library?.likes.take(16) ?? const [])
+      for (final liked in library?.likes.take(16) ?? const <Map<String, dynamic>>[])
         {...liked, 'liked': true},
       ..._listeningHistory.snapshots.reversed,
     ];
@@ -885,7 +887,6 @@ class _PlayerPageState extends State<_PlayerPage> {
         audio: audio,
         wide: wide,
         onOpen: _openListeningRoom,
-        queueOpen: _roomOpen && _roomPane == ListeningRoomPane.list,
         liked: player.current != null && _isLiked(player.current!),
         onLike: () {
           if (player.current case final track?) unawaited(_like(track));
@@ -897,10 +898,9 @@ class _PlayerPageState extends State<_PlayerPage> {
     if (player.current == null) return;
     _searchInputFocus.unfocus();
     setState(() {
-      if (!_roomOpen) _roomPane = ListeningRoomPane.sleeves;
       _roomOpen = true;
       _roomVisited = true;
-      if (pane != null) _roomPane = pane;
+
       _roomDestination = (pane: pane, revision: _roomDestination.revision + 1);
     });
   }
@@ -910,7 +910,10 @@ class _PlayerPageState extends State<_PlayerPage> {
         active: active,
         catalog: _catalog,
         destination: _roomDestination,
-        onPaneChanged: (pane) => setState(() => _roomPane = pane),
+        onExit: () => setState(() => _roomOpen = false),
+        returnLabel: names[tab],
+        initials: (widget.auth.displayName ?? '').trim().isEmpty ? widget.auth.initial :
+            widget.auth.displayName!.trim().split(RegExp(r'\s+')).take(2).map((part) => part.characters.first).join().toUpperCase(),
         onLike: _like,
         onAddToPlaylist: _addToPlaylist,
         onDownload: _saveDownload,
@@ -935,8 +938,130 @@ class _PlayerPageState extends State<_PlayerPage> {
         _searchFocusRevision++;
       });
 
-  Widget _sidebar({required bool desktop}) => Container(
-        width: 182,
+  Widget _homeHeader() {
+    final width = MediaQuery.sizeOf(context).width;
+    final name = (widget.auth.displayName ?? '').trim();
+    final initials = name.isEmpty ? widget.auth.initial :
+        name.split(RegExp(r'\s+')).take(2).map((part) => part.characters.first).join().toUpperCase();
+    return SizedBox(
+      height: width <= 940 ? 76 : 94,
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: NeatieDesign.homePadding(context)),
+        child: Row(children: [
+          Expanded(child: Text('Home', style: NeatieDesign.display(29).copyWith(fontWeight: FontWeight.w800))),
+          SizedBox(
+            width: width <= 655 ? 175 : width <= 940 ? 204 : 282,
+            child: OutlinedButton.icon(
+              onPressed: _openSearch,
+              style: OutlinedButton.styleFrom(
+                alignment: Alignment.centerLeft,
+                minimumSize: const Size(0, 42),
+                visualDensity: VisualDensity.standard,
+                side: const BorderSide(color: NeatieDesign.line),
+                foregroundColor: NeatieDesign.muted,
+                backgroundColor: const Color(0xff20211e),
+                shape: const StadiumBorder(),
+              ),
+              icon: const DesktopNavigationIcon(DesktopGlyph.search),
+              label: const Text('Search music', maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+          ),
+          const SizedBox(width: 13),
+          IconButton(
+            tooltip: widget.auth.email ?? 'Account',
+            onPressed: () => _navigate(2),
+            style: IconButton.styleFrom(backgroundColor: NeatieDesign.accent,
+                foregroundColor: NeatieDesign.background, minimumSize: const Size.square(40)),
+            icon: Text(initials, style: const TextStyle(color: NeatieDesign.background, fontSize: 14, fontWeight: FontWeight.w800)),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _desktopSidebar() {
+    final width = MediaQuery.sizeOf(context).width;
+    final slim = width <= 940;
+    final narrow = width <= 1190;
+    Widget entry(String label, DesktopGlyph icon, VoidCallback? tap, {bool selected = false}) =>
+        Padding(padding: const EdgeInsets.only(bottom: 4), child: Tooltip(
+          message: slim ? label : '',
+          child: Semantics(selected: selected, child: TextButton(
+            onPressed: tap,
+            style: TextButton.styleFrom(
+              minimumSize: const Size(0, 45),
+              visualDensity: VisualDensity.standard,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              foregroundColor: selected ? const Color(0xffffc18c) : const Color(0xffd1d1c9),
+              backgroundColor: selected ? const Color(0xff393229) : null,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+              padding: EdgeInsets.symmetric(horizontal: slim ? 0 : narrow ? 9 : 15),
+            ),
+            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              DesktopNavigationIcon(icon),
+              if (!slim) ...[
+                SizedBox(width: narrow ? 10 : 14),
+                Expanded(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontFamily: 'NeatieSans', fontSize: 14,
+                      letterSpacing: 0, fontVariations: [FontVariation.weight(650)]))),
+              ],
+            ]),
+          )),
+        ));
+    return Container(
+      width: slim ? 68 : width <= 1190 ? 174 : 214,
+      decoration: const BoxDecoration(color: Color(0xff1c1d1a),
+          border: Border(right: BorderSide(color: NeatieDesign.line))),
+      padding: EdgeInsets.fromLTRB(slim ? 9 : 16, slim ? 22 : 25, slim ? 9 : 16, 12),
+      child: CustomScrollView(slivers: [
+        SliverToBoxAdapter(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Padding(
+            padding: EdgeInsets.only(left: slim ? 0 : narrow ? 5.5 : 12.5, bottom: slim ? 26 : 34),
+            child: Row(mainAxisAlignment: slim ? MainAxisAlignment.center : MainAxisAlignment.start, children: [
+              for (final h in [11.0, 25.0, 18.0, 11.0])
+                Container(height: h, width: 4, margin: EdgeInsets.fromLTRB(1.5, slim ? 0 : 8, 1.5, 0),
+                  decoration: BoxDecoration(color: const Color(0xffffc18c), borderRadius: BorderRadius.circular(4))),
+              if (!slim) ...[
+                const SizedBox(width: 9),
+                Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: Text('neatie',
+                    style: NeatieDesign.display(narrow ? 22 : 25).copyWith(height: 1.4,
+                        letterSpacing: -1.3, fontWeight: FontWeight.w800)))),
+              ],
+            ]),
+          ),
+          for (var i = 0; i < names.length; i++)
+            entry(names[i], DesktopGlyph.values[i], () => _navigate(i), selected: !_roomOpen && tab == i),
+          const Divider(height: 39, indent: 6, endIndent: 6, thickness: 1),
+          AnimatedBuilder(animation: player, builder: (context, _) => Column(children: [
+            entry('Now Playing', DesktopGlyph.playing,
+                player.current == null ? null : _openListeningRoom, selected: _roomOpen),
+          ])),
+          if (scope != 'guest') ...[
+            const Divider(height: 35, indent: 6, endIndent: 6),
+            TextButton(
+              style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6),
+                  alignment: Alignment.centerLeft, foregroundColor: NeatieDesign.muted),
+              onPressed: () => setState(() => _sidebarArtists = !_sidebarArtists),
+              child: Tooltip(message: _sidebarArtists ? 'Show playlists' : 'Show artists',
+                child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  if (!slim) Expanded(child: Text(_sidebarArtists ? 'ARTISTS' : 'PLAYLISTS',
+                      maxLines: 1, overflow: TextOverflow.ellipsis, style: NeatieDesign.eyebrow.copyWith(
+                        fontSize: 11, letterSpacing: 2, fontWeight: FontWeight.w800))),
+                  if (slim) const Icon(Icons.swap_horiz_rounded, size: 15),
+                ])),
+            ),
+          ],
+        ])),
+        if (scope != 'guest') _sidebarCollection(slim: slim, desktop: true),
+        SliverFillRemaining(hasScrollBody: false, child: Align(alignment: Alignment.bottomLeft,
+            child: IconButton(tooltip: 'Diagnostics · Build $webBuild', onPressed: showDiagnostics,
+                icon: const Icon(Icons.tune_rounded, size: 16, color: NeatieDesign.muted)))),
+      ]),
+    );
+  }
+
+  Widget _sidebar({required bool desktop, VoidCallback? closeDrawer}) => Container(
+        width: closeDrawer == null ? 182 : 232,
         decoration: const BoxDecoration(
           color: NeatieDesign.surface,
           border: Border(right: BorderSide(color: NeatieDesign.line)),
@@ -945,118 +1070,134 @@ class _PlayerPageState extends State<_PlayerPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Padding(
-                padding: EdgeInsets.only(left: 8), child: NeatieBrand()),
-            const SizedBox(height: 20),
-            NeatieNavigation(
-              labels: names,
-              icons: icons,
-              selected: !_roomOpen ? tab : -1,
-              onSelect: _navigate,
-              vertical: true,
-            ),
-            const Divider(height: 24),
-            AnimatedBuilder(
-              animation: player,
-              builder: (context, _) => Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final (label, icon, pane) in const [
-                    ('Now Playing', Icons.graphic_eq, null),
-                    ('Vinyl', Icons.album_outlined, ListeningRoomPane.sleeves),
-                  ])
-                    Semantics(
-                      selected: _roomOpen && _roomDestination.pane == pane,
-                      child: TextButton(
-                        style: TextButton.styleFrom(
-                          alignment: Alignment.centerLeft,
-                          foregroundColor: _roomOpen && _roomDestination.pane == pane
-                              ? NeatieDesign.accent
-                              : NeatieDesign.muted,
-                          backgroundColor: _roomOpen && _roomDestination.pane == pane
-                              ? NeatieDesign.accent.withValues(alpha: .12)
-                              : null,
-                          minimumSize: const Size(0, 40),
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8)),
-                        ),
-                        onPressed: player.current == null
-                            ? null
-                            : () => _openListeningRoom(pane: pane),
-                        child: Row(children: [
-                          Icon(icon, size: 17),
-                          const SizedBox(width: 10),
-                          Expanded(child: Text(label)),
-                        ]),
+            Expanded(
+              child: CustomScrollView(
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: NeatieNavigation(
+                      labels: names,
+                      icons: icons,
+                      selected: !_roomOpen ? tab : -1,
+                      onSelect: (index) {
+                        closeDrawer?.call();
+                        _navigate(index);
+                      },
+                      vertical: true,
+                    ),
+                  ),
+                  const SliverToBoxAdapter(child: Divider(height: 24)),
+                  SliverToBoxAdapter(
+                    child: AnimatedBuilder(
+                      animation: player,
+                      builder: (context, _) => Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _roomShortcut(closeDrawer),
+                        ],
                       ),
                     ),
+                  ),
+                  if (scope != 'guest' && (desktop || closeDrawer != null)) ...[
+                    SliverToBoxAdapter(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Divider(height: 24),
+                          Wrap(spacing: 6, children: [
+                            ChoiceChip(
+                              label: const Text('Playlists'),
+                              selected: !_sidebarArtists,
+                              onSelected: (_) => setState(() => _sidebarArtists = false),
+                            ),
+                            ChoiceChip(
+                              label: const Text('Artists'),
+                              selected: _sidebarArtists,
+                              onSelected: (_) => setState(() => _sidebarArtists = true),
+                            ),
+                          ]),
+                          const SizedBox(height: 8),
+                        ],
+                      ),
+                    ),
+                    _sidebarCollection(closeDrawer: closeDrawer),
+                  ],
                 ],
               ),
             ),
-            if (scope == 'guest' || !desktop)
-              const Spacer()
-            else ...[
-              const Divider(height: 24),
-              const Text('LIBRARY SHORTCUTS', style: NeatieDesign.eyebrow),
-              const SizedBox(height: 6),
-              Wrap(spacing: 6, children: [
-                ChoiceChip(label: const Text('Playlists'), selected: !_sidebarArtists,
-                  onSelected: (_) => setState(() => _sidebarArtists = false)),
-                ChoiceChip(label: const Text('Artists'), selected: _sidebarArtists,
-                  onSelected: (_) => setState(() => _sidebarArtists = true)),
-              ]),
-              const SizedBox(height: 8),
-              Expanded(child: _sidebarCollection()),
-            ],
             const Divider(),
             TextButton.icon(
-              onPressed: showDiagnostics,
+              onPressed: () {
+                closeDrawer?.call();
+                showDiagnostics();
+              },
               icon: const Icon(Icons.tune_rounded, size: 16),
               label: const Text('Diagnostics'),
             ),
-            const SizedBox(height: 8),
-            const Text(
-              'Build $webBuild',
-              style: TextStyle(fontSize: 9, color: NeatieDesign.muted),
-            ),
+            if (closeDrawer == null)
+              const Text('Build $webBuild',
+                  style: TextStyle(fontSize: 9, color: NeatieDesign.muted)),
           ],
         ),
       );
 
-  Widget _sidebarCollection() {
-    final rows = _sidebarArtists ? _followedArtists : library?.playlists ?? const [];
+  Widget _roomShortcut(VoidCallback? closeDrawer) {
+    const label = 'Now Playing';
+    const icon = Icons.graphic_eq;
+    final selected = _roomOpen;
+    return Semantics(
+      selected: selected,
+      child: TextButton(
+        style: TextButton.styleFrom(
+          alignment: Alignment.centerLeft,
+          foregroundColor: selected ? NeatieDesign.accent : NeatieDesign.muted,
+          backgroundColor: selected ? NeatieDesign.accent.withValues(alpha: .12) : null,
+          minimumSize: const Size(0, 40),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        ),
+        onPressed: player.current == null ? null : () {
+          closeDrawer?.call();
+          _openListeningRoom();
+        },
+        child: Row(children: [
+          Icon(icon, size: 17),
+          const SizedBox(width: 10),
+          Expanded(child: Text(label)),
+        ]),
+      ),
+    );
+  }
+
+  Widget _sidebarCollection({VoidCallback? closeDrawer, bool slim = false, bool desktop = false}) {
+    final artists = _sidebarArtists;
+    final rows = artists ? _followedArtists : library?.playlists ?? const [];
     if (rows.isEmpty) {
-      return Padding(
+      if (slim) return const SliverToBoxAdapter(child: SizedBox.shrink());
+      return SliverToBoxAdapter(child: Padding(
         padding: const EdgeInsets.only(top: 10),
         child: Text(_sidebarArtists ? 'Follow artists to see them here.' : 'Your playlists will appear here.',
             style: const TextStyle(fontSize: 11, color: NeatieDesign.muted)),
-      );
+      ));
     }
-    return ListView.builder(
+    return SliverList.builder(
       itemCount: rows.length,
       itemBuilder: (_, index) {
         final row = rows[index];
         final id = '${row['id']}';
         final name = '${row['name'] ?? row['title'] ?? ''}';
         final tracks = row['tracks'] as List? ?? const [];
-        final art = _sidebarArtists ? row : tracks.firstOrNull;
-        return ListTile(
-          dense: true,
-          contentPadding: EdgeInsets.zero,
-          minLeadingWidth: 32,
-          horizontalTitleGap: 8,
-          leading: ClipRRect(
-            borderRadius: BorderRadius.circular(_sidebarArtists ? 18 : 6),
+        final art = artists ? row : tracks.firstOrNull;
+        final cover = ClipRRect(
+            borderRadius: artists ? BorderRadius.circular(18) : NeatieDesign.thumbnailFrame,
             child: ArtworkImage(
-              width: 32, height: 32,
+              width: desktop ? 34 : 32, height: desktop ? 34 : 32,
               urls: art is Map<String, dynamic>
-                ? api.artworkUrls(art, _sidebarArtists ? 'artist' : 'track') : const [],
-              icon: _sidebarArtists ? Icons.person_outline : Icons.playlist_play,
+                ? api.artworkUrls(art, artists ? 'artist' : 'track') : const [],
+              icon: artists ? Icons.person_outline : Icons.playlist_play,
             ),
-          ),
-          title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
-          onTap: () {
-            if (_sidebarArtists) {
+          );
+        void openShortcut() {
+            closeDrawer?.call();
+            if (artists) {
               _openCatalogShortcut('artist', row);
             } else {
               final fromTab = tab;
@@ -1073,37 +1214,43 @@ class _PlayerPageState extends State<_PlayerPage> {
                 );
               });
             }
-          },
+        }
+        if (slim) return IconButton(tooltip: name, onPressed: openShortcut, icon: cover);
+        return ListTile(
+          dense: true,
+          minTileHeight: desktop ? 52 : null,
+          contentPadding: EdgeInsets.symmetric(horizontal: desktop ? 5 : 0),
+          minLeadingWidth: desktop ? 34 : 32,
+          horizontalTitleGap: desktop ? 14 : 8,
+          leading: cover,
+          title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: desktop ? const TextStyle(fontFamily: 'NeatieSans',
+                  fontSize: 13, letterSpacing: 0, fontVariations: [FontVariation.weight(650)]) : null),
+          onTap: openShortcut,
         );
       },
     );
   }
 
-  Widget _header(bool wide) => Container(
-        decoration: const BoxDecoration(
-          border: Border(bottom: BorderSide(color: NeatieDesign.line)),
-        ),
-        padding: EdgeInsets.symmetric(horizontal: wide ? 24 : 14, vertical: 7),
+  Widget _header(bool wide) {
+
+    return Padding(
+        padding: EdgeInsets.symmetric(
+            horizontal: wide ? 24 : 6, vertical: wide ? 7 : 3),
         child: Row(
           children: [
-            if (!wide && _roomOpen)
-              IconButton(
-                  tooltip: 'Back to ${names[tab]}',
-                  onPressed: () => setState(() => _roomOpen = false),
-                  icon: const Icon(Icons.arrow_back_rounded, size: 20)),
-            if (!wide && !_roomOpen) const NeatieBrand(),
-            if (wide && _roomOpen) ...[
-              const Text('Listening Room',
-                  style: TextStyle(color: NeatieDesign.muted, fontSize: 12)),
-              const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 6),
-                  child: Icon(Icons.chevron_right_rounded,
-                      size: 16, color: NeatieDesign.muted)),
-            ],
-            if (wide || _roomOpen)
-              Text(_roomOpen ? 'Now Playing' : names[tab],
+            if (!wide)
+              Builder(builder: (context) => IconButton(
+                tooltip: 'Open navigation',
+                onPressed: Scaffold.of(context).openDrawer,
+                icon: const Icon(Icons.menu_rounded, size: 19),
+              )),
+            Expanded(
+              child: Text(names[tab],
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.titleSmall),
-            const Spacer(),
+            ),
             if (wide)
               TweenAnimationBuilder<double>(
                 tween: Tween<double>(end: tab == 1 && !_roomOpen ? 0 : 1),
@@ -1131,9 +1278,9 @@ class _PlayerPageState extends State<_PlayerPage> {
               ),
             if (!wide)
               IconButton(
-                tooltip: 'Diagnostics',
-                onPressed: showDiagnostics,
-                icon: const Icon(Icons.tune_rounded, size: 19),
+                tooltip: 'Search',
+                onPressed: _openSearch,
+                icon: const Icon(Icons.search, size: 19),
               ),
             IconButton(
               tooltip: widget.auth.email ?? 'Account',
@@ -1151,11 +1298,13 @@ class _PlayerPageState extends State<_PlayerPage> {
           ],
         ),
       );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 850;
     final room = _roomOpen;
+    final desktopShell = NeatieDesign.desktopHome(context) && (!room || !NeatieDesign.isMobile(context));
+    final wide = desktopShell || !NeatieDesign.isMobile(context);
     final desktop = defaultTargetPlatform != TargetPlatform.iOS &&
         defaultTargetPlatform != TargetPlatform.android;
     final homeScope = scope;
@@ -1259,7 +1408,7 @@ class _PlayerPageState extends State<_PlayerPage> {
       ),
     ];
     final pages = IndexedStack(
-      index: room ? pageChildren.length : tab,
+      index: tab,
       children: [
         for (var i = 0; i < pageChildren.length; i++)
           PageEntrance(
@@ -1267,17 +1416,36 @@ class _PlayerPageState extends State<_PlayerPage> {
             active: !room && tab == i,
             child: pageChildren[i],
           ),
-        if (_roomVisited && player.current != null)
-          PageEntrance(
-            key: ValueKey('room:$scope'),
-            active: room,
-            duration: const Duration(milliseconds: 260),
-            child: ExcludeFocus(excluding: !room, child: TickerMode(
-              enabled: room, child: _listeningRoom(active: room),
-            )),
-          ),
       ],
     );
+    final motion = MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 380);
+    final roomLayer = _roomVisited && player.current != null
+        ? TweenAnimationBuilder<double>(
+            key: ValueKey('room:$scope'),
+            tween: Tween(begin: 0, end: room ? 1 : 0),
+            duration: motion,
+            curve: Curves.easeOutCubic,
+            child: IgnorePointer(
+              ignoring: !room,
+              child: ExcludeFocus(excluding: !room, child: TickerMode(
+                enabled: room, child: _listeningRoom(active: room),
+              )),
+            ),
+            builder: (context, value, child) => Offstage(
+              offstage: value == 0,
+              child: Transform.translate(
+                offset: Offset(0, (1 - value) * 52),
+                child: Stack(fit: StackFit.expand, children: [
+                  RepaintBoundary(child: child),
+                  if (value < 1) IgnorePointer(child: ColoredBox(
+                    color: NeatieDesign.background.withValues(alpha: 1 - value),
+                  )),
+                ]),
+              ),
+            ),
+          )
+        : null;
+
     return UiPerformanceProbe(
         key: _frameDiagnostics,
         surface: room ? 'player' : names[tab].toLowerCase(),
@@ -1285,43 +1453,39 @@ class _PlayerPageState extends State<_PlayerPage> {
         onSummary: (summary) => audio.record('ui-frame-summary', summary),
         child: ArtworkDiagnosticsScope(
             key: _imageDiagnostics,
+            dataSaver: api.preparationPolicy() == PreparationPolicy.dataSaver,
+            playback: player,
+            deferHd: () => player.busy,
             onSummary: (summary) => audio.record('image-load-summary', summary),
             child: Scaffold(
+              drawerEnableOpenDragGesture: false,
+              drawer: wide ? null : Drawer(
+                width: 232,
+                child: SafeArea(child: Builder(builder: (context) =>
+                  _sidebar(desktop: false, closeDrawer: Scaffold.of(context).closeDrawer),
+                )),
+              ),
               body: SafeArea(
                 bottom: false,
-                child: Row(
-                  children: [
-                    if (wide) _sidebar(desktop: desktop),
-                    Expanded(
-                      child: Column(
-                        children: [
-                          _header(wide),
-                          Expanded(child: pages),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+                child: Stack(fit: StackFit.expand, children: [
+                  Offstage(offstage: room, child: TickerMode(enabled: !room,
+                    child: Row(children: [
+                      if (desktopShell) _desktopSidebar()
+                      else if (wide) _sidebar(desktop: desktop),
+                      Expanded(child: Column(children: [
+                        if (desktopShell && tab == 0) _homeHeader() else _header(wide),
+                        Expanded(child: pages),
+                      ])),
+                    ]),
+                  )),
+                  if (roomLayer != null) roomLayer,
+                ]),
               ),
-              bottomNavigationBar: SafeArea(
+              bottomNavigationBar: room ? null : SafeArea(
                 top: false,
                 child: AnimatedBuilder(
                   animation: player,
-                  child: !wide
-                      ? NeatieNavigation(
-                          labels: names,
-                          icons: icons,
-                          selected: !room ? tab : -1,
-                          onSelect: _navigate,
-                        )
-                      : null,
-                  builder: (context, navigation) => Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (player.current != null) _playbackDock(wide),
-                      if (navigation != null) navigation,
-                    ],
-                  ),
+                  builder: (context, _) => Column(mainAxisSize: MainAxisSize.min, children: [if (player.current != null) _playbackDock(wide)]),
                 ),
               ),
             )));

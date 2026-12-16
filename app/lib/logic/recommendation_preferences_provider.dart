@@ -57,16 +57,21 @@ class RecommendationPreferencesNotifier
 
   Future<void> load() async {
     state = state.copyWith(isLoading: true, error: '');
+    final scope = _scopeId;
     try {
       final uri = buildProxyUri('/recommendation/preferences').replace(
-        queryParameters: {'user_scope_id': _scopeId},
+        queryParameters: {'user_scope_id': scope},
       );
-      final response = await appHttpClient.get(uri);
+      final response = await appHttpClient.get(
+        uri, headers: proxyAccountHeaders(scope),
+      );
+      if (!mounted || scope != _scopeId) return;
       if (response.statusCode != 200) {
         throw StateError('Could not load recommendation settings.');
       }
       _applyPayload(jsonDecode(response.body));
     } catch (error) {
+      if (!mounted || scope != _scopeId) return;
       state = state.copyWith(isLoading: false, error: error.toString());
     }
   }
@@ -81,22 +86,28 @@ class RecommendationPreferencesNotifier
 
   Future<bool> save() async {
     state = state.copyWith(isSaving: true, error: '');
+    final scope = _scopeId;
     try {
       final response = await appHttpClient.put(
         buildProxyUri('/recommendation/preferences'),
-        headers: const {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          ...proxyAccountHeaders(scope),
+        },
         body: jsonEncode({
-          'user_scope_id': _scopeId,
+          'user_scope_id': scope,
           'taste_mode': state.tasteMode,
           'listenbrainz_username': state.listenBrainzUsername.trim(),
         }),
       );
+      if (!mounted || scope != _scopeId) return false;
       if (response.statusCode != 200) {
         throw StateError('Could not save recommendation settings.');
       }
       _applyPayload(jsonDecode(response.body));
       return true;
     } catch (error) {
+      if (!mounted || scope != _scopeId) return false;
       state = state.copyWith(isSaving: false, error: error.toString());
       return false;
     }
@@ -120,5 +131,6 @@ class RecommendationPreferencesNotifier
 
 final recommendationPreferencesProvider = StateNotifierProvider<
     RecommendationPreferencesNotifier, RecommendationPreferencesState>((ref) {
+  ref.watch(authProvider.select((auth) => auth.storageScopeId));
   return RecommendationPreferencesNotifier();
 });

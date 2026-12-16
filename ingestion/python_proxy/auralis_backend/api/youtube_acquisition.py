@@ -90,8 +90,10 @@ def close_idle_extractors():
 
 
 @contextmanager
-def reuse_extractor(factory, options, cookie_path, *, refresh=False):
+def reuse_extractor(factory, options, cookie_path, *, refresh=False, standard=False):
     """Exclusive leases for at most two idle extractors; no track response cache."""
+    if standard and cookie_path:
+        raise ValueError('standard pool requires an anonymous extractor')
     stable = {k: v for k, v in options.items() if k != 'logger'}
     try:
         credential = Path(cookie_path).read_bytes() if cookie_path else b''
@@ -99,13 +101,14 @@ def reuse_extractor(factory, options, cookie_path, *, refresh=False):
         error._auralis_failure_stage = 'cookie_load'
         raise
     credential_scope = hashlib.sha256(credential).hexdigest()
-    key = hashlib.sha256(json.dumps([stable, yt_dlp.version.__version__], sort_keys=True, default=str).encode()+credential).hexdigest()
+    key = hashlib.sha256(json.dumps([standard, stable, yt_dlp.version.__version__], sort_keys=True, default=str).encode()+credential).hexdigest()
     now = time.monotonic()
     entry, retired = None, []
     with _extractor_pool_lock:
         for candidate in list(_extractor_pool):
             if (candidate.get('credential_scope') != credential_scope
                     or refresh and candidate['key'] == key
+                    or now >= candidate['expires_at']
                     or now-candidate['idle_at'] >= 900):
                 _extractor_pool.remove(candidate)
                 retired.append(candidate)
@@ -119,6 +122,7 @@ def reuse_extractor(factory, options, cookie_path, *, refresh=False):
     if entry is None:
         manager = factory()
         entry = {'key': key, 'credential_scope': credential_scope,
+                 'expires_at': now + 180 if standard else float('inf'),
                  'manager': manager, 'ydl': manager.__enter__()}
     ydl = entry['ydl']
     ydl.params['logger'] = options.get('logger')
@@ -131,7 +135,7 @@ def reuse_extractor(factory, options, cookie_path, *, refresh=False):
         raise
     else:
         if ('cookies_invalid' in getattr(options.get('logger'), 'flags', set())
-                or getattr(ydl, '_neatie_fast_acquisition', False) is not True):
+                or (not standard and getattr(ydl, '_neatie_fast_acquisition', False) is not True)):
             invalidate_context(getattr(ydl, '_neatie_session_scope', ''))
             _close_extractor(entry)
             return

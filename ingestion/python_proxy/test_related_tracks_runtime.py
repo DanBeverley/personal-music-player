@@ -8,6 +8,53 @@ from auralis_backend.api.media_runtime import get_album_details
 from auralis_backend.api.stream_runtime import playback_resolve
 
 
+def test_familiar_recovers_artist_id_only_from_the_exact_radio_anchor(monkeypatch):
+    from auralis_backend.contracts import FamiliarTracksRequest
+    from auralis_backend.discovery import familiar
+
+    def recording(source, title, artist, artist_id=None):
+        result = {"id": source, "videoId": source, "title": title, "artist": artist,
+                  "playback": {"provider": "youtube", "source_id": source}}
+        if artist_id:
+            result["artist_id"] = artist_id
+        return result
+
+    anchor = recording("anchor00001", "Anchor", "Older spelling")
+    replay = recording("replay00001", "Previous listen", "Catalog spelling", "UC_matched")
+    exact = {**anchor, "artist_id": "UC_matched", "familiar_radio_rank": 1}
+    other = {**recording("related0001", "Other track", "Unrelated artist", "UC_other"),
+             "familiar_radio_rank": 40}
+    request = FamiliarTracksRequest(seed=anchor, known=[replay], limit=4)
+    calls = []
+
+    def radio(_server, seed):
+        calls.append(seed["id"])
+        return [other, exact]
+
+    monkeypatch.setattr(familiar, "_radio_supply", radio)
+    result = familiar.familiar_tracks(SimpleNamespace(), request, "guest")
+    assert [item["id"] for item in result["tracks"]] == [replay["id"]]
+    assert calls == [anchor["id"]]
+
+    monkeypatch.setattr(familiar, "_radio_supply", lambda *_args: [other])
+    assert familiar.familiar_tracks(SimpleNamespace(), request, "guest")["tracks"] == []
+
+
+def test_history_snapshot_preserves_familiar_artist_and_genre_evidence():
+    from auralis_backend.discovery import familiar
+    from auralis_backend.domain.user_state import _snapshot_from_event_payload
+
+    snapshot = _snapshot_from_event_payload(
+        track_id="anchor00001", artist_name="Artist",
+        payload={"title": "Anchor", "videoId": "anchor00001",
+                 "artist_entities": [{"id": "UC_matched", "name": "Artist"}],
+                 "lastfm_track_tags": [{"name": "alternative metal", "weight": 100}]},
+    )
+    assert snapshot is not None
+    assert familiar._artist_ids(snapshot) == {"UC_matched"}
+    assert familiar._genres(snapshot, queue=True) == {"metal"}
+
+
 def test_watch_parser_keeps_tracks_when_optional_related_endpoint_is_missing():
     from ytmusicapi import YTMusic
     from auralis_backend.search.upstream_runtime import CompatibleYTMusic
@@ -132,6 +179,23 @@ def test_related_tracks_reports_transient_source_shortage() -> None:
     assert payload["status"] == "temporarily_unavailable"
     assert payload["has_more"] is True
     assert payload["tracks"] == []
+
+
+def test_failed_deeper_radio_page_can_use_unplayed_tracks_from_warm_page():
+    server = _Server()
+    track = {"videoId": "track000001", "title": "Warm", "artists": [{"name": "Artist"}]}
+    server.ytmusic = SimpleNamespace(get_watch_playlist=lambda **kw: (
+        {"tracks": [track]} if kw['limit'] <= 50 else {}
+    ))
+    request = SimpleNamespace(track_key="B_HSa1dEL9s", offset=0, limit=18, avoid_ids=[])
+    with patch("auralis_backend.api.stream_runtime.playback_source_candidates", return_value=[]):
+        assert get_related_tracks(server, request)["status"] == "ready"
+        request.avoid_ids = [f"seen-{i}" for i in range(70)]
+        page = get_related_tracks(server, request)
+        assert [item["id"] for item in page["tracks"]] == [track["videoId"]]
+        assert page["has_more"] is True
+        request.avoid_ids.append(track["videoId"])
+        assert get_related_tracks(server, request)["status"] == "temporarily_unavailable"
 
 
 def test_related_tracks_uses_physical_hint_to_repair_canonical_source() -> None:

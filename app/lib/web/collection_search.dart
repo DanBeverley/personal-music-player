@@ -451,7 +451,7 @@ class _CatalogTrackSearchState extends State<CatalogTrackSearch>
                     id = extractTrackId(track)!;
                 return ListTile(
                     leading: ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: NeatieDesign.thumbnailFrame,
                         child: ArtworkImage(
                             urls: widget.api.artworkUrls(track, 'track'),
                             width: 44,

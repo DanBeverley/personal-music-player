@@ -3,7 +3,9 @@ import 'dart:convert';
 
 import 'package:auralis_engine/web/catalog_api.dart';
 import 'package:auralis_engine/web/catalog_detail.dart';
+import 'package:auralis_engine/web/catalog_screen.dart';
 import 'package:auralis_engine/web/browse_widgets.dart';
+import 'package:auralis_engine/web/home_widgets.dart';
 import 'package:auralis_engine/web/music_api.dart';
 import 'package:auralis_engine/web/playback_port.dart';
 import 'package:auralis_engine/web/web_player.dart';
@@ -13,6 +15,88 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  testWidgets('signed-in Home replaces the first Quick Play preview', (tester) async {
+    final ranking = Completer<http.Response>();
+    final homeRequests = <Map>[];
+    Map<String, dynamic> track(String title) => {
+      'id': title, 'title': title, 'artist': 'Artist', 'album': 'Release',
+    };
+    final api = MusicApi(Uri.parse('https://music.test'),
+      client: MockClient((request) async {
+        if (request.url.path == '/familiar_tracks') {
+          final body = jsonDecode(request.body) as Map;
+          if (body['quick_preview'] == true) {
+            return http.Response(jsonEncode({'tracks': [
+              for (var i = 0; i < 4; i++) track('Preview $i'),
+            ]}), 200);
+          }
+          return ranking.future;
+        }
+        if (request.url.path == '/recommend') {
+          homeRequests.add(jsonDecode(request.body) as Map);
+        }
+        return http.Response('{}', 200);
+      }))..userScopeId = 'signed-in-fixture';
+    final player = WebPlayer(api, _FakeAudio(), _FakeStore());
+    addTearDown(player.dispose);
+    addTearDown(api.client.close);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: CatalogScreen(
+      api: api, player: player, home: true, active: true,
+      homeSignalsReady: false, onLike: (_) async {},
+    ))));
+    await tester.pump();
+    final shelf = find.byType(QuickPlayShelf);
+    expect(tester.widget<QuickPlayShelf>(shelf).tracks.first['title'], 'Preview 0');
+    expect(tester.widget<QuickPlayShelf>(shelf).onPlayAll, isNull);
+
+    ranking.complete(http.Response(jsonEncode({'tracks': [
+      for (var i = 0; i < 12; i++) track('Ranked $i'),
+    ]}), 200));
+    await tester.pump();
+    expect(tester.widget<QuickPlayShelf>(shelf).tracks.first['title'], 'Ranked 0');
+    expect(tester.widget<QuickPlayShelf>(shelf).onPlayAll, isNotNull);
+    expect(find.text('Refresh Home'), findsNothing);
+    expect(homeRequests.first['launch_token'], isNotEmpty);
+    expect(homeRequests.first['force_refresh'], isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Quick Play fits four rows and two columns on a narrow screen', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final api = MusicApi(Uri.parse('https://music.test'));
+    addTearDown(api.client.close);
+    final played = <Object?>[];
+    final tracks = [for (var i = 0; i < 12; i++) <String, dynamic>{
+      'id': '$i', 'title': 'Track $i', 'artist': 'Band', 'album': 'Album $i',
+    }];
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: QuickPlayShelf(
+      api: api, tracks: tracks, onPlay: (track) => played.add(track['id']),
+      onMenu: (_) {}, onPlayAll: () => played.addAll(tracks.map((track) => track['id'])),
+    ))));
+    expect(find.text('Band · Album 0'), findsOneWidget);
+    final first = tester.getTopLeft(find.text('Track 0'));
+    final lastInColumn = tester.getTopLeft(find.text('Track 3'));
+    final secondColumn = tester.getTopLeft(find.text('Track 4'));
+    expect(lastInColumn.dx, first.dx);
+    expect(secondColumn.dx, greaterThan(first.dx));
+    expect(secondColumn.dy, first.dy);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('Track 4'));
+    expect(played, ['4']);
+    played.clear();
+    await tester.tap(find.byTooltip('Play all Quick Play songs'));
+    expect(played, tracks.map((track) => track['id']));
+    await tester.tap(find.byTooltip('Next Quick Play page'));
+    await tester.pumpAndSettle();
+    expect(find.text('Track 11'), findsOneWidget);
+    await tester.tap(find.byTooltip('Previous Quick Play page'));
+    await tester.pumpAndSettle();
+    expect(find.text('Track 0'), findsOneWidget);
+  });
+
   test('release labels keep exact precision and reject invalid dates', () {
     expect(catalogReleaseDate({'release_date': '2024-04-19', 'year': 2023}),
         '19 Apr 2024');

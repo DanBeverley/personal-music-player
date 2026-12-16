@@ -622,11 +622,6 @@ def _infer_language_region_evidence(text: str, script: str) -> Dict[str, Any]:
     }
 
 
-def _infer_language_region(text: str, script: str) -> Tuple[str, str]:
-    evidence = _infer_language_region_evidence(text, script)
-    return str(evidence.get("language") or "unknown"), str(evidence.get("region") or "unknown")
-
-
 def _metadata_language_region(
     item: Dict[str, Any],
     *,

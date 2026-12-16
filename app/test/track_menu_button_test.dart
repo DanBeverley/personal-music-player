@@ -4,8 +4,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('TrackMenuButton opens the action sheet',
+  testWidgets('TrackMenuButton opens the track menu and dispatches actions',
       (tester) async {
+    Map<String, dynamic>? addedTrack;
     await tester.pumpWidget(
       ProviderScope(
         child: MaterialApp(
@@ -18,7 +19,9 @@ void main() {
                 'author': 'Fleetwood Mac',
               },
               onOpenDetails: () {},
-              onAddToPlaylist: (_) async {},
+              onAddToPlaylist: (track) async {
+                addedTrack = track;
+              },
               onStartStation: (_) async {},
             ),
           ),
@@ -26,14 +29,16 @@ void main() {
       ),
     );
 
-    await tester.tap(find.byType(IconButton));
+    await tester.tap(find.byTooltip('Track options'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Play next'), findsOneWidget);
-    expect(find.text('Play last'), findsOneWidget);
     expect(find.text('Add to playlist'), findsOneWidget);
-    expect(find.text('Start station'), findsOneWidget);
+    expect(find.text('Start radio'), findsOneWidget);
     expect(find.text('Download'), findsOneWidget);
     expect(find.text('View details'), findsOneWidget);
+
+    await tester.tap(find.text('Add to playlist'));
+    await tester.pumpAndSettle();
+    expect(addedTrack?['id'], 'track-1');
   });
 }

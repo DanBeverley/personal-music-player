@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:js_interop';
-import 'dart:ui' show FrameTiming;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:web/web.dart' as web;

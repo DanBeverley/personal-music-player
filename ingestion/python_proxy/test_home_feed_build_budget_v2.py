@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 import pathlib
-import sqlite3
 import sys
 import time
 from types import SimpleNamespace
@@ -27,12 +26,8 @@ from auralis_backend.discovery.inventory import (  # noqa: E402
     candidate_inventory_to_payload,
 )
 from auralis_backend.discovery.radio_inventory import (  # noqa: E402
-    RADIO_INVENTORY_NAMESPACE,
-    RADIO_INVENTORY_VERSION,
     ArtistRadioInventory,
-    artist_radio_inventory_from_payload,
     artist_radio_inventory_to_payload,
-    merge_store_artist_radio_inventory,
 )
 from auralis_backend.discovery.schema import DiscoveryRow, TasteProfile  # noqa: E402
 from auralis_backend.home_feed.bundles import (  # noqa: E402
@@ -45,27 +40,14 @@ from auralis_backend.home_feed.contracts import (  # noqa: E402
     CandidateSnapshotRecord,
     RadioSnapshotRecord,
     evaluate_feed_contract,
-    evaluate_popular_radio_contract,
-    home_supply_profile_fingerprint,
 )
 from auralis_backend.home_feed.repositories import HomeRepositorySet  # noqa: E402
-from auralis_backend.home_feed.radio_supply import RadioSupplyService  # noqa: E402
 from auralis_backend.home_feed.scheduler import HomeJobScheduler  # noqa: E402
 from auralis_backend.search import musicbrainz  # noqa: E402
 from auralis_backend.storage.artist_artwork import artist_artwork_token  # noqa: E402
 
 
 BUILD_BUDGET_SECONDS = 5.0
-
-
-def _factory(path: pathlib.Path):
-    def connect() -> sqlite3.Connection:
-        connection = sqlite3.connect(path, timeout=15)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=15000")
-        return connection
-
-    return connect
 
 
 def test_musicbrainz_album_requests_use_slim_official_payloads(monkeypatch) -> None:
@@ -189,38 +171,11 @@ def _radio_inventory(*, visible: bool) -> ArtistRadioInventory:
     )
 
 
-def test_radio_profile_cutover_reuses_identical_semantic_snapshot(
-    tmp_path: pathlib.Path,
-) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "radio-cutover.sqlite"))
-    legacy = _radio_inventory(visible=True)
-    repositories.radio.put(
-        RadioSnapshotRecord(
-            snapshot_id="radio-legacy",
-            user_scope_id=legacy.user_scope_id,
-            profile_fingerprint=legacy.profile_fingerprint,
-            generated_at=legacy.generated_at,
-            expires_at=legacy.expires_at,
-            payload=artist_radio_inventory_to_payload(legacy),
-        )
-    )
-    stable = replace(
-        legacy,
-        profile_fingerprint=home_supply_profile_fingerprint("user-1"),
-    )
-
-    snapshot_id = RadioSupplyService(
-        object(), repositories
-    )._publish_snapshot(stable)
-
-    assert snapshot_id == "radio-legacy"
-    assert repositories.radio.get("radio-legacy") is not None
-
-
 def test_compose_jobs_coalesce_identical_content_across_snapshot_ids(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "semantic-compose.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "semantic-compose.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -277,218 +232,6 @@ def test_compose_jobs_coalesce_identical_content_across_snapshot_ids(
     )
 
     assert second.job_id == first.job_id
-
-
-def test_populated_radio_reservoir_materializes_publishable_cards(
-    monkeypatch, tmp_path: pathlib.Path
-) -> None:
-    connect = _factory(tmp_path / "radio-selection.sqlite")
-    connection = connect()
-    try:
-        connection.execute(
-            """
-            CREATE TABLE recommendation_feature_store(
-                namespace TEXT NOT NULL,
-                entity_id TEXT NOT NULL,
-                model_id TEXT,
-                payload_json TEXT NOT NULL,
-                updated_at REAL NOT NULL,
-                PRIMARY KEY(namespace, entity_id)
-            )
-            """
-        )
-        broken = _radio_inventory(visible=False)
-        connection.execute(
-            "INSERT INTO recommendation_feature_store VALUES (?, ?, ?, ?, ?)",
-            [
-                RADIO_INVENTORY_NAMESPACE,
-                "artist-radio-inventory:user-1",
-                RADIO_INVENTORY_VERSION,
-                json.dumps(artist_radio_inventory_to_payload(broken)),
-                time.time(),
-            ],
-        )
-        connection.commit()
-    finally:
-        connection.close()
-
-    monkeypatch.setattr(
-        "auralis_backend.discovery.radio_inventory.open_recommendation_store_connection",
-        lambda _server: connect(),
-    )
-
-    assert merge_store_artist_radio_inventory(object(), broken) is True
-    connection = connect()
-    try:
-        payload = json.loads(
-            connection.execute(
-                "SELECT payload_json FROM recommendation_feature_store"
-            ).fetchone()[0]
-        )
-    finally:
-        connection.close()
-    repaired = artist_radio_inventory_from_payload(payload)
-
-    assert repaired is not None
-    assert len(repaired.reservoir_cards) == 22
-    assert 10 <= len(repaired.cards) <= 15
-    assert repaired.is_ready is True
-    assert evaluate_popular_radio_contract(repaired.cards).accepted is True
-
-
-def test_radio_supply_publishes_a_full_reservoir_without_provider_work(
-    monkeypatch, tmp_path: pathlib.Path
-) -> None:
-    candidate = CandidateInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=time.time(),
-        expires_at=time.time() + CANDIDATE_SNAPSHOT_TTL_SECONDS,
-        generation_id="candidate-generation-1",
-        coverage={"ready": True},
-    )
-    broken = _radio_inventory(visible=False)
-    selected: list[ArtistRadioInventory] = []
-
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.load_candidate_inventory",
-        lambda *_args, **_kwargs: candidate,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.load_artist_radio_inventory",
-        lambda *_args, **_kwargs: selected[-1] if selected else broken,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.merge_store_artist_radio_inventory",
-        lambda _server, inventory: selected.append(inventory) or True,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.materialize_enrichment_plan",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("provider acquisition must not run")
-        ),
-    )
-    service = RadioSupplyService(
-        object(), HomeRepositorySet(_factory(tmp_path / "radio-service.sqlite"))
-    )
-    monkeypatch.setattr(service, "_publish_snapshot", lambda _inventory: "radio-ready")
-
-    outcome = service.refresh(
-        TasteProfile(
-            user_scope_id="user-1",
-            profile_key="profile-1",
-            signal_tier="established",
-        )
-    )
-
-    assert outcome.ready is True
-    assert outcome.snapshot_id == "radio-ready"
-    assert outcome.scheduled_requests == 0
-    assert outcome.reason == "ready_reservoir_reused"
-    assert 10 <= len(selected[-1].cards) <= 15
-
-
-def test_radio_snapshot_identity_changes_only_when_payload_changes(
-    tmp_path: pathlib.Path,
-) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "radio-immutable.sqlite"))
-    service = RadioSupplyService(object(), repositories)
-    inventory = _radio_inventory(visible=True)
-
-    first = service._publish_snapshot(inventory)
-    repeated = service._publish_snapshot(inventory)
-    metadata_only = service._publish_snapshot(
-        replace(
-            inventory,
-            diagnostics={**dict(inventory.diagnostics or {}), "rotation_epoch": 1},
-        )
-    )
-    changed_cards = [dict(card) for card in inventory.reservoir_cards]
-    changed_cards[0] = {
-        **changed_cards[0],
-        "tracks": [
-            *list(changed_cards[0].get("tracks") or []),
-            {"id": "newly-verified-track"},
-        ],
-    }
-    changed = service._publish_snapshot(
-        replace(
-            inventory,
-            cards=changed_cards,
-            reservoir_cards=changed_cards,
-        )
-    )
-
-    assert repeated == first
-    assert metadata_only == first
-    assert changed != first
-    assert repositories.radio.get(first) is not None
-    assert repositories.radio.get(changed) is not None
-
-
-def test_servable_radio_with_discovery_deficit_still_checks_expansion_supply(
-    monkeypatch, tmp_path: pathlib.Path
-) -> None:
-    from types import SimpleNamespace
-    from auralis_backend.discovery.schema import DiscoveryCandidate
-
-    candidate = CandidateInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=time.time(),
-        expires_at=time.time() + CANDIDATE_SNAPSHOT_TTL_SECONDS,
-        generation_id="candidate-generation-1",
-        pools={
-            "artist_graph": [
-                DiscoveryCandidate(
-                    {
-                        "id": "track:discovery",
-                        "title": "Discovery",
-                        "artist": "New Artist",
-                        "provider_artist_id": "new-artist",
-                    },
-                    "artist_graph",
-                    1.0,
-                )
-            ]
-        },
-        coverage={"ready": True},
-    )
-    existing = _radio_inventory(visible=True)
-    planned: list[object] = []
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.load_candidate_inventory",
-        lambda *_args, **_kwargs: candidate,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.load_artist_radio_inventory",
-        lambda *_args, **_kwargs: existing,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.build_enrichment_plan",
-        lambda *_args, **_kwargs: planned.append(object()) or object(),
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.materialize_enrichment_plan",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            pools={}, diagnostics={"scheduled_request_count": 0}
-        ),
-    )
-    service = RadioSupplyService(
-        object(), HomeRepositorySet(_factory(tmp_path / "radio-expand.sqlite"))
-    )
-
-    outcome = service.refresh(
-        TasteProfile(
-            user_scope_id="user-1",
-            profile_key="profile-1",
-            signal_tier="established",
-        )
-    )
-
-    assert planned
-    assert outcome.ready is True
-    assert outcome.reason == "ready_reservoir_reused_no_expansion_work"
 
 
 def test_empty_album_page_exhausts_the_artist_across_future_pages(
@@ -698,23 +441,23 @@ def test_ytmusic_artist_catalog_keeps_only_the_requested_artist() -> None:
 
 def test_ytmusic_album_catalog_uses_provider_neutral_identity() -> None:
     class YtMusic:
-        def search(self, *_args, **_kwargs):
-            return [
-                {
-                    "browseId": "album-one",
-                    "title": "Album One",
-                    "artists": [{"name": "Artist One", "id": "artist-one"}],
-                }
-            ]
+        def search(self, query, *, filter, limit):
+            assert (query, filter) == ("Artist One", "artists")
+            return [{"browseId": "UC-artist-one", "artist": "Artist One"}]
+
+        def get_artist(self, artist_id):
+            assert artist_id == "UC-artist-one"
+            return {"albums": {"results": [{"browseId": "album-one", "title": "Album One"}]}}
 
         def get_album(self, _browse_id):
             return {
                 "year": "2026",
+                "artists": [{"name": "Artist One", "id": "UC-artist-one"}],
                 "tracks": [
                     {
                         "videoId": f"track-{index}",
                         "title": f"Track {index}",
-                        "artists": [{"name": "Artist One", "id": "artist-one"}],
+                        "artists": [{"name": "Artist One", "id": "UC-artist-one"}],
                     }
                     for index in range(3)
                 ],
@@ -1082,10 +825,8 @@ def test_musicbrainz_failure_keeps_other_completed_catalog_job(monkeypatch) -> N
     assert result.diagnostics["raw_pool_counts"].get("album", 0) == 0
 
 
-def test_expired_retained_supply_and_broken_radio_gate_reach_ready_queue(
-    tmp_path: pathlib.Path, monkeypatch
-) -> None:
-    """Regression for the observed expired-candidate/22-card radio state."""
+def test_expired_retained_candidates_seed_refresh() -> None:
+    """Expired inventory remains useful as a seed for candidate refresh."""
     now = time.time()
     track = {
         "id": "track:retained",
@@ -1122,46 +863,6 @@ def test_expired_retained_supply_and_broken_radio_gate_reach_ready_queue(
     assert seed.coverage["ready"] is True
     assert seed.pools["album"]
     assert "radio_artist_catalog" not in seed.pools
-
-    # The radio service must use the persisted reservoir repair before asking
-    # for a candidate-ready inventory or invoking a provider.
-    broken = _radio_inventory(visible=False)
-    ready = _radio_inventory(visible=True)
-    loaded = [broken, ready]
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.load_candidate_inventory",
-        lambda *_args, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.load_artist_radio_inventory",
-        lambda *_args, **_kwargs: loaded.pop(0),
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.select_radio_rotation",
-        lambda *_args, **_kwargs: ready,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.merge_store_artist_radio_inventory",
-        lambda *_args, **_kwargs: True,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.materialize_enrichment_plan",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("retained radio supply must not acquire")
-        ),
-    )
-    outcome = RadioSupplyService(
-        object(), HomeRepositorySet(_factory(tmp_path / "failure-shape.sqlite"))
-    ).refresh(
-        TasteProfile(
-            user_scope_id="user-1",
-            profile_key="profile-1",
-            signal_tier="established",
-        )
-    )
-    assert outcome.ready is True
-    assert outcome.scheduled_requests == 0
-    assert outcome.reason == "ready_reservoir_reused"
 
 
 def test_acquisition_deadline_is_a_real_wall_clock_limit(monkeypatch) -> None:
@@ -1233,7 +934,7 @@ def test_musicbrainz_provider_error_is_retryable_not_catalog_exhaustion(monkeypa
     assert progress.get("exhausted") is not True
 
 
-def _rows(epoch: int, radio_cards: list[dict]) -> list[DiscoveryRow]:
+def _rows(epoch: int) -> list[DiscoveryRow]:
     counts = {
         "todays_pick": 6,
         "featured_new_albums": 8,
@@ -1253,45 +954,20 @@ def _rows(epoch: int, radio_cards: list[dict]) -> list[DiscoveryRow]:
         "frequently_listened",
         "made_for_you",
         "because_you_played",
-        "popular_radio",
         "recommended_albums",
         "recommended_artists",
         "quiet_picks",
     ):
-        if kind == "popular_radio":
-            mixes = [
-                dict(card)
-                for card in radio_cards
-                if str(card.get("radio_mode") or "") == "multi_artist_mix"
-            ]
-            discovery = [
-                dict(card)
-                for card in radio_cards
-                if str(card.get("radio_mode") or "") != "multi_artist_mix"
-                and str(card.get("seed_affinity") or "")
-                in {"related", "exploratory"}
-            ]
-            familiar = [
-                dict(card)
-                for card in radio_cards
-                if str(card.get("radio_mode") or "") != "multi_artist_mix"
-                and str(card.get("seed_affinity") or "")
-                not in {"related", "exploratory"}
-            ]
-            offset = (max(int(epoch or 0), 0) * 5) % max(len(familiar), 1)
-            familiar = familiar[offset:] + familiar[:offset]
-            items = [*mixes[:2], *discovery[:4], *familiar[:6]]
-        else:
-            items = [
-                {"id": f"epoch-{epoch}:{kind}:{index}"}
-                for index in range(counts[kind])
-            ]
+        items = [
+            {"id": f"epoch-{epoch}:{kind}:{index}"}
+            for index in range(counts[kind])
+        ]
         output.append(
             DiscoveryRow(
                 id=kind,
                 title=kind,
                 kind=kind,
-                item_type="radio" if kind == "popular_radio" else "track",
+                item_type="track",
                 items=items,
             )
         )
@@ -1299,9 +975,10 @@ def _rows(epoch: int, radio_cards: list[dict]) -> list[DiscoveryRow]:
 
 
 def test_immutable_feed_build_meets_time_and_quality_budget(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "build-budget.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "build-budget.sqlite"))
     now = time.time()
     candidates = [
         CandidateInventory(
@@ -1339,7 +1016,7 @@ def test_immutable_feed_build_meets_time_and_quality_budget(
     monkeypatch.setattr(
         "auralis_backend.home_feed.composer.build_rows_from_pools",
         lambda _pools, taste: (
-            _rows(taste.rotation_epoch, list(radio.reservoir_cards)),
+            _rows(taste.rotation_epoch),
             {},
             {},
             {"accepted": True},
@@ -1387,103 +1064,5 @@ def test_immutable_feed_build_meets_time_and_quality_budget(
                 "because_you_played",
             },
         ).accepted is True
-        popular_radio = next(
-            row for row in record.payload["rows"] if row["kind"] == "popular_radio"
-        )
-        assert evaluate_popular_radio_contract(popular_radio["items"]).accepted
+        assert all(row["kind"] != "popular_radio" for row in record.payload["rows"])
         assert record.payload["diagnostics"]["feed_external_calls"] == 0
-
-
-def test_unchanged_radio_does_not_block_fresh_feed_rows(
-    monkeypatch, tmp_path: pathlib.Path
-) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "similar-radio.sqlite"))
-    now = time.time()
-    candidates = [
-        CandidateInventory(
-            user_scope_id="user-1",
-            profile_fingerprint="profile-1",
-            generated_at=now - index,
-            expires_at=now - index + CANDIDATE_SNAPSHOT_TTL_SECONDS,
-            generation_id=f"candidate-generation-{index + 1}",
-            coverage={"ready": True},
-        )
-        for index in range(3)
-    ]
-    radio = _radio_inventory(visible=True)
-    for candidate in candidates:
-        repositories.candidates.put(
-            CandidateSnapshotRecord(
-                snapshot_id=candidate.generation_id,
-                user_scope_id=candidate.user_scope_id,
-                profile_fingerprint=candidate.profile_fingerprint,
-                generated_at=candidate.generated_at,
-                expires_at=candidate.expires_at,
-                payload=candidate_inventory_to_payload(candidate),
-            )
-        )
-    repositories.radio.put(
-        RadioSnapshotRecord(
-            snapshot_id=radio.generation_id,
-            user_scope_id=radio.user_scope_id,
-            profile_fingerprint=radio.profile_fingerprint,
-            generated_at=radio.generated_at,
-            expires_at=radio.expires_at,
-            payload=artist_radio_inventory_to_payload(radio),
-        )
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.composer.build_rows_from_pools",
-        lambda _pools, taste: (
-            _rows(taste.rotation_epoch, list(radio.cards)),
-            {},
-            {},
-            {"accepted": True},
-        ),
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.composer.evaluate_quality",
-        lambda **_kwargs: (True, [], "launchable"),
-    )
-    composer = HomeFeedComposer(repositories)
-    taste = TasteProfile(
-        user_scope_id="user-1",
-        profile_key="profile-1",
-        signal_tier="established",
-    )
-
-    first = composer.compose(
-        taste,
-        reason="similarity-regression",
-        candidate_snapshot_id=candidates[0].generation_id,
-        radio_snapshot_id=radio.generation_id,
-    )
-    second = composer.compose(
-        taste,
-        reason="similarity-regression",
-        candidate_snapshot_id=candidates[1].generation_id,
-        radio_snapshot_id=radio.generation_id,
-    )
-
-    assert first.reason == "active_initialized"
-    assert second.reason == "ready_appended"
-    assert len(repositories.state.get("user-1").ready_artifact_ids) == 1
-
-    # A retry that changes neither radio nor the other rows remains blocked.
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.composer.build_rows_from_pools",
-        lambda _pools, _taste: (
-            _rows(2, list(radio.cards)),
-            {},
-            {},
-            {"accepted": True},
-        ),
-    )
-    third = composer.compose(
-        taste,
-        reason="similarity-regression",
-        candidate_snapshot_id=candidates[2].generation_id,
-        radio_snapshot_id=radio.generation_id,
-    )
-    assert third.reason == "artifact_unchanged"
-    assert len(repositories.state.get("user-1").ready_artifact_ids) == 1

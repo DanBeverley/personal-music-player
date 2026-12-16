@@ -15,7 +15,7 @@ from .config import ADAPTIVE_HOME_ROW_KINDS, HOME_CHART_ROW_MIN_TRACKS, HOME_THE
 from .inventory import canonical_item_identity, recommendation_track_identities
 from .ranking import _candidate_is_admitted, balance_exposure
 from .schema import DiscoveryCandidate, DiscoveryRow, TasteProfile, composition_facts
-from .source_registry import _VERIFIED_TTL_SECONDS
+from .source_registry import _VERIFIED_TTL_SECONDS, metadata_discovery
 from .track_tags import recording_tags
 from ..domain.catalog import normalize_artist_name
 from ..recommend.feature_store import load_catalog_feature, recording_genre_family, store_catalog_feature
@@ -130,6 +130,9 @@ def has_home_playback_proof(candidate: DiscoveryCandidate, now: float) -> bool:
     source = item.get("playback")
     if candidate.item_type != "track" or item.get("playable") is False or not isinstance(source, dict):
         return False
+    if metadata_discovery() and source.get("identity_matched") is True:
+        return (source.get("provider") == "youtube" and source.get("source_id") == track_id(item)
+                and bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", str(source.get("source_id")))))
     stamp = source.get("verified_at")
     return bool(
         source.get("provider") and source.get("source_id") == track_id(item)

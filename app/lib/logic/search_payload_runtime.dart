@@ -308,7 +308,10 @@ Future<SearchFetchResult> fetchSearchPayload(
       final timedResponse = await _runSearchRequest(
         proxyControlHttpClient.post(
           buildProxyUri('/search'),
-          headers: {'Content-Type': 'application/json'},
+          headers: {
+            'Content-Type': 'application/json',
+            ...proxyAccountHeaders(body['user_scope_id'] as String?),
+          },
           body: jsonEncode({ ...body, if (cursor.isNotEmpty) 'cursor': cursor }),
         ),
         timeout,

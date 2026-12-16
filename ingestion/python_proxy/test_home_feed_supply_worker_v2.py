@@ -22,11 +22,9 @@ from auralis_backend.discovery.inventory import (  # noqa: E402
     CandidateInventory,
     candidate_inventory_from_payload,
     candidate_inventory_supply_status,
-)
-from auralis_backend.discovery.radio_inventory import (  # noqa: E402
-    ArtistRadioInventory,
-    RADIO_DISCOVERY_RESERVE_TARGET_CARDS,
-    RADIO_WORKING_RESERVOIR_TARGET_CARDS,
+    candidate_inventory_to_payload,
+    load_candidate_inventory,
+    store_candidate_inventory,
 )
 from auralis_backend.discovery.schema import DiscoveryCandidate, TasteProfile  # noqa: E402
 from auralis_backend.home_feed.candidate_supply import (  # noqa: E402
@@ -44,9 +42,6 @@ from auralis_backend.home_feed.contracts import (  # noqa: E402
 from auralis_backend.home_feed.composer import ComposeOutcome  # noqa: E402
 from auralis_backend.home_feed.radio_supply import (  # noqa: E402
     ArtworkSupplyService,
-    RadioSupplyOutcome,
-    RadioSupplyService,
-    _radio_expansion_needed,
 )
 from auralis_backend.home_feed.repositories import HomeRepositorySet  # noqa: E402
 from auralis_backend.home_feed.scheduler import HomeJobScheduler  # noqa: E402
@@ -55,16 +50,7 @@ from auralis_backend.home_feed.worker import (  # noqa: E402
     HomeFeedWorker,
     HomeWorkerResult,
 )
-
-
-def _factory(path: pathlib.Path):
-    def connect() -> sqlite3.Connection:
-        connection = sqlite3.connect(path, timeout=15)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=15000")
-        return connection
-
-    return connect
+from auralis_backend.storage.session_store import MemorySessionStore  # noqa: E402
 
 
 def _taste(profile_key: str = "profile-1") -> TasteProfile:
@@ -73,6 +59,35 @@ def _taste(profile_key: str = "profile-1") -> TasteProfile:
         profile_key=profile_key,
         signal_tier="established",
     )
+
+
+def test_candidate_inventory_cache_keeps_compact_writes_and_reads_legacy_values(monkeypatch) -> None:
+    monkeypatch.setenv("NEATIE_COMPACT_INVENTORY_WRITES", "1")
+    cache = MemorySessionStore(max_bytes=4096)
+    monkeypatch.setattr("auralis_backend.discovery.inventory.get_session_store", lambda: cache)
+
+    def unavailable(*_args):
+        raise sqlite3.OperationalError("store unavailable")
+
+    monkeypatch.setattr("auralis_backend.recommend.store_runtime.open_recommendation_store_connection", unavailable)
+    now = time.time()
+    first = DiscoveryCandidate({"id": "first", "details": "a" * 18000}, "history", 0.9)
+    second = DiscoveryCandidate({"id": "second", "details": "b" * 18000}, "history", 0.8)
+    inventory = CandidateInventory("user-1", "profile-1", now, now + 3600,
+                                   pools={"similarity": [first, second]}, generation_id="first-generation")
+    assert store_candidate_inventory(object(), inventory)
+    from auralis_backend.discovery.inventory import _key
+    from auralis_backend.storage.inventory_codec import _MARKER
+    assert _MARKER in cache.get(_key("user-1"))
+    assert load_candidate_inventory(object(), "user-1") == inventory
+    newer = replace(inventory, generation_id="second-generation", pools={"similarity": [second, first]})
+    assert store_candidate_inventory(object(), newer, expected_ready_generation_id="first-generation")
+    assert load_candidate_inventory(object(), "user-1") == newer
+    assert not store_candidate_inventory(object(), inventory, expected_ready_generation_id="first-generation")
+
+    legacy = replace(inventory, pools={}, generation_id="legacy-generation")
+    cache.set(_key("user-1"), candidate_inventory_to_payload(legacy), 60)
+    assert load_candidate_inventory(object(), "user-1") == legacy
 
 
 def test_owned_home_lanes_execute_without_provider_head_of_line_blocking(
@@ -99,8 +114,8 @@ def test_owned_home_lanes_execute_without_provider_head_of_line_blocking(
 
     assert {result.job_type for result in results} == {
         "compose_feed",
-        "refresh_candidates",
-        "refresh_radio",
+        "reconcile_interaction",
+        "reconcile_supply",
         "repair_artwork",
     }
 
@@ -124,8 +139,8 @@ def _seed_candidate(
     )
 
 
-def test_album_reserve_counts_unseen_artists_not_raw_album_cards(tmp_path) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "album-reserve.sqlite"))
+def test_album_reserve_counts_unseen_artists_not_raw_album_cards(home_db_factory, tmp_path) -> None:
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "album-reserve.sqlite"))
     albums = [
         DiscoveryCandidate(
             item={
@@ -187,8 +202,8 @@ def test_unseen_album_shortage_prioritizes_discovery_artist_acquisition() -> Non
     assert album_requests[0].provider == "ytmusic"
 
 
-def test_candidate_supply_excludes_radio_provider_work(monkeypatch, tmp_path) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "candidate.sqlite"))
+def test_candidate_supply_excludes_radio_provider_work(home_db_factory, monkeypatch, tmp_path) -> None:
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "candidate.sqlite"))
     now = time.time()
     existing = CandidateInventory(
         user_scope_id="user-1",
@@ -200,7 +215,7 @@ def test_candidate_supply_excludes_radio_provider_work(monkeypatch, tmp_path) ->
     )
     observed: dict[str, object] = {}
 
-    def plan(_taste, *, acquisition_ledger, allowed_pools):
+    def plan(_taste, *, acquisition_ledger, allowed_pools, include_home_themes=False):
         observed["allowed_pools"] = allowed_pools
         return CandidateEnrichmentPlan(user_scope_id="user-1")
 
@@ -231,9 +246,10 @@ def test_candidate_supply_excludes_radio_provider_work(monkeypatch, tmp_path) ->
 
 
 def test_identical_usable_supply_keeps_one_revision_and_enters_backoff(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "same-supply.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "same-supply.sqlite"))
     now = time.time()
     track = DiscoveryCandidate(
         item={
@@ -329,9 +345,10 @@ def test_candidate_watermarks_report_low_and_target_reserves_separately() -> Non
 
 
 def test_expired_candidate_inventory_enters_real_refresh_path_without_crashing(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "expired-candidate.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "expired-candidate.sqlite"))
     now = time.time()
     expired = CandidateInventory(
         user_scope_id="user-1",
@@ -349,7 +366,7 @@ def test_expired_candidate_inventory_enters_real_refresh_path_without_crashing(
         lambda *_args, **_kwargs: expired,
     )
 
-    def plan(_taste, *, acquisition_ledger, allowed_pools):
+    def plan(_taste, *, acquisition_ledger, allowed_pools, include_home_themes=False):
         observed["refresh_required"] = acquisition_ledger.get(
             "candidate_refresh_required"
         )
@@ -384,11 +401,12 @@ def test_expired_candidate_inventory_enters_real_refresh_path_without_crashing(
 
 
 def test_expired_ready_inventory_reaches_provider_and_publishes_returned_supply(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
     """Regression for stale counts suppressing the actual refresh request."""
 
-    repositories = HomeRepositorySet(_factory(tmp_path / "expired-refresh-result.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "expired-refresh-result.sqlite"))
     now = time.time()
     stable_profile = home_supply_profile_fingerprint("user-1")
     old_track = DiscoveryCandidate(
@@ -532,9 +550,10 @@ def test_expired_ready_inventory_reaches_provider_and_publishes_returned_supply(
 
 
 def test_candidate_supply_consolidates_an_old_profile_without_losing_facts(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "profile-drift.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "profile-drift.sqlite"))
     now = time.time()
     wrong_profile = CandidateInventory(
         user_scope_id="user-1",
@@ -561,7 +580,6 @@ def test_candidate_supply_consolidates_an_old_profile_without_losing_facts(
 
     outcome = CandidateSupplyService(object(), repositories).refresh(
         _taste("profile-current"),
-        force=True,
     )
 
     assert outcome.ready is True
@@ -572,12 +590,15 @@ def test_candidate_supply_consolidates_an_old_profile_without_losing_facts(
     assert migrated is not None
     assert migrated.profile_fingerprint == home_supply_profile_fingerprint("user-1")
     assert migrated.snapshot_id != "candidate-old"
+    assert migrated.generated_at == wrong_profile.generated_at
+    assert migrated.expires_at == wrong_profile.expires_at
 
 
 def test_candidate_scheduler_supersedes_stale_pending_generation(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "candidate-singleton.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "candidate-singleton.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -610,9 +631,10 @@ def test_candidate_scheduler_supersedes_stale_pending_generation(
 
 
 def test_compose_scheduler_coalesces_the_exact_supply_pair(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "compose-pair.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "compose-pair.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -642,241 +664,12 @@ def test_compose_scheduler_coalesces_the_exact_supply_pair(
     ) == 1
 
 
-def test_radio_scheduler_replaces_stale_pending_candidate_generation(
-    monkeypatch, tmp_path
-) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "radio-singleton.sqlite"))
-    monkeypatch.setattr(
-        HomeRepositorySet,
-        "from_server",
-        classmethod(lambda _cls, _server: repositories),
-    )
-    scheduler = HomeJobScheduler(object())
-
-    old = scheduler.radio(
-        {"user_scope_id": "user-1"},
-        reason="old-supply",
-        candidate_snapshot_id="candidate-old",
-        generation_hint="candidate-old",
-    )
-    current = scheduler.radio(
-        {"user_scope_id": "user-1"},
-        reason="current-supply",
-        candidate_snapshot_id="candidate-current",
-        generation_hint="candidate-current",
-    )
-
-    assert current.job_id != old.job_id
-    assert repositories.jobs.get(old.job_id).status is HomeJobStatus.CANCELLED
-    assert current.payload["candidate_snapshot_id"] == "candidate-current"
-
-
-def test_radio_supply_owns_only_radio_acquisition_and_stops_when_nothing_schedules(
-    monkeypatch, tmp_path
-) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "radio.sqlite"))
-    now = time.time()
-    candidate = CandidateInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=now,
-        expires_at=now + 3600,
-        generation_id="candidate-ready",
-        coverage={"ready": True},
-    )
-    observed: dict[str, object] = {}
-
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.load_candidate_inventory",
-        lambda *_args, **_kwargs: candidate,
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.load_artist_radio_inventory",
-        lambda *_args, **_kwargs: None,
-    )
-
-    def plan(_taste, **kwargs):
-        observed.update(kwargs)
-        return CandidateEnrichmentPlan(user_scope_id="user-1")
-
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.build_enrichment_plan", plan
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.radio_supply.materialize_enrichment_plan",
-        lambda *_args, **_kwargs: MaterializedCandidateSupply(
-            diagnostics={"scheduled_request_count": 0}
-        ),
-    )
-
-    outcome = RadioSupplyService(object(), repositories).refresh(
-        SimpleNamespace(
-            user_scope_id="user-1",
-            profile_key="profile-1",
-            listened_artists=[],
-            top_artists=[],
-            artist_hints=[],
-        )
-    )
-
-    assert observed["allowed_pools"] == {"radio_artist_catalog"}
-    assert outcome.reason == "no_scheduled_radio_work"
-    assert outcome.retryable is True
-
-
-def test_radio_discovery_seeds_skip_familiar_occupied_and_saturated_artists(
-    tmp_path,
-) -> None:
-    service = RadioSupplyService(
-        object(), HomeRepositorySet(_factory(tmp_path / "seeds.sqlite"))
-    )
-    inventory = SimpleNamespace(
-        pools={
-            "artist_graph": [
-                SimpleNamespace(item={"artist": "Familiar", "provider_artist_id": "a"}),
-                SimpleNamespace(item={"artist": "Saturated", "provider_artist_id": "b"}),
-                SimpleNamespace(item={"artist": "Fresh", "provider_artist_id": "c"}),
-            ],
-            "popularity": [
-                SimpleNamespace(item={"artist": "Occupied", "provider_artist_id": "d"})
-            ],
-        }
-    )
-    seeds = service._discovery_seeds(
-        inventory,
-        SimpleNamespace(
-            listened_artists=["Familiar"], top_artists=[], artist_hints=[]
-        ),
-        [{"seed_artist_identity": "provider:artist:d"}],
-        own_counts={"provider:artist:b": 12},
-    )
-
-    assert [seed["name"] for seed in seeds] == ["Fresh"]
-
-
-def test_radio_discovery_seeds_accept_similarity_canonical_artist_identity(
-    tmp_path,
-) -> None:
-    service = RadioSupplyService(
-        object(), HomeRepositorySet(_factory(tmp_path / "similarity-seeds.sqlite"))
-    )
-    inventory = SimpleNamespace(
-        pools={
-            "similarity": [
-                SimpleNamespace(
-                    item={
-                        "artist": "Adjacent Artist",
-                        "canonical_artist_id": "musicbrainz:artist:adjacent-1",
-                    }
-                )
-            ]
-        }
-    )
-
-    seeds = service._discovery_seeds(
-        inventory,
-        SimpleNamespace(listened_artists=[], top_artists=[], artist_hints=[]),
-        [],
-        own_counts={},
-    )
-
-    assert seeds == [
-        {
-            "key": "musicbrainz:artist:adjacent-1",
-            "name": "Adjacent Artist",
-            "musicbrainz_artist_id": "adjacent-1",
-            "provider_artist_id": None,
-            "source": "similarity",
-        }
-    ]
-
-
-def test_radio_replenishment_is_demand_based_not_fixed_to_full_storage() -> None:
-    cards = [
-        {
-            "id": f"radio-{index}",
-            "seed_artist_identity": f"artist-{index}",
-            "seed_affinity": (
-                "exploratory"
-                if index < RADIO_DISCOVERY_RESERVE_TARGET_CARDS
-                else "direct"
-            ),
-        }
-        for index in range(RADIO_WORKING_RESERVOIR_TARGET_CARDS)
-    ]
-    inventory = ArtistRadioInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=time.time(),
-        expires_at=time.time() + 3600,
-        generation_id="radio-demand-ready",
-        cards=cards[:10],
-        reservoir_cards=cards,
-        diagnostics={
-            "discovery_card_count": RADIO_DISCOVERY_RESERVE_TARGET_CARDS,
-            "unexposed_deficit": 0,
-            "visible_discovery_target_deficit": 0,
-        },
-    )
-
-    assert _radio_expansion_needed(inventory) is False
-    inventory.diagnostics["unexposed_deficit"] = 4
-    assert _radio_expansion_needed(inventory) is True
-
-
-def test_radio_snapshot_revision_is_idempotent_for_same_verified_supply(
-    tmp_path,
-) -> None:
-    database_path = tmp_path / "semantic-radio.sqlite"
-    repositories = HomeRepositorySet(_factory(database_path))
-    now = time.time()
-    card = {
-        "id": "radio-artist-1",
-        "seed_artist_identity": "musicbrainz:artist:artist-1",
-        "artwork_owner_identity": "musicbrainz:artist:artist-1",
-        "thumbnail": "/artist_artwork/artist-1",
-        "tracks": [{"id": f"track-{index}"} for index in range(12)],
-    }
-    first = ArtistRadioInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=now,
-        expires_at=now + 3600,
-        generation_id="attempt-1",
-        cards=[card],
-        reservoir_cards=[card],
-        diagnostics={"request_progress": 1},
-    )
-    second = ArtistRadioInventory(
-        user_scope_id="user-1",
-        profile_fingerprint="profile-1",
-        generated_at=now + 1,
-        expires_at=now + 3601,
-        generation_id="attempt-2",
-        cards=[dict(card)],
-        reservoir_cards=[dict(card)],
-        diagnostics={"request_progress": 99},
-    )
-    service = RadioSupplyService(object(), repositories)
-
-    first_id = service._publish_snapshot(first)
-    second_id = service._publish_snapshot(second)
-
-    assert second_id == first_id
-    connection = sqlite3.connect(database_path)
-    try:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM home_radio_snapshots"
-        ).fetchone()[0] == 1
-    finally:
-        connection.close()
-
-
 def test_candidate_snapshot_ignores_mutable_ledger_and_detached_radio_pools(
+    home_db_factory,
     tmp_path,
 ) -> None:
     database_path = tmp_path / "candidate-ledger-idempotency.sqlite"
-    repositories = HomeRepositorySet(_factory(database_path))
+    repositories = HomeRepositorySet(home_db_factory(database_path))
     now = time.time()
     candidate = DiscoveryCandidate(
         item_type="track",
@@ -966,13 +759,14 @@ def test_artwork_supply_resolves_exact_artist_entity_before_r2_cache(
                 {
                     "artist": "New Artist",
                     "browseId": "UC-new-artist",
+                    "mbid": "new-artist",
                     "thumbnails": [{"url": "https://img.test/search.jpg"}],
                 }
             ]
 
         def get_artist(self, artist_id):
             assert artist_id == "UC-new-artist"
-            return {"thumbnails": [{"url": "https://img.test/profile.jpg"}]}
+            return {"name": "New Artist", "thumbnails": [{"url": "https://img.test/profile.jpg"}]}
 
     def cache(_server, record):
         captured.append(dict(record))
@@ -1010,43 +804,11 @@ class _CandidateSupply:
         )
 
 
-class _RadioSupply:
-    def refresh(self, _taste, *, candidate_snapshot_id=""):
-        return RadioSupplyOutcome(
-            snapshot_id="radio-ready",
-            ready=True,
-            made_progress=True,
-            reservoir_count=36,
-            discovery_count=12,
-            artwork_records=(
-                {
-                    "canonical_artist_id": "artist-1",
-                    "name": "Artist One",
-                    "artwork_source_url": "https://example.test/artist.jpg",
-                },
-            ),
-            reason="radio_snapshot_ready",
-        )
-
-    def recompose(self, _taste):
-        return RadioSupplyOutcome(
-            snapshot_id="radio-after-artwork",
-            ready=True,
-            reservoir_count=36,
-            discovery_count=12,
-            reason="radio_recomposed",
-        )
-
-
-class _ArtworkSupply:
-    def repair(self, _record):
-        return True
-
-
-def test_successful_artwork_batch_schedules_only_one_radio_reconcile(
+def test_successful_artwork_batch_does_not_restart_retired_radio(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "artwork-radio-batch.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "artwork-radio-batch.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -1073,74 +835,21 @@ def test_successful_artwork_batch_schedules_only_one_radio_reconcile(
         )
 
     worker = HomeFeedWorker(object(), worker_id="artwork-batch-worker")
-    worker._artwork_supply = _ArtworkSupply()
-    worker._radio_supply = _RadioSupply()
+    worker._artwork_supply = SimpleNamespace(repair=lambda _record: True)
     worker._handlers[HomeJobType.COMPOSE_FEED] = lambda _job: None
     worker.run_until_idle(max_jobs=8)
 
     jobs = repositories.jobs.list_for_scope("user-1")
-    radio_jobs = [
-        job for job in jobs if job.job_type is HomeJobType.REFRESH_RADIO
-    ]
-    assert len(radio_jobs) == 1
-    assert radio_jobs[0].status is HomeJobStatus.SUCCEEDED
-
-
-def test_ready_radio_publishes_then_bounded_job_continues_reserve_expansion(
-    monkeypatch, tmp_path
-) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "radio-expansion.sqlite"))
-    monkeypatch.setattr(
-        HomeRepositorySet,
-        "from_server",
-        classmethod(lambda _cls, _server: repositories),
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.worker.build_taste_profile",
-        lambda _server, req: SimpleNamespace(
-            user_scope_id=req.user_scope_id,
-            profile_key="profile-1",
-        ),
-    )
-    _seed_candidate(repositories, "candidate-ready")
-    HomeJobScheduler(object()).radio(
-        {"user_scope_id": "user-1"},
-        reason="candidate_snapshot_ready",
-        candidate_snapshot_id="candidate-ready",
-        generation_hint="radio-expansion",
-    )
-    worker = HomeFeedWorker(object(), worker_id="radio-expansion-worker")
-    worker._radio_supply = SimpleNamespace(
-        refresh=lambda _taste, **_kwargs: RadioSupplyOutcome(
-            snapshot_id="radio-ready-new",
-            ready=True,
-            made_progress=True,
-            scheduled_requests=1,
-            reservoir_count=24,
-            discovery_count=5,
-            expansion_needed=True,
-            reason="radio_snapshot_ready",
-        )
-    )
-
-    result = worker.run_once()
-    jobs = repositories.jobs.list_for_scope("user-1")
-
-    assert result.outcome == "retry"
-    assert any(
-        job.job_type is HomeJobType.COMPOSE_FEED
-        and job.status is HomeJobStatus.PENDING
-        for job in jobs
-    )
-    radio_job = next(job for job in jobs if job.job_type is HomeJobType.REFRESH_RADIO)
-    assert radio_job.status is HomeJobStatus.RETRY
-    assert radio_job.last_error == "radio_reserve_replenish"
+    assert not any(job.job_type is HomeJobType.REFRESH_RADIO for job in jobs)
+    assert sum(job.job_type is HomeJobType.REPAIR_ARTWORK and
+               job.status is HomeJobStatus.SUCCEEDED for job in jobs) == 2
 
 
 def test_stored_feed_requests_next_allocation_from_same_verified_supply(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "successor-supply.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "successor-supply.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -1187,7 +896,6 @@ def test_stored_feed_requests_next_allocation_from_same_verified_supply(
         job.job_type is HomeJobType.COMPOSE_FEED
         and job.status is HomeJobStatus.PENDING
         and job.payload["candidate_snapshot_id"] == "candidate-a"
-        and job.payload["radio_snapshot_id"] == "radio-a"
         and job.payload["allocation_epoch"] == 2
         for job in jobs
     )
@@ -1199,9 +907,10 @@ def test_stored_feed_requests_next_allocation_from_same_verified_supply(
 
 
 def test_compose_slot_consumes_latest_supply_available_when_worker_runs(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "latest-compose-supply.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "latest-compose-supply.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -1230,8 +939,7 @@ def test_compose_slot_consumes_latest_supply_available_when_worker_runs(
         return ComposeOutcome(
             stored=False,
             candidate_snapshot_id=kwargs["candidate_snapshot_id"],
-            radio_snapshot_id=kwargs["radio_snapshot_id"],
-            reason="artifact_unchanged",
+            reason="supply_pair_consumed",
         )
 
     worker = HomeFeedWorker(object(), worker_id="latest-supply-worker")
@@ -1243,27 +951,8 @@ def test_compose_slot_consumes_latest_supply_available_when_worker_runs(
     assert observed["candidate_snapshot_id"] == "candidate-new"
 
 
-class _IncompleteFloodRadioSupply:
-    def refresh(self, _taste, *, candidate_snapshot_id=""):
-        return RadioSupplyOutcome(
-            ready=False,
-            reservoir_count=19,
-            discovery_count=3,
-            artwork_records=tuple(
-                {
-                    "canonical_artist_id": f"musicbrainz:artist:{index % 5}",
-                    "name": f"Artist {index % 5}",
-                    "artwork_source_url": f"https://example.test/{index}.jpg",
-                }
-                for index in range(140)
-            ),
-            retryable=True,
-            reason="radio_contract_incomplete",
-        )
-
-
-def test_usage_cycle_is_owned_by_durable_jobs(monkeypatch, tmp_path) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "worker.sqlite"))
+def test_usage_cycle_is_owned_by_durable_jobs(home_db_factory, monkeypatch, tmp_path) -> None:
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "worker.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -1285,8 +974,7 @@ def test_usage_cycle_is_owned_by_durable_jobs(monkeypatch, tmp_path) -> None:
     _seed_candidate(repositories, "candidate-ready")
     worker = HomeFeedWorker(object(), worker_id="test-worker")
     worker._candidate_supply = _CandidateSupply()
-    worker._radio_supply = _RadioSupply()
-    worker._artwork_supply = _ArtworkSupply()
+    worker._artwork_supply = SimpleNamespace(repair=lambda _record: True)
     # This test isolates durable scheduling and supply ownership; composer
     # behavior is covered by the lifecycle suite.
     worker._handlers[HomeJobType.COMPOSE_FEED] = lambda _job: None
@@ -1297,20 +985,28 @@ def test_usage_cycle_is_owned_by_durable_jobs(monkeypatch, tmp_path) -> None:
     assert results
     assert {job.job_type for job in jobs} == {
         HomeJobType.REFRESH_CANDIDATES,
-        HomeJobType.REFRESH_RADIO,
-        HomeJobType.REPAIR_ARTWORK,
         HomeJobType.COMPOSE_FEED,
     }
     assert all(job.status is HomeJobStatus.SUCCEEDED for job in jobs)
     assert sum(job.job_type is HomeJobType.REFRESH_CANDIDATES for job in jobs) == 1
-    assert sum(job.job_type is HomeJobType.REFRESH_RADIO for job in jobs) == 2
-    assert sum(job.job_type is HomeJobType.REPAIR_ARTWORK for job in jobs) == 1
 
 
-def test_initial_feed_composes_before_incomplete_radio_without_a_retry_loop(
-    monkeypatch, tmp_path
-) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "artwork-flood.sqlite"))
+def test_worker_finishes_restored_radio_job_without_provider_work(home_db_factory, monkeypatch, tmp_path):
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "legacy-radio.sqlite"))
+    monkeypatch.setattr(
+        HomeRepositorySet, "from_server",
+        classmethod(lambda _cls, _server: repositories),
+    )
+    queued = repositories.jobs.enqueue("user-1", HomeJobType.REFRESH_RADIO, "archive-job")
+    worker = HomeFeedWorker(object(), worker_id="restore-test")
+
+    assert worker.run_once().outcome == "succeeded"
+    assert repositories.jobs.get(queued.job_id).status is HomeJobStatus.SUCCEEDED
+    assert len(repositories.jobs.list_for_scope("user-1")) == 1
+
+
+def test_worker_failure_uses_one_durable_retry_state(home_db_factory, monkeypatch, tmp_path) -> None:
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "retry.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -1324,61 +1020,17 @@ def test_initial_feed_composes_before_incomplete_radio_without_a_retry_loop(
         ),
     )
     scheduler = HomeJobScheduler(object())
-    scheduler.candidates(
+    job = scheduler.candidates(
         {"user_scope_id": "user-1"},
         reason="candidate_inventory_refresh",
-        generation_hint="flood-cycle",
-    )
-    _seed_candidate(repositories, "candidate-ready")
-    worker = HomeFeedWorker(object(), worker_id="flood-worker")
-    worker._candidate_supply = _CandidateSupply()
-    worker._radio_supply = _IncompleteFloodRadioSupply()
-    execution_order: list[str] = []
-    worker._handlers[HomeJobType.COMPOSE_FEED] = (
-        lambda _job: execution_order.append("compose")
-    )
-
-    results = worker.run_until_idle(max_jobs=3)
-    jobs = repositories.jobs.list_for_scope("user-1")
-    artwork = [job for job in jobs if job.job_type is HomeJobType.REPAIR_ARTWORK]
-
-    assert [result.job_type for result in results] == [
-        HomeJobType.REFRESH_CANDIDATES.value,
-        HomeJobType.COMPOSE_FEED.value,
-        HomeJobType.REFRESH_RADIO.value,
-    ]
-    assert execution_order == ["compose"]
-    assert len(artwork) == 5
-    assert all(job.priority < 100 for job in artwork)
-
-
-def test_worker_failure_uses_one_durable_retry_state(monkeypatch, tmp_path) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "retry.sqlite"))
-    monkeypatch.setattr(
-        HomeRepositorySet,
-        "from_server",
-        classmethod(lambda _cls, _server: repositories),
-    )
-    monkeypatch.setattr(
-        "auralis_backend.home_feed.worker.build_taste_profile",
-        lambda _server, req: SimpleNamespace(
-            user_scope_id=req.user_scope_id,
-            profile_key="profile-1",
-        ),
-    )
-    scheduler = HomeJobScheduler(object())
-    job = scheduler.radio(
-        {"user_scope_id": "user-1"},
-        reason="radio_supply_refresh",
         generation_hint="retry-cycle",
     )
     worker = HomeFeedWorker(object(), worker_id="retry-worker")
-    worker._radio_supply = SimpleNamespace(
-        refresh=lambda _taste: RadioSupplyOutcome(
-            retryable=True,
-            reason="provider_temporarily_unavailable",
-        )
-    )
+
+    def fail(_job):
+        raise RuntimeError("provider temporarily unavailable")
+
+    worker._handlers[HomeJobType.REFRESH_CANDIDATES] = fail
 
     result = worker.run_once()
     persisted = repositories.jobs.get(job.job_id)
@@ -1391,9 +1043,10 @@ def test_worker_failure_uses_one_durable_retry_state(monkeypatch, tmp_path) -> N
 
 
 def test_worker_renews_the_lease_while_a_handler_is_running(
+    home_db_factory,
     monkeypatch, tmp_path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "renew.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "renew.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",

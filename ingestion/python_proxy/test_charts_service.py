@@ -113,6 +113,104 @@ def test_refresh_persists_playable_chart_and_reports_rank_history(
     assert any(entry["rank_change"] != 0 for entry in payload["entries"])
 
 
+def test_chart_keeps_ranking_when_history_times_out_and_demand_is_busy(tmp_path, monkeypatch):
+    from auralis_backend.recommend.turso_store import TransientTursoError
+
+    service = ChartsService(_server(tmp_path / "charts.sqlite"))
+    service._repository.publish(
+        country="GLOBAL", range_key="week", entries=[{"entity_key": "track", "title": "Song"}],
+        provider_status={},
+    )
+
+    def blocked(*args, **kwargs):
+        raise TransientTursoError("temporary")
+
+    monkeypatch.setattr(service._repository, "record_demand", blocked)
+    monkeypatch.setattr(service._repository, "chart_history", blocked)
+    callbacks = []
+    result = service.get(defer=lambda call, *args: callbacks.append((call, args)))
+    assert [item["title"] for item in result["entries"]] == ["Song"]
+    assert result["chart_history"] == [] and not result["history_available"]
+    assert not result["entries"][0]["is_new_entry"]
+    [(callback, args)] = callbacks
+    callback(*args)
+
+
+def test_public_home_keeps_recent_last_good_card_while_updating(tmp_path):
+    service = ChartsService(_server(tmp_path / "charts.sqlite"))
+    now = time.time()
+    catalog = service.home_collections
+    card = catalog._card("US", "apple", "old", 100, [{"title": "Song"}], now - 9 * 86400)
+    assert service._repository.save_home_progress("US", "apple", 0, {"card": card, "next_at": now + 3600})
+    # Prevent this fixture from starting real provider work for the other sources.
+    catalog._running = True
+    assert catalog.get("ALL")["cards"] == [{**card, "stale": True}]
+
+
+def test_public_home_retries_publishing_verified_batch_without_rechecking_sources(tmp_path, monkeypatch):
+    from auralis_backend.charts import home_collections
+    from auralis_backend.recommend.turso_store import TransientTursoError
+
+    service = ChartsService(_server(tmp_path / "charts.sqlite"))
+    rows = [{"chart_rank": rank, "videoId": f"track{rank:06d}", "duration": 180}
+            for rank in range(1, 5)]
+    calls = []
+    saved = service._repository.save_home_progress
+
+    def save(*args):
+        calls.append("commit")
+        if calls.count("commit") == 1:
+            raise TransientTursoError("temporary")
+        return saved(*args)
+
+    def verify(_server, supply, _taste, **options):
+        assert options["persist_sources"] is False
+        calls.append("verify")
+        return MaterializedCandidateSupply(pools={"popularity": [
+            {**track, "playable": True} for track in supply.pools["popularity"]
+        ]})
+
+    monkeypatch.setattr(service._repository, "save_home_progress", save)
+    monkeypatch.setattr(home_collections, "_youtube_tracks", lambda *_: (rows, "new-edition", 4))
+    monkeypatch.setattr(home_collections, "verify_materialized_supply", verify)
+    monkeypatch.setattr(home_collections.time, "sleep", lambda _: None)
+    assert not service.home_collections._advance("VN", "youtube")
+    assert calls == ["verify", "commit", "commit"]
+    _, state = service._repository.home_progress("VN")[("VN", "youtube")]
+    assert state["card"]["edition"] == "new-edition"
+    assert state["card"]["track_count"] == 4
+
+
+def test_tiktok_reuses_matching_finished_global_run_without_another_actor_call(monkeypatch):
+    from datetime import datetime, timezone
+    from auralis_backend.charts.tiktok import TikTokCharts, _SOURCES
+
+    now = time.time()
+    run = {"finishedAt": datetime.fromtimestamp(now - 60, timezone.utc).isoformat(),
+           "defaultKeyValueStoreId": "input", "defaultDatasetId": "data"}
+    published = []
+    charts = TikTokCharts(None, SimpleNamespace(
+        latest=lambda *_: None,
+        publish=lambda **payload: published.append(payload),
+    ))
+
+    def request(method, path, **kwargs):
+        assert method == "get"
+        if path.endswith("/runs"):
+            return {"data": {"items": [run]}}
+        if path.endswith("/INPUT"):
+            return _SOURCES["GLOBAL"][2]
+        assert path == "/datasets/data/items"
+        return ["row"]
+
+    monkeypatch.setattr(charts, "_request", request)
+    monkeypatch.setattr("auralis_backend.charts.tiktok.sound_edition",
+                        lambda *_: ([{"entity_key": "sound"}], {}))
+    charts._refresh("GLOBAL")
+    [edition] = published
+    assert abs(edition["provider_status"]["tiktok"]["observed_at"] - (now - 60)) < .001
+
+
 def test_empty_chart_returns_warming_without_blocking_on_provider_io(
     tmp_path: pathlib.Path,
     monkeypatch,

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import groupby
 import json
 import re
+import sqlite3
 from threading import Lock, Thread
 import time
 import unicodedata
@@ -18,7 +19,8 @@ from ..discovery.structured_providers import (
     ListenBrainzClient,
 )
 from ..recommend.store_runtime import open_recommendation_store_connection
-from .home_collections import HomeChartCollections
+from ..recommend.turso_store import begin_priority_write, execute_single_write, sqlite_temporarily_unavailable
+from .home_collections import HomeChartCollections, _LAST_GOOD_SECONDS
 from .tiktok import TikTokCharts
 
 
@@ -190,14 +192,14 @@ class ChartsRepository:
     def claim_tiktok_refresh(self, country: str, *, now: float, interval: int) -> bool:
         connection = self._connect()
         try:
-            with connection:
-                claim = connection.execute(
-                    """INSERT INTO tiktok_chart_refresh(country, attempted_at) VALUES (?, ?)
-                       ON CONFLICT(country) DO UPDATE SET attempted_at = excluded.attempted_at
-                       WHERE tiktok_chart_refresh.attempted_at <= ?""",
-                    (country, now, now - interval),
-                )
-                return claim.rowcount == 1
+            claim = execute_single_write(
+                connection,
+                """INSERT INTO tiktok_chart_refresh(country, attempted_at) VALUES (?, ?)
+                   ON CONFLICT(country) DO UPDATE SET attempted_at = excluded.attempted_at
+                   WHERE tiktok_chart_refresh.attempted_at <= ?""",
+                (country, now, now - interval),
+            )
+            return claim.rowcount == 1
         finally:
             connection.close()
 
@@ -259,16 +261,17 @@ class ChartsRepository:
     def save_home_progress(self, country, provider, revision, state):
         connection = self._connect()
         try:
-            with connection:
-                result = connection.execute(
-                    """INSERT INTO home_chart_progress(country, provider, revision, payload_json)
-                       VALUES (?, ?, 1, ?)
-                       ON CONFLICT(country, provider) DO UPDATE
-                       SET payload_json=excluded.payload_json, revision=home_chart_progress.revision+1
-                       WHERE home_chart_progress.revision=?""",
-                    (country, provider, json.dumps(state, ensure_ascii=False), revision),
-                )
-                return result.rowcount == 1
+            result = execute_single_write(
+                connection,
+                """INSERT INTO home_chart_progress(country, provider, revision, payload_json)
+                   VALUES (?, ?, 1, ?)
+                   ON CONFLICT(country, provider) DO UPDATE
+                   SET payload_json=excluded.payload_json, revision=home_chart_progress.revision+1
+                   WHERE home_chart_progress.revision=?""",
+                (country, provider, json.dumps(state, ensure_ascii=False), revision),
+                priority=True,
+            )
+            return result.rowcount == 1
         finally:
             connection.close()
 
@@ -278,7 +281,7 @@ class ChartsRepository:
             return {row[0] for row in connection.execute(
                 """SELECT DISTINCT country FROM chart_snapshots
                    WHERE range_key IN ('home:apple','home:youtube') AND generated_at >= ?""",
-                (time.time() - 3 * 24 * 60 * 60,),
+                (time.time() - _LAST_GOOD_SECONDS,),
             )}
         finally:
             connection.close()
@@ -286,16 +289,16 @@ class ChartsRepository:
     def record_demand(self, country: str, range_key: str, *, at: float) -> None:
         connection = self._connect()
         try:
-            connection.execute(
+            execute_single_write(
+                connection,
                 """
                 INSERT INTO chart_demand(country, range_key, last_requested_at)
                 VALUES (?, ?, ?)
                 ON CONFLICT(country, range_key) DO UPDATE SET
-                    last_requested_at = excluded.last_requested_at
+                    last_requested_at = MAX(chart_demand.last_requested_at, excluded.last_requested_at)
                 """,
                 [country, range_key, float(at)],
             )
-            connection.commit()
         finally:
             connection.close()
 
@@ -336,7 +339,7 @@ class ChartsRepository:
         snapshot_id = str(uuid.uuid4())
         connection = self._connect()
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            begin_priority_write(connection)
             connection.execute(
                 """
                 INSERT INTO chart_snapshots(
@@ -353,33 +356,25 @@ class ChartsRepository:
                     json.dumps(provider_status, ensure_ascii=False),
                 ],
             )
-            for rank, entry in enumerate(entries, start=1):
-                connection.execute(
-                    """
-                    INSERT INTO chart_entries(
-                        snapshot_id, rank, entity_key, score, providers_json,
-                        payload_json
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        snapshot_id,
-                        rank,
-                        entry["entity_key"],
-                        float(entry.get("chart_score") or 0.0),
-                        json.dumps(entry.get("chart_providers") or []),
-                        json.dumps(entry, ensure_ascii=False),
-                    ],
-                )
+            connection.executemany(
+                """
+                INSERT INTO chart_entries(
+                    snapshot_id, rank, entity_key, score, providers_json, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (snapshot_id, rank, entry["entity_key"], float(entry.get("chart_score") or 0.0),
+                     json.dumps(entry.get("chart_providers") or [], separators=(",", ":")),
+                     json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
+                    for rank, entry in enumerate(entries, start=1)
+                ),
+            )
             cutoff = now - CHART_RETENTION_SECONDS
-            expired = connection.execute(
-                "SELECT snapshot_id FROM chart_snapshots WHERE generated_at < ?",
+            connection.execute(
+                "DELETE FROM chart_entries WHERE snapshot_id IN ("
+                "SELECT snapshot_id FROM chart_snapshots WHERE generated_at < ?)",
                 [cutoff],
-            ).fetchall()
-            for row in expired:
-                connection.execute(
-                    "DELETE FROM chart_entries WHERE snapshot_id = ?",
-                    [row["snapshot_id"]],
-                )
+            )
             connection.execute(
                 "DELETE FROM chart_snapshots WHERE generated_at < ?", [cutoff]
             )
@@ -1113,6 +1108,17 @@ class ChartsService:
             )
         return scheduled
 
+    def _record_chart_demand(self, key, now):
+        try:
+            self._repository.record_demand(*key, at=now)
+        except sqlite3.OperationalError as error:
+            if not sqlite_temporarily_unavailable(error):
+                raise
+            with self._refresh_lock:
+                if self._demand_recorded_at.get(key) == now:
+                    self._demand_recorded_at[key] = now - 4 * 60
+            print("[EBB:charts] demand_write_deferred=busy", flush=True)
+
     def get(
         self,
         *,
@@ -1123,6 +1129,7 @@ class ChartsService:
         include_history: bool = True,
         history_tracks: int = 5,
         history_editions: int = 8,
+        defer=None,
     ) -> Dict[str, Any]:
         if source == "tiktok":
             return self.tiktok.get(country.strip().upper(), include_history)
@@ -1132,9 +1139,15 @@ class ChartsService:
         safe_limit = max(1, min(int(limit), 60))
         demand_key = (country, range_key)
         now = time.time()
-        if now - self._demand_recorded_at.get(demand_key, 0.0) >= 5 * 60:
-            self._repository.record_demand(country, range_key, at=now)
-            self._demand_recorded_at[demand_key] = now
+        with self._refresh_lock:
+            record_demand = now - self._demand_recorded_at.get(demand_key, 0.0) >= 5 * 60
+            if record_demand:
+                self._demand_recorded_at[demand_key] = now
+        if record_demand:
+            if defer is None:
+                self._record_chart_demand(demand_key, now)
+            else:
+                defer(self._record_chart_demand, demand_key, now)
         snapshot = self._repository.latest(country, range_key)
         stale = not snapshot or snapshot["expires_at"] <= time.time()
         if stale:
@@ -1171,24 +1184,31 @@ class ChartsService:
                 or 10_000
             )
         entries = entries[:safe_limit]
-        previous = self._repository.previous_ranks(
-            country=country,
-            range_key=range_key,
-            before=snapshot["generated_at"],
-            source=source,
-        )
-        has_previous_snapshot = self._repository.has_snapshot_before(
-            country=country,
-            range_key=range_key,
-            before=snapshot["generated_at"],
-        )
-        history = self._repository.history(
-            country=country,
-            range_key=range_key,
-            entity_keys=[item.get("entity_key") for item in entries[:max(1, min(history_tracks, 40))]],
-            source=source,
-            limit=history_editions,
-        ) if include_history else {}
+        history, chart_history = {}, []
+        previous, has_previous_snapshot = {}, False
+        history_available = True
+        try:
+            previous = self._repository.previous_ranks(
+                country=country, range_key=range_key, before=snapshot["generated_at"], source=source,
+            )
+            has_previous_snapshot = self._repository.has_snapshot_before(
+                country=country, range_key=range_key, before=snapshot["generated_at"],
+            )
+            if include_history:
+                history = self._repository.history(
+                    country=country, range_key=range_key, source=source, limit=history_editions,
+                    entity_keys=[item.get("entity_key") for item in entries[:max(1, min(history_tracks, 40))]],
+                )
+                chart_history = self._repository.chart_history(
+                    country=country, range_key=range_key, source=source,
+                    latest=snapshot["generated_at"], limit=max(2, min(history_editions, 12)),
+                    entry_limit=safe_limit,
+                )
+        except sqlite3.OperationalError as error:
+            if not sqlite_temporarily_unavailable(error):
+                raise
+            history_available = False
+            print("[EBB:charts] history_read_deferred=busy", flush=True)
         for rank, item in enumerate(entries, start=1):
             previous_rank = previous.get(item["entity_key"])
             current_rank = (
@@ -1214,11 +1234,8 @@ class ChartsService:
             "generated_at": snapshot["generated_at"],
             "provider_status": snapshot["provider_status"],
             "refreshing": refreshing,
-            "chart_history": self._repository.chart_history(
-                country=country, range_key=range_key, source=source,
-                latest=snapshot["generated_at"], limit=max(2, min(history_editions, 12)),
-                entry_limit=safe_limit,
-            ) if include_history else [],
+            "chart_history": chart_history,
+            "history_available": history_available,
             "total_count": len([
                 item
                 for item in snapshot["entries"]

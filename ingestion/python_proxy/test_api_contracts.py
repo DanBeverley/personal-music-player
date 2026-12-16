@@ -255,7 +255,7 @@ class _FakeRecognitionService:
     def __init__(self) -> None:
         self.last_content_type = ""
 
-    async def recognize_audio(self, request):
+    async def recognize_audio(self, request, *, resolve_scope):
         self.last_content_type = request.headers.get("content-type", "")
         return {
             "status": "success",
@@ -283,6 +283,9 @@ class ApiContractTests(unittest.TestCase):
         auth = patch.object(routes, 'assistant_scope', side_effect=lambda request, claimed='guest', **kwargs: claimed)
         auth.start()
         self.addCleanup(auth.stop)
+        account = patch.object(routes, 'account_scope', side_effect=lambda request, claimed='guest', **kwargs: claimed)
+        account.start()
+        self.addCleanup(account.stop)
         self._original_server = routes._server
         self._original_search_service = routes._search_service
         self._original_recommendation_service = routes._recommendation_service

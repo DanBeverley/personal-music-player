@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from collections import Counter
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from auralis_backend.discovery.enrichment import MaterializedCandidateSupply
@@ -10,7 +11,10 @@ from auralis_backend.discovery.source_registry import (
     _load_sources,
     _match_source,
     _shortlist,
+    _source_can_verify,
     _store_sources,
+    _verify_source,
+    catalog_source_batch,
     playback_source_semantically_compatible,
     resolve_user_requested_playback_source,
     verify_materialized_supply,
@@ -56,6 +60,46 @@ def _source(index: int, *, state: str = "verified") -> dict:
         "source_match_version": "source-match-v2",
         "match_compatible": True,
     }
+
+
+def test_shared_catalog_reads_refresh_after_another_connection_writes(tmp_path, monkeypatch):
+    from auralis_backend.discovery import source_registry
+
+    monkeypatch.setenv("AURALIS_RECOMMENDATION_STORE_BACKEND", "sqlite")
+    monkeypatch.setenv("NEATIE_COMPACT_CATALOG_WRITES", "1")
+    server = SimpleNamespace(RECOMMENDATION_STORE_DB_PATH=str(tmp_path / "catalog.sqlite"),
+                             recommendation_store_lock=threading.RLock())
+    key = _entity_key(1)
+    source = {**_source(1, state="pending"), "evidence": {"description": "detail " * 100}}
+    _store_sources(server, [(key, source)])
+    with catalog_source_batch(), patch.object(source_registry, "_read_sources",
+                                              wraps=source_registry._read_sources) as read:
+        first = _load_sources(server, [key])
+        first[key][0]["evidence"]["description"] = "local change"
+        assert _load_sources(server, [key])[key][0]["evidence"] == source["evidence"]
+        assert [call.args[1] for call in read.call_args_list if call.args[1]] == [[key]]
+        _store_sources(server, [(key, {**source, **_source(1)})])
+        assert _load_sources(server, [key])[key][0]["verification_state"] == "verified"
+        assert [call.args[1] for call in read.call_args_list if call.args[1]] == [[key], [key]]
+
+
+def test_private_upload_remains_eligible_for_later_verification() -> None:
+    from auralis_backend.api.stream_sources import CachedStreamFailure
+
+    error = CachedStreamFailure({
+        'code': 'video_unavailable', 'message': 'This recording is unavailable',
+        'diagnostics': {'provider_reason': 'private_video'},
+    })
+    with patch('auralis_backend.api.stream_cache.get_stream_cache') as cache, patch(
+        'auralis_backend.api.stream_core_runtime.get_stream_info', side_effect=error,
+    ):
+        cache.return_value.enabled = False
+        source, outcome = _verify_source(_Server(), _entity_key(1), _source(1, state='pending'))
+
+    assert outcome == 'video_unavailable'
+    assert source['failure_diagnostics']['provider_reason'] == 'private_video'
+    assert not _source_can_verify(source, now=source['retry_at'] - 1)
+    assert _source_can_verify(source, now=source['retry_at'])
 
 
 def test_studio_recording_rejects_live_and_tribute_sources() -> None:
@@ -365,7 +409,8 @@ def test_shortlist_reserves_capacity_for_radio_and_complete_albums() -> None:
     assert counts["similarity"] == 8
 
 
-def test_saved_alternatives_try_authoritative_source_first() -> None:
+@patch.dict("os.environ", NEATIE_DEMAND_DRIVEN="0")
+def test_legacy_saved_alternatives_try_authoritative_source_first() -> None:
     supply = MaterializedCandidateSupply(pools={"similarity": [_track(1)]})
     unofficial = {**_source(1, state="pending"), "authority": "user_upload"}
     official = {
@@ -406,7 +451,8 @@ def test_saved_alternatives_try_authoritative_source_first() -> None:
     assert resolved.pools["similarity"][0]["source_identity_authority"] == "official_artist_channel"
 
 
-def test_only_the_bounded_shortlist_is_verified() -> None:
+@patch.dict("os.environ", NEATIE_DEMAND_DRIVEN="0")
+def test_legacy_only_the_bounded_shortlist_is_verified() -> None:
     supply = MaterializedCandidateSupply(
         pools={"similarity": [_track(index) for index in range(10)]}
     )
@@ -439,7 +485,8 @@ def test_only_the_bounded_shortlist_is_verified() -> None:
     assert len(resolved.pools["similarity"]) == 3
 
 
-def test_adaptive_scheduler_caps_each_background_cycle_at_sixteen() -> None:
+@patch.dict("os.environ", NEATIE_DEMAND_DRIVEN="0")
+def test_legacy_adaptive_scheduler_caps_each_background_cycle_at_sixteen() -> None:
     supply = MaterializedCandidateSupply(
         pools={
             "similarity": [_track(index) for index in range(0, 20)],
@@ -491,7 +538,8 @@ def test_adaptive_scheduler_caps_each_background_cycle_at_sixteen() -> None:
     assert verifier.call_count == 16
 
 
-def test_source_lookup_misses_are_replaced_in_the_same_cycle() -> None:
+@patch.dict("os.environ", NEATIE_DEMAND_DRIVEN="0")
+def test_legacy_source_lookup_misses_are_replaced_in_the_same_cycle() -> None:
     supply = MaterializedCandidateSupply(
         pools={"similarity": [_track(index) for index in range(12)]}
     )
@@ -572,7 +620,8 @@ def test_recent_empty_lookup_is_not_requested_again() -> None:
     verify_source.assert_not_called()
 
 
-def test_all_exact_source_alternatives_are_saved_under_one_recording() -> None:
+@patch.dict("os.environ", NEATIE_DEMAND_DRIVEN="0")
+def test_legacy_all_exact_source_alternatives_are_saved_under_one_recording() -> None:
     supply = MaterializedCandidateSupply(pools={"similarity": [_track(4)]})
     alternatives = [
         {**_source(index, state="pending"), "source_id": f"A{index:010d}"[-11:]}
@@ -632,7 +681,8 @@ def test_all_exact_source_alternatives_are_saved_under_one_recording() -> None:
     assert len(resolved.pools["similarity"]) == 1
 
 
-def test_two_bot_challenges_open_the_circuit_and_stop_remaining_work() -> None:
+@patch.dict("os.environ", NEATIE_DEMAND_DRIVEN="0")
+def test_legacy_two_bot_challenges_open_the_circuit_and_stop_remaining_work() -> None:
     server = _Server()
     supply = MaterializedCandidateSupply(
         pools={"similarity": [_track(index) for index in range(8)]}
@@ -663,7 +713,8 @@ def test_two_bot_challenges_open_the_circuit_and_stop_remaining_work() -> None:
     set_health.assert_called_once_with(server, blocked=True, failures=2)
 
 
-def test_three_systemic_format_failures_stop_the_background_cycle() -> None:
+@patch.dict("os.environ", NEATIE_DEMAND_DRIVEN="0")
+def test_legacy_three_systemic_format_failures_stop_the_background_cycle() -> None:
     server = _Server()
     supply = MaterializedCandidateSupply(
         pools={"similarity": [_track(index) for index in range(12)]}

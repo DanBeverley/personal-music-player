@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import pathlib
-import json
-import sqlite3
 import sys
 import time
 from types import SimpleNamespace
+
+from fastapi import BackgroundTasks
 
 
 CURRENT_DIR = pathlib.Path(__file__).resolve().parent
@@ -39,9 +39,10 @@ from auralis_backend.home_feed.worker import HomeFeedWorker  # noqa: E402
 
 
 def test_compose_scheduler_coalesces_supply_updates_for_one_queue_slot(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "compose-slot.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "compose-slot.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -76,9 +77,10 @@ def test_compose_scheduler_coalesces_supply_updates_for_one_queue_slot(
 
 
 def test_api_never_schedules_composition_from_a_legacy_profile_fragment(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "stable-cutover.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "stable-cutover.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -108,6 +110,9 @@ def test_api_never_schedules_composition_from_a_legacy_profile_fragment(
     request = SimpleNamespace(user_scope_id="user-1")
 
     api._ensure_successors(request, state, reason="launch_missing_successor")
+
+    worker = HomeFeedWorker(object(), worker_id="supply-test", job_types=(HomeJobType.RECONCILE_SUPPLY,))
+    assert worker.run_once().outcome == "succeeded"
 
     jobs = repositories.jobs.list_for_scope("user-1")
     assert any(job.job_type is HomeJobType.REFRESH_CANDIDATES for job in jobs)
@@ -145,6 +150,7 @@ def test_api_never_schedules_composition_from_a_legacy_profile_fragment(
     )
 
     api._ensure_successors(request, state, reason="serve_replenish")
+    assert worker.run_once().outcome == "succeeded"
 
     compose = next(
         job
@@ -152,13 +158,14 @@ def test_api_never_schedules_composition_from_a_legacy_profile_fragment(
         if job.job_type is HomeJobType.COMPOSE_FEED
     )
     assert compose.payload["candidate_snapshot_id"] == "candidate-stable"
-    assert compose.payload["radio_snapshot_id"] == "radio-stable"
+    assert not compose.payload.get("radio_snapshot_id")
 
 
 def test_api_allocates_successor_and_replenishes_deficient_reusable_supply(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "api-allocation.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "api-allocation.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -205,6 +212,9 @@ def test_api_allocates_successor_and_replenishes_deficient_reusable_supply(
         reason="post_promotion",
     )
 
+    worker = HomeFeedWorker(object(), worker_id="supply-test")
+    assert worker.run_once().outcome == "succeeded"
+
     jobs = repositories.jobs.list_for_scope("user-1")
     compose = next(job for job in jobs if job.job_type is HomeJobType.COMPOSE_FEED)
     assert compose.payload["candidate_snapshot_id"] == inventory.generation_id
@@ -220,9 +230,10 @@ def test_api_allocates_successor_and_replenishes_deficient_reusable_supply(
 
 
 def test_api_serves_expired_usable_supply_and_schedules_one_revalidation(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "api-revalidation.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "api-revalidation.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -267,6 +278,9 @@ def test_api_serves_expired_usable_supply_and_schedules_one_revalidation(
     api._ensure_successors(request, state, reason="serve_replenish")
     api._ensure_successors(request, state, reason="serve_replenish")
 
+    worker = HomeFeedWorker(object(), worker_id="supply-test")
+    assert worker.run_once().outcome == "succeeded"
+
     jobs = repositories.jobs.list_for_scope("user-1")
     candidate_jobs = [
         job for job in jobs if job.job_type is HomeJobType.REFRESH_CANDIDATES
@@ -279,9 +293,10 @@ def test_api_serves_expired_usable_supply_and_schedules_one_revalidation(
 
 
 def test_candidate_revalidation_is_coalesced_for_the_completed_retry_window(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "refresh-window.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "refresh-window.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -310,15 +325,6 @@ def test_candidate_revalidation_is_coalesced_for_the_completed_retry_window(
     assert second.job_id == first.job_id
     assert second.status is HomeJobStatus.SUCCEEDED
     assert len(repositories.jobs.list_for_scope("user-1")) == 1
-
-
-def _factory(path: pathlib.Path):
-    def connect() -> sqlite3.Connection:
-        connection = sqlite3.connect(path, timeout=15)
-        connection.row_factory = sqlite3.Row
-        return connection
-
-    return connect
 
 
 def _rows(generation: str) -> list[dict]:
@@ -365,9 +371,10 @@ def _artifact(
 
 
 def test_persisted_usage_cycle_survives_restart_and_replenishes_fifo(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    factory = _factory(tmp_path / "home-lifecycle.sqlite")
+    factory = home_db_factory(tmp_path / "home-lifecycle.sqlite")
     repositories = HomeRepositorySet(factory)
     now = 1_000.0
     candidates = []
@@ -461,9 +468,10 @@ def test_persisted_usage_cycle_survives_restart_and_replenishes_fifo(
 
 
 def test_candidate_supply_expires_for_refresh_but_remains_usable(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "home-expiry.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "home-expiry.sqlite"))
     snapshot = CandidateSnapshotRecord(
         snapshot_id="candidate-expired",
         user_scope_id="user-1",
@@ -528,9 +536,10 @@ def _ranked_core_rows(epoch: int) -> list[DiscoveryRow]:
 
 
 def test_pure_composer_allocates_active_and_ready_feeds_from_one_supply(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "composer.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "composer.sqlite"))
     now = time.time()
     inventories = []
     for index in range(3):
@@ -600,9 +609,10 @@ def test_pure_composer_allocates_active_and_ready_feeds_from_one_supply(
 
 
 def test_worker_builds_active_plus_two_ready_allocations_without_provider_work(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "worker-cycle.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "worker-cycle.sqlite"))
     monkeypatch.setattr(
         HomeRepositorySet,
         "from_server",
@@ -657,9 +667,6 @@ def test_worker_builds_active_plus_two_ready_allocations_without_provider_work(
     worker._candidate_supply.refresh = lambda *_args, **_kwargs: (_ for _ in ()).throw(
         AssertionError("candidate provider work entered feed allocation")
     )
-    worker._radio_supply.refresh = lambda *_args, **_kwargs: (_ for _ in ()).throw(
-        AssertionError("radio provider work entered feed allocation")
-    )
 
     api = HomeFeedApi(object())
     results = [worker.run_once()]
@@ -674,7 +681,7 @@ def test_worker_builds_active_plus_two_ready_allocations_without_provider_work(
     assert after_first_ready is not None
     first_ready_diagnostics = api._queue_diagnostics(after_first_ready)
     assert first_ready_diagnostics["ready_feed_depth"] == 1
-    assert first_ready_diagnostics["queue_phase"] == "building"
+    assert first_ready_diagnostics["queue_phase"] == "ready"
 
     results.append(worker.run_once())
     state = repositories.state.get("user-1")
@@ -698,9 +705,10 @@ def test_worker_builds_active_plus_two_ready_allocations_without_provider_work(
 
 
 def test_composer_never_uses_a_snapshot_from_an_old_profile(
+    home_db_factory,
     tmp_path: pathlib.Path,
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "profile.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "profile.sqlite"))
     now = time.time()
     old_inventory = CandidateInventory(
         user_scope_id="user-1",
@@ -730,9 +738,10 @@ def test_composer_never_uses_a_snapshot_from_an_old_profile(
 
 
 def test_home_api_promotes_fifo_once_and_serves_rows_from_new_repository(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "api.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "api.sqlite"))
     now = time.time()
     records = []
     for index, artifact_id in enumerate(("feed-a", "feed-b", "feed-c")):
@@ -749,7 +758,7 @@ def test_home_api_promotes_fifo_once_and_serves_rows_from_new_repository(
             artifact_id,
             candidate_snapshot_id=candidate.snapshot_id,
             radio_snapshot_id="",
-            created_at=now - 10 + index,
+            created_at=now - 3600 + index,
         )
         payload = dict(record.payload)
         payload.update(
@@ -758,7 +767,7 @@ def test_home_api_promotes_fifo_once_and_serves_rows_from_new_repository(
                 "session_id": artifact_id,
                 "user_scope_id": "user-1",
                 "profile_key": "profile-1",
-                "generated_at": now - 10 + index,
+                "generated_at": now - 3600 + index,
                 "expires_at": record.expires_at,
                 "diagnostics": {},
                 "candidate_pool_counts": {},
@@ -779,7 +788,7 @@ def test_home_api_promotes_fifo_once_and_serves_rows_from_new_repository(
         records.append(record)
     state = repositories.state.get_or_create("user-1", now=now)
     state = repositories.state.initialize_active(
-        "user-1", "feed-a", expected_revision=state.revision, now=now
+        "user-1", "feed-a", expected_revision=state.revision, now=now - 3600
     )
     state = repositories.state.append_ready(
         "user-1", "feed-b", expected_revision=state.revision, now=now + 1
@@ -827,7 +836,10 @@ def test_home_api_promotes_fifo_once_and_serves_rows_from_new_repository(
 
     assert first["session_id"] == "feed-b"
     assert first["feed_action"] == "promoted_prepared"
-    assert len(first["rows"]) == len(_rows("expected"))
+    assert [row["kind"] for row in first["rows"]] == [
+        "todays_pick", "featured_new_albums", "made_for_you",
+        "recommended_albums", "quiet_picks",
+    ]
     assert second["session_id"] == "feed-b"
     assert persisted is not None
     assert persisted.active_artifact_id == "feed-b"
@@ -848,12 +860,66 @@ def test_home_api_promotes_fifo_once_and_serves_rows_from_new_repository(
     assert len(page["row"]["items"]) == 5
 
 
+def test_manual_refresh_survives_background_dedupe_and_old_failed_compose(
+    home_db_factory, monkeypatch, tmp_path: pathlib.Path,
+) -> None:
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "manual-refresh.sqlite"))
+    now = time.time()
+    candidate = CandidateSnapshotRecord(
+        snapshot_id="refresh-candidates",
+        user_scope_id="user-1",
+        profile_fingerprint="profile-1",
+        generated_at=now - 60,
+        expires_at=now + 3600,
+        payload={"canonical_track_ids": ["known-track"]},
+    )
+    repositories.candidates.put(candidate)
+    active = _artifact(
+        "current-feed", candidate_snapshot_id=candidate.snapshot_id,
+        radio_snapshot_id="", created_at=now - 30,
+    )
+    repositories.artifacts.put(active)
+    state = repositories.state.get_or_create("user-1")
+    state = repositories.state.initialize_active(
+        "user-1", active.artifact_id, expected_revision=state.revision,
+    )
+    repositories.jobs.enqueue(
+        "user-1", HomeJobType.COMPOSE_FEED, "old-compose", payload={}, priority=100,
+    )
+    job = repositories.jobs.claim_next("test-worker", job_types=(HomeJobType.COMPOSE_FEED,))
+    assert job is not None
+    repositories.jobs.fail(job.job_id, job.lease_token, "artifact_unchanged")
+    monkeypatch.setattr(
+        HomeRepositorySet, "from_server", classmethod(lambda _cls, _server: repositories),
+    )
+    api = HomeFeedApi(SimpleNamespace())
+    assert api._queue_diagnostics(state)["preparation_state"] == "blocked"
+    api._replenished[("user-1", state.revision)] = time.monotonic()
+
+    response = api.recommend(
+        SimpleNamespace(
+            user_scope_id="user-1", force_refresh=True, refresh_token="clicked",
+            refresh_from_version=state.active_version,
+            known_home_artifact_id=active.artifact_id, known_home_version=state.active_version,
+        ),
+        request_mode="full_feed", background_tasks=BackgroundTasks(),
+    )
+
+    pending = repositories.jobs.latest_for_type("user-1", HomeJobType.RECONCILE_SUPPLY)
+    assert pending is not None
+    assert pending.payload["reason"] == "pull_to_refresh"
+    assert response["session_id"] == active.artifact_id
+    assert response["preparation_state"] == "building"
+    assert response["diagnostics"]["preparation_blocked_reason"] == ""
+
+
 def test_expired_cold_launch_serves_stale_then_accepts_monotonic_replacement(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
     """Exercise the device failure: expired supply, empty active, then recovery."""
 
-    factory = _factory(tmp_path / "expired-cold-launch.sqlite")
+    factory = home_db_factory(tmp_path / "expired-cold-launch.sqlite")
     repositories = HomeRepositorySet(factory)
     now = time.time()
     old_created_at = now - ACTIVE_ARTIFACT_TTL_SECONDS - 3600
@@ -949,7 +1015,7 @@ def test_expired_cold_launch_serves_stale_then_accepts_monotonic_replacement(
     assert reconciled.active_artifact_id == ""
     assert reconciled.active_version == 68
     assert sum(
-        job.job_type is HomeJobType.REFRESH_CANDIDATES
+        job.job_type is HomeJobType.RECONCILE_SUPPLY
         and job.status in {
             HomeJobStatus.PENDING,
             HomeJobStatus.RETRY,
@@ -992,9 +1058,10 @@ def test_expired_cold_launch_serves_stale_then_accepts_monotonic_replacement(
 
 
 def test_composer_uses_pinned_candidate_generation_across_profile_drift(
+    home_db_factory,
     monkeypatch, tmp_path: pathlib.Path
 ) -> None:
-    repositories = HomeRepositorySet(_factory(tmp_path / "pinned-compose.sqlite"))
+    repositories = HomeRepositorySet(home_db_factory(tmp_path / "pinned-compose.sqlite"))
     now = time.time()
     inventory = CandidateInventory(
         user_scope_id="user-1",

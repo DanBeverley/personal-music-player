@@ -65,6 +65,8 @@ def _validate_cached_track(server, video_id):
         return False
     if not _needs_cached_repair(head):
         return True
+    if getattr(cache, 'read_only', False) is True:
+        return False
     proof_key = _cache_proof_key(video_id, head)
     if head.get('etag'):
         with server.stream_info_lock:
@@ -140,7 +142,7 @@ def validate_cached_aac_track(server, video_id):
     success = False
     try:
         cache = get_stream_cache(server)
-        if cache.backend_name != 'r2':
+        if cache.backend_name != 'r2' or getattr(cache, 'read_only', False) is True:
             return False
         ready = cache.head_variant(video_id, 'aac-v1')
         if ready and current_audio_index(ready) and cached_resource_version(ready):
@@ -229,7 +231,8 @@ def schedule_cached_audio_repair(server, video_id, head, *, target_variant=''):
     aac = target_variant == 'aac-v1'
     if ((not aac_playback_enabled() if aac else not _needs_cached_repair(head))
             or not hasattr(server, 'stream_warm_executor')
-            or not hasattr(server, 'stream_info_inflight')):
+            or not hasattr(server, 'stream_info_inflight')
+            or getattr(get_stream_cache(server), 'read_only', False) is True):
         return
     prefix = 'cache-aac:' if aac else 'cache-repair:'
     key = prefix + video_id

@@ -380,7 +380,10 @@ class HistoryManager {
         final response = await proxyControlHttpClient
             .post(
               buildProxyUri('/history_seed'),
-              headers: {'Content-Type': 'application/json'},
+              headers: {
+                'Content-Type': 'application/json',
+                ...proxyAccountHeaders(scopeId),
+              },
               body: jsonEncode({
                 'user_scope_id': scopeId,
                 'limit': limit,

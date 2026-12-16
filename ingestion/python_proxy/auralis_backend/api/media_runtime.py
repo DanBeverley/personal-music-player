@@ -23,6 +23,7 @@ from ..details.detail_runtime import (
 from ..discovery.familiar import familiar_tracks
 from ..lyrics import LyricsService
 from ..lyrics.workers_ai import call_song_model, song_model_config
+from ..home_feed.repository_records import record_queue_exposure
 from ..storage.cache_runtime import (
     detail_result_cache, detail_result_cache_lock, lookup_ttl_cache, store_ttl_cache,
 )
@@ -139,7 +140,7 @@ def _run_queue_cache(server, plan):
                 schedule_cached_audio_repair(server, source['source_id'], metadata,
                     **({'target_variant': preferred} if key in startup and preferred == 'aac-v1' else {}))
                 plan['cached'] += 1
-            else:
+            elif getattr(cache, 'read_only', False) is not True:
                 remaining.append(key)
         retried = False
         retries = []
@@ -297,9 +298,14 @@ def _related_watch(server: Any, source_id: str, depth: int):
         cached = lookup_ttl_cache(detail_result_cache, detail_result_cache_lock, "related", key)
         if cached and cached["depth"] >= depth:
             return cached["watch"]
-        watch = server.ytmusic.get_watch_playlist(
-            videoId=source_id, radio=True, limit=depth,
-        ) or {}
+        try:
+            watch = server.ytmusic.get_watch_playlist(
+                videoId=source_id, radio=True, limit=depth,
+            ) or {}
+        except Exception:
+            if not cached:
+                raise
+            return {**cached['watch'], 'partial_supply': True}
         # Empty/transient results must remain retryable; exclude per-user filters.
         if watch.get("tracks"):
             with detail_result_cache_lock:
@@ -308,7 +314,8 @@ def _related_watch(server: Any, source_id: str, depth: int):
                     entries.pop(old, None)
             store_ttl_cache(detail_result_cache, detail_result_cache_lock, "related", key,
                             {"depth": depth, "watch": watch}, 300)
-        return watch
+            return watch
+        return {**(cached['watch'] if cached else {}), 'partial_supply': True}
 
 
 class MediaService:
@@ -327,8 +334,8 @@ class MediaService:
     def get_track_details(self, req: Any):
         return get_track_details(self._server, req)
 
-    def get_related_tracks(self, req: Any):
-        return get_related_tracks(self._server, req)
+    def get_related_tracks(self, req: Any, *, defer=None):
+        return get_related_tracks(self._server, req, defer=defer)
 
     def get_track_lyrics(
         self,
@@ -367,7 +374,12 @@ class MediaService:
 
 def prepare_session(server: Any, req: Any):
     start_time = time.perf_counter()
-    if getattr(req, 'cached_only', False):
+    from .acquisition_budget import demand_driven
+    if (demand_driven() and getattr(req, 'queue_cache_id', '')
+            and not getattr(req, 'cancel_queue_cache', False)):
+        return {'status': 'success', 'queue_cache': {'status': 'disabled'}}
+    if getattr(req, 'cached_only', False) or (demand_driven() and not getattr(req, 'queue_cache_id', '')
+            and not getattr(req, 'cache_full', False)):
         from .stream_runtime import prepare_playback_tracks
         prepared, _ = prepare_playback_tracks(
             server, req.track_keys[:24], limit=24, cached_only=True,
@@ -402,11 +414,13 @@ def prepare_session(server: Any, req: Any):
     limit = min(requested_limit, server.PREPARE_SESSION_MAX_LOOKAHEAD)
     from .stream_runtime import prepare_playback_tracks
 
+    identity = getattr(req, 'current_track_identity', None)
     prepared, failed = prepare_playback_tracks(
         server,
         requested,
         limit=limit,
         current_track_key=req.current_track_key,
+        **({'current_track_identity': identity.model_dump()} if identity else {}),
         active_queue=req.active_queue,
         defer_all_chunks=req.background,
         preferred_cached_variant=getattr(req, 'preferred_cached_variant', ''),
@@ -577,7 +591,7 @@ def _related_page_with_familiar(ranked, familiar_ids, limit):
     return selected
 
 
-def get_related_tracks(server: Any, req: Any):
+def get_related_tracks(server: Any, req: Any, *, defer=None):
     """Resolve a canonical seed once, then page its provider radio results."""
 
     from ..discovery.candidates import is_recommendation_excluded
@@ -723,16 +737,23 @@ def get_related_tracks(server: Any, req: Any):
                                     seed=seed, session=discovery_session)
         page = _related_page_with_familiar(ranked[offset:], familiar, limit)
         if repositories and page:
-            repositories.exposures.record(scope, {
+            entries = {
                 ('related_queue', 'track', identity)
                 for item in page for identity in recommendation_track_identities(item)
-            })
+            }
+            args = (repositories.exposures, scope, entries, time.time())
+            if defer is None:
+                record_queue_exposure(*args)
+            else:
+                defer(record_queue_exposure, *args)
     next_offset = offset + len(page)
     return {
-        "status": "ready" if page else "exhausted",
+        "status": "ready" if page else (
+            "temporarily_unavailable" if watch.get('partial_supply') else "exhausted"
+        ),
         "tracks": page,
         "next_cursor": str(next_offset),
-        "has_more": len(candidates) > next_offset,
+        "has_more": len(candidates) > next_offset or watch.get('partial_supply') is True,
         "source_id": source_id,
         "recommendation_diagnostics": {
             "candidate_count": len(candidates), "fresh_count": len(fresh),

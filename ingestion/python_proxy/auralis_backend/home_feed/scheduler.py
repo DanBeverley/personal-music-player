@@ -170,47 +170,6 @@ class HomeJobScheduler:
             expedite=priority >= 110,
         )
 
-    def radio(
-        self,
-        request: Any,
-        *,
-        reason: str,
-        profile_fingerprint: str = "",
-        candidate_snapshot_id: str = "",
-        generation_hint: str = "",
-        coalesce_terminal: bool = False,
-        run_after: float | None = None,
-    ) -> HomeJobRecord:
-        req = request_payload(request)
-        scope = str(req.get("user_scope_id") or "guest").strip() or "guest"
-        payload = {
-            "request": req,
-            "reason": str(reason or "background"),
-            "profile_fingerprint": str(profile_fingerprint or ""),
-            "candidate_snapshot_id": str(candidate_snapshot_id or ""),
-        }
-        hint = str(generation_hint or "").strip()
-        if not hint:
-            hint = f"{int(time.time() // 30)}:{_digest(payload)}"
-        priority = _supply_priority(req, reason, 95)
-        enqueue = (
-            self._repositories.jobs.enqueue_coalesced
-            if coalesce_terminal and priority < 110
-            else self._repositories.jobs.enqueue_singleton
-        )
-        return enqueue(
-            scope,
-            HomeJobType.REFRESH_RADIO,
-            f"{HomeJobType.REFRESH_RADIO.value}:{hint}",
-            payload=payload,
-            # A ready radio reservoir unlocks local feed composition and must
-            # not sit behind optional candidate enrichment.
-            priority=priority,
-            max_attempts=6,
-            run_after=run_after,
-            **({"expedite": True} if priority >= 110 else {}),
-        )
-
     def artwork(
         self,
         request: Any,

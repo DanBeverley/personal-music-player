@@ -361,10 +361,14 @@ class PlaybackQueueNotifier extends StateNotifier<PlaybackQueueState> {
           (track) => extractTrackId(track) == seedId,
           orElse: () => null,
         );
+    final scope = ref.read(authProvider).storageScopeId;
     final res = await appHttpClient
         .post(
           buildProxyUri('/related_tracks'),
-          headers: {'Content-Type': 'application/json'},
+          headers: {
+            'Content-Type': 'application/json',
+            ...proxyAccountHeaders(scope),
+          },
           body: jsonEncode({
             'track_key': extractPlaybackRoutingKey(seed) ?? seedId,
             'title': seed?['title']?.toString() ?? '',
@@ -375,7 +379,7 @@ class PlaybackQueueNotifier extends StateNotifier<PlaybackQueueState> {
             'duration': seed?['duration'] ?? 0,
             'source_id': extractPlaybackSourceId(seed) ?? '',
             'source_provider': extractPlaybackProvider(seed),
-            'user_scope_id': ref.read(authProvider).storageScopeId,
+            'user_scope_id': scope,
             'avoid_ids': avoidIds.toList(growable: false),
             'offset': offset,
             'limit': limit,

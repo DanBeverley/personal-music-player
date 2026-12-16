@@ -18,13 +18,11 @@ class PlaybackDock extends StatelessWidget {
     required this.onLike,
     required this.onRepeat,
     required this.onOpen,
-    this.queueOpen = false,
     this.onAddToPlaylist,
   });
   final WebPlayer player;
   final BrowserAudio audio;
   final bool wide, liked;
-  final bool queueOpen;
   final VoidCallback onLike, onRepeat;
   final OpenListeningRoom onOpen;
   final Future<void> Function(Map<String, dynamic>)? onAddToPlaylist;
@@ -44,8 +42,8 @@ class PlaybackDock extends StatelessWidget {
               Text('${player.current?['title'] ?? ''}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      fontSize: 13, fontWeight: FontWeight.w700)),
+                  style: TextStyle(
+                      fontSize: wide ? 14 : 13, fontWeight: FontWeight.w700)),
               const SizedBox(height: 4),
               Text(
                   player.selectionError ??
@@ -57,14 +55,14 @@ class PlaybackDock extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                      fontSize: 11,
+                      fontSize: wide ? 12 : 11,
                       color:
                           player.error != null || player.selectionError != null
                               ? Colors.orangeAccent
                               : NeatieDesign.muted)),
             ])),
       ]);
-  Widget _trackButton() => Semantics(
+  Widget _trackButton({double cover = 38}) => Semantics(
       button: true,
       excludeSemantics: true,
       label: 'Expand player: ${player.current?['title'] ?? ''}',
@@ -76,16 +74,13 @@ class PlaybackDock extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
-          child: _identity(cover: wide ? 46 : 38),
+          child: _identity(cover: cover),
         ),
       ));
 
   bool _supportsVolume(BuildContext context) =>
       Theme.of(context).platform != TargetPlatform.iOS &&
       Theme.of(context).platform != TargetPlatform.android;
-
-  Widget _separator() =>
-      const SizedBox(height: 25, width: 10, child: VerticalDivider(width: 10));
 
   void _addCurrent() {
     final current = player.current;
@@ -113,50 +108,53 @@ class PlaybackDock extends StatelessWidget {
         ),
       );
 
-  Widget _desktopActions(BuildContext context, {required bool compact}) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (_supportsVolume(context)) ...[
-            _DesktopVolume(audio: audio, compact: compact),
-            _separator(),
-          ],
-          if (onAddToPlaylist != null)
-            _action('Add current song to playlist', Icons.playlist_add_rounded,
-                _addCurrent),
-          _action(liked ? 'Remove from likes' : 'Like current song',
-              liked ? Icons.favorite : Icons.favorite_border, onLike,
-              selected: liked),
-          _action(audio.repeatOne ? 'Turn off repeat' : 'Repeat this song',
-              Icons.repeat_one, onRepeat,
-              selected: audio.repeatOne),
-          _separator(),
-          _action('Lyrics', Icons.lyrics_outlined, _lyrics),
-          const SizedBox(width: 3),
-          QueuePageButton(
-              onPressed: _queue, iconOnly: compact, selected: queueOpen),
-        ],
-      );
-
   Widget _desktop(BuildContext context, double width) {
+    final slim = width < 770;
     final compact = width < 1018;
-    final actionSpace = compact ? 270.0 : 326.0;
-    final transportWidth = math.min(610.0, width - 2 * actionSpace - 20);
+    // Three Material icon targets (48), the play circle (34) and repeat (30).
+    final transportWidth = slim ? (width * .32).clamp(210.0, 250.0).toDouble()
+        : math.min(630.0, width * .34);
+    final tools = Row(mainAxisSize: MainAxisSize.min, spacing: compact ? 0 : 9, children: [
+      if (_supportsVolume(context))
+        _DesktopVolume(audio: audio, compact: compact, muteOnly: slim),
+      if (onAddToPlaylist != null)
+        _action('Add current song to playlist', Icons.playlist_add_rounded, _addCurrent),
+      _action('Lyrics', Icons.lyrics_outlined, _lyrics),
+      if (compact)
+        _action('Open queue', Icons.queue_music_rounded, _queue)
+      else
+        TextButton.icon(
+          onPressed: _queue,
+          style: TextButton.styleFrom(
+            foregroundColor: NeatieDesign.muted,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+          ),
+          icon: const Icon(Icons.queue_music_rounded, size: 19),
+          label: const Text('Queue'),
+        ),
+    ]);
     return Row(children: [
-      Expanded(child: _trackButton()),
+      Expanded(child: Align(alignment: Alignment.centerLeft,
+        child: ConstrainedBox(constraints: BoxConstraints(maxWidth: math.max(265, width * .25)),
+          child: Row(children: [
+            Expanded(child: _trackButton(cover: slim ? 42 : 55)),
+            _action(liked ? 'Remove from likes' : 'Like current song',
+                liked ? Icons.favorite : Icons.favorite_border, onLike, selected: liked),
+          ])),
+      )),
       const SizedBox(width: 10),
       SizedBox(
         width: transportWidth,
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          PlaybackTransport(player: player, compact: true),
+          PlaybackTransport(player: player, compact: true,
+            dockRepeat: _action(audio.repeatOne ? 'Turn off repeat' : 'Repeat this song',
+                audio.repeatOne ? Icons.repeat_one : Icons.repeat, onRepeat, selected: audio.repeatOne)),
           const SizedBox(height: 4),
           PlaybackProgressBar(player: player, compact: true),
         ]),
       ),
       const SizedBox(width: 10),
-      Expanded(
-          child: Align(
-              alignment: Alignment.centerRight,
-              child: _desktopActions(context, compact: compact))),
+      if (slim) tools else Expanded(child: Align(alignment: Alignment.centerRight, child: tools)),
     ]);
   }
 
@@ -171,7 +169,8 @@ class PlaybackDock extends StatelessWidget {
         ),
         child: Padding(
           padding: EdgeInsets.symmetric(
-              horizontal: wide ? 16 : 8, vertical: wide ? 8 : 5),
+              horizontal: wide ? (MediaQuery.sizeOf(context).width > 940 ? 28 : 15) : 8,
+              vertical: wide ? 10 : 5),
           child: LayoutBuilder(builder: (context, bounds) {
             if (wide) return _desktop(context, bounds.maxWidth);
             return Row(children: [
@@ -194,9 +193,9 @@ class PlaybackDock extends StatelessWidget {
 }
 
 class _DesktopVolume extends StatefulWidget {
-  const _DesktopVolume({required this.audio, this.compact = false});
+  const _DesktopVolume({required this.audio, required this.compact, required this.muteOnly});
   final BrowserAudio audio;
-  final bool compact;
+  final bool compact, muteOnly;
   @override
   State<_DesktopVolume> createState() => _DesktopVolumeState();
 }
@@ -224,8 +223,8 @@ class _DesktopVolumeState extends State<_DesktopVolume> {
                     : Icons.volume_up_outlined,
                 size: 18),
           )),
-      SizedBox(
-        width: widget.compact ? 51 : 62,
+      if (!widget.muteOnly) SizedBox(
+        width: widget.compact ? 51 : 104,
         child: MergeSemantics(
           child: Semantics(
             label: 'Volume',

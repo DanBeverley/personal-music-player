@@ -372,12 +372,7 @@ class PlaybackHistoryTracker {
       }
       _lastPosition = position;
     }
-    if (event != 'timeupdate' ||
-        paused ||
-        _seeking ||
-        trackId == null ||
-        loadedTrackId != trackId ||
-        _recorded) return false;
+    if (event != 'timeupdate' || paused || _seeking || _recorded) return false;
     if (position < _baseline) _baseline = position;
     if (position < _baseline + 3) return false;
     _recorded = true;

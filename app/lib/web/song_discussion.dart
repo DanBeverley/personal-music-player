@@ -824,7 +824,7 @@ class _SongDiscussionState extends State<SongDiscussion>
                     children: [
                       Row(children: [
                         Expanded(
-                            child: Text('Behind the lyrics',
+                            child: Text('Ask Neatie',
                                 style: NeatieDesign.display(23)
                                     .copyWith(color: _ink))),
                         if (_previousTrack case final previous?)
@@ -853,7 +853,7 @@ class _SongDiscussionState extends State<SongDiscussion>
                           padding: const EdgeInsets.only(top: 6, bottom: 16),
                           child: Row(children: [
                             ClipRRect(
-                                borderRadius: BorderRadius.circular(7),
+                                borderRadius: NeatieDesign.thumbnailFrame,
                                 child: ArtworkImage(
                                     urls: widget.player.api
                                         .artworkUrls(track, 'track'),

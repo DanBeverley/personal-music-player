@@ -23,7 +23,9 @@ except Exception:  # pragma: no cover - optional production dependency
 
 
 _CLIENTS: Dict[int, "ArtistArtworkCache | None"] = {}
-_VARIANT_SIZES = (160, 384, 768)
+ARTWORK_SIZES = (160, 256, 384, 640, 768, 1024, 1536, 2048)
+# Keep ingestion cheap. Prominent covers are rendered on demand and cached.
+_PREPARED_SIZES = (160, 384, 768)
 _VARIANT_SLOTS = threading.BoundedSemaphore(2)
 _VARIANT_IO_SLOTS = threading.BoundedSemaphore(8)
 _VARIANT_FLIGHTS: Dict[tuple[int, str, int], list[Any]] = {}
@@ -58,7 +60,7 @@ def artist_artwork_retry_after(artist: Dict[str, Any]) -> float | None:
 
 def artwork_variant(data: bytes, size: int) -> bytes:
     """Bounded still-image derivative; never mutate the retained original."""
-    if size not in _VARIANT_SIZES:
+    if size not in ARTWORK_SIZES:
         raise ValueError("unsupported artwork size")
     with Image.open(BytesIO(data)) as source:
         if source.width * source.height > 16_000_000:
@@ -68,7 +70,7 @@ def artwork_variant(data: bytes, size: int) -> bytes:
         if image.mode not in ("RGB", "RGBA"):
             image = image.convert("RGBA" if "transparency" in image.info else "RGB")
         output = BytesIO()
-        image.save(output, "WEBP", quality=82, method=3)
+        image.save(output, "WEBP", quality=91 if size >= 640 else 82, method=3)
         return output.getvalue()
 _ENTITY_CLIENTS: Dict[int, "ArtistArtworkCache | None"] = {}
 _EXECUTOR = ThreadPoolExecutor(
@@ -160,12 +162,6 @@ def _valid_image_bytes(data: bytes, content_type: str) -> bool:
     if normalized_type in {"image/avif", "image/heif", "image/heic"}:
         return len(data) >= 12 and data[4:8] == b"ftyp"
     return False
-
-
-def _download_artwork(
-    server: Any, source_url: str,
-) -> tuple[bytes, str] | None:
-    return _download_artwork_result(server, source_url)[1]
 
 
 def _download_artwork_result(
@@ -458,7 +454,7 @@ class ArtistArtworkCache:
             return token in self._missing_tokens
 
     def read_variant(self, token: str, size: int) -> tuple[bytes, str] | None:
-        if not _TOKEN_RE.fullmatch(token) or size not in _VARIANT_SIZES:
+        if not _TOKEN_RE.fullmatch(token) or size not in ARTWORK_SIZES:
             return None
         return self._variant_flight(token, size, lambda: self._read_variant(token, size))
 
@@ -585,7 +581,7 @@ class ArtistArtworkCache:
                 self._missing_tokens.discard(token)
         except Exception:
             return ArtworkStoreResult("storage")
-        for size in _VARIANT_SIZES:
+        for size in _PREPARED_SIZES:
             try:
                 self._prepare_variant(token, size, data)
             except Exception:

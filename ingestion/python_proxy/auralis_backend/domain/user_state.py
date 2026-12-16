@@ -264,10 +264,30 @@ def _snapshot_from_event_payload(
         "provider_artist_id",
         "musicbrainz_artist_id",
         "canonical_artist_id",
+        "artist_mbid",
+        "genre",
+        "subgenre",
     ):
         value = payload.get(key)
         if value not in (None, ""):
             snapshot[key] = value
+    if isinstance(artist_ids := payload.get("artist_ids"), list):
+        snapshot["artist_ids"] = [value for value in artist_ids[:8]
+                                  if isinstance(value, str) and 0 < len(value) <= 128]
+    for key in ("artist_entities", "artists"):
+        if isinstance(credits := payload.get(key), list):
+            snapshot[key] = [
+                {field: row[field] for field in ("id", "browseId", "name")
+                 if isinstance(row.get(field), str) and 0 < len(row[field]) <= 256}
+                for row in credits[:8] if isinstance(row, dict)
+            ]
+    if isinstance(tags := payload.get("lastfm_track_tags"), list):
+        snapshot["lastfm_track_tags"] = [
+            {"name": row["name"], "weight": row.get("weight", 20)}
+            for row in tags[:16] if isinstance(row, dict)
+            and isinstance(row.get("name"), str) and 0 < len(row["name"]) <= 128
+            and isinstance(row.get("weight", 20), (int, float))
+        ]
     if not snapshot["title"] and not snapshot["channel"] and not snapshot["artist"]:
         return None
     return snapshot
@@ -313,25 +333,25 @@ def _persisted_history_tracks(server: DomainServerAdapter, track_ids: List[str])
         keys = list(dict.fromkeys(track_ids[:180]))
         if not keys:
             return output
-        # Direct owner and physical-source lookups have separate indexed joins.
-        # The old OR/LEFT JOIN scanned the catalog once for every history ID.
+        # Drive all three joins from the bounded requested/ranked rows. SQLite
+        # can otherwise put the catalog first and rescan it for every history ID.
         requested = ",".join("(?)" for _ in keys)
         rows = connection.execute(f"""
             WITH requested(track_id) AS (VALUES {requested}), owners AS (
               SELECT r.track_id,e.entity_key,e.confidence,e.updated_at
-              FROM requested r JOIN catalog_entities e
+              FROM requested r CROSS JOIN catalog_entities e
                 ON e.entity_type='track' AND e.entity_key=r.track_id
               UNION
               SELECT r.track_id,s.entity_key,e.confidence,e.updated_at
-              FROM requested r JOIN catalog_entity_sources s
+              FROM requested r CROSS JOIN catalog_entity_sources s
                 ON s.entity_type='track' AND s.source_key=r.track_id
-              JOIN catalog_entities e ON e.entity_type='track' AND e.entity_key=s.entity_key
+              CROSS JOIN catalog_entities e ON e.entity_type='track' AND e.entity_key=s.entity_key
             ), ranked AS (
               SELECT *,ROW_NUMBER() OVER (PARTITION BY track_id
                 ORDER BY confidence DESC,updated_at DESC,entity_key) AS position FROM owners
             )
             SELECT r.track_id,e.entity_key,e.payload_json,e.display_title,e.display_artist,e.display_album
-            FROM ranked r JOIN catalog_entities e ON e.entity_type='track' AND e.entity_key=r.entity_key
+            FROM ranked r CROSS JOIN catalog_entities e ON e.entity_type='track' AND e.entity_key=r.entity_key
             WHERE r.position<=4 ORDER BY r.track_id,r.position
             """, keys).fetchall()
         for row in rows:
@@ -409,8 +429,8 @@ def _build_scope_history_seed_from_events(
         connection.close()
 
     diagnostics = {
-        "persisted_event_count": len(list(event_rows or [])),
-        "persisted_search_event_count": len(list(search_rows or [])),
+        "persisted_event_count": len(event_rows),
+        "persisted_search_event_count": len(search_rows),
         "persisted_scope": normalized_scope,
     }
     events_done = time.perf_counter()
@@ -474,14 +494,11 @@ def _build_scope_history_seed_from_events(
     acknowledged_play_keys: set[str] = set()
     last_counted_play_by_identity: Dict[str, float] = {}
     counted_web_play_keys: set[str] = set()
-    recent_track_snapshots: List[Dict[str, Any]] = []
     seen_recent_ids = set()
     seen_library_ids = set()
     negative_track_ids: List[str] = []
     seen_negative_ids = set()
-    now = max(
-        [float(row["occurred_at"] or 0.0) for row in list(event_rows or [])] or [0.0]
-    )
+    now = max((float(row["occurred_at"] or 0.0) for row in event_rows), default=0.0)
     for index, row in enumerate(event_rows):
         track_id = trim_text(row["track_id"])
         if not track_id:
@@ -560,7 +577,6 @@ def _build_scope_history_seed_from_events(
             track_payload_by_id[track_id] = _merge_history_metadata(
                 snapshot, track_payload_by_id.get(track_id) or {}
             )
-            recent_track_snapshots.append(snapshot)
             if not suppressed:
                 artist_hints.extend(server.extract_artist_names(snapshot))
         if not suppressed and event_type in {"library", "download", "save"} and track_id not in seen_library_ids:

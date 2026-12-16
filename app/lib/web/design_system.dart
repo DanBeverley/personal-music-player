@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 
 class NeatieNavigation extends StatelessWidget {
   const NeatieNavigation(
@@ -101,6 +102,20 @@ class NeatieNavigation extends StatelessWidget {
 }
 
 abstract final class NeatieDesign {
+  static bool desktopHome(BuildContext context) =>
+      defaultTargetPlatform != TargetPlatform.android &&
+      defaultTargetPlatform != TargetPlatform.iOS &&
+      MediaQuery.sizeOf(context).width >= 600;
+
+  static double homePadding(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    return width <= 655 ? 16 : width <= 940 ? 22 : (width * .025).clamp(24.0, 52.0).toDouble();
+  }
+
+  static bool isMobile(BuildContext context) =>
+      MediaQuery.sizeOf(context).width < 850;
+
+  static const thumbnailFrame = BorderRadius.all(Radius.circular(4));
   static const background = Color(0xff161715);
   static const surface = Color(0xff1b1c19);
   static const raised = Color(0xff252620);
@@ -252,26 +267,6 @@ abstract final class NeatieDesign {
   }
 }
 
-class NeatieBrand extends StatelessWidget {
-  const NeatieBrand({super.key, this.size = 30});
-  final double size;
-  @override
-  Widget build(BuildContext context) =>
-      Row(mainAxisSize: MainAxisSize.min, children: [
-        Container(
-            width: 30,
-            height: 30,
-            decoration: const BoxDecoration(
-                shape: BoxShape.circle, color: NeatieDesign.accent),
-            child: const Icon(Icons.album_outlined,
-                size: 19, color: NeatieDesign.background)),
-        const SizedBox(width: 10),
-        Text.rich(TextSpan(text: 'neatie', children: [
-          TextSpan(text: '.', style: TextStyle(color: NeatieDesign.accent)),
-        ]), style: NeatieDesign.display(size)),
-      ]);
-}
-
 class EditorialHeading extends StatelessWidget {
   const EditorialHeading(
       {super.key,
@@ -372,7 +367,7 @@ class _NeatieLoadingState extends State<NeatieLoading>
   void didChangeDependencies() {
     super.didChangeDependencies();
     final enabled =
-        !MediaQuery.disableAnimationsOf(context) && TickerMode.of(context);
+        !MediaQuery.disableAnimationsOf(context) && TickerMode.valuesOf(context).enabled;
     if (enabled != animate) {
       animate = enabled;
       if (enabled) {
@@ -439,13 +434,22 @@ class SectionHeading extends StatelessWidget {
   final String title;
   final Widget? action;
   @override
-  Widget build(BuildContext context) => Padding(
-      padding: const EdgeInsets.only(top: 28, bottom: 14),
+  Widget build(BuildContext context) {
+    final mobile = NeatieDesign.isMobile(context);
+    return Padding(
+      padding: mobile
+          ? const EdgeInsets.only(top: 12, bottom: 8)
+          : const EdgeInsets.only(top: 28, bottom: 14),
       child: Row(children: [
         Expanded(
-            child: Text(title, style: Theme.of(context).textTheme.titleLarge)),
-        if (action != null) ...[const SizedBox(width: 12), action!],
-      ]));
+          child: Text(title, style: mobile
+              ? NeatieDesign.display(20)
+              : Theme.of(context).textTheme.titleLarge),
+        ),
+        if (action != null) ...[SizedBox(width: mobile ? 6 : 12), action!],
+      ]),
+    );
+  }
 }
 
 class BrowseMoreButton extends StatelessWidget {
@@ -483,19 +487,21 @@ class NeatiePlayButton extends StatelessWidget {
     this.playing = false,
     this.loading = false,
     this.onArtwork = false,
+    this.accent = false,
   });
 
   final String label;
   final VoidCallback? onPressed;
   final double size, iconSize;
-  final bool playing, loading, onArtwork;
+  final bool playing, loading, onArtwork, accent;
 
   @override
   Widget build(BuildContext context) => IconButton(
         tooltip: label,
         onPressed: onPressed,
         style: IconButton.styleFrom(
-          backgroundColor: onArtwork ? const Color(0xe8161715) : Colors.transparent,
+          backgroundColor: accent ? NeatieDesign.accent
+              : onArtwork ? const Color(0xe8161715) : Colors.transparent,
           foregroundColor: NeatieDesign.muted,
           fixedSize: Size.square(size),
           minimumSize: Size.square(size),
@@ -514,7 +520,10 @@ class NeatiePlayButton extends StatelessWidget {
               : Opacity(
                   key: ValueKey(playing),
                   opacity: onPressed == null ? .38 : 1,
-                  child: NeatiePlayGlyph(size: iconSize, playing: playing),
+                  child: accent
+                      ? Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                          size: iconSize, color: NeatieDesign.background)
+                      : NeatiePlayGlyph(size: iconSize, playing: playing),
                 ),
         ),
       );

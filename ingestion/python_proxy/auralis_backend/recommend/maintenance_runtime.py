@@ -5,8 +5,14 @@ import os
 import sqlite3
 import time
 from auralis_backend.runtime_context import resolve_server
+from .turso_store import (
+    TursoConnection,
+    set_sqlite_busy_timeout,
+    sqlite_temporarily_unavailable as _sqlite_write_contended,
+)
 
 _HEARTBEAT_BUSY_COUNT = 0
+_training_counts = {}
 
 
 def _with_server_globals(fn):
@@ -72,10 +78,12 @@ def _recommendation_sync_state_get(name: str, default: str = "0") -> str:
 
 
 @_with_server_globals
-def _recommendation_sync_state_set(name: str, value: str):
+def _recommendation_sync_state_set(name: str, value: str, *, busy_timeout_ms: int | None = None):
     _recommendation_init_store_db()
     connection = _recommendation_store_connection()
     try:
+        if busy_timeout_ms is not None:
+            set_sqlite_busy_timeout(connection, busy_timeout_ms)
         connection.execute(
             """
             INSERT INTO recommendation_sync_state(name, value, updated_at)
@@ -87,6 +95,15 @@ def _recommendation_sync_state_set(name: str, value: str):
         connection.commit()
     finally:
         connection.close()
+
+
+def _record_worker_state(name: str, value: str):
+    try:
+        _recommendation_sync_state_set(name, value, busy_timeout_ms=250)
+    except sqlite3.OperationalError as error:
+        if not _sqlite_write_contended(error):
+            raise
+        print(f"[recommendation_worker] state_write_busy field={name}", flush=True)
 
 
 @_with_server_globals
@@ -1443,9 +1460,23 @@ def _recommendation_model_source_signature():
     _recommendation_init_store_db()
     connection = _recommendation_store_connection()
     try:
-        row = connection.execute(
+        remote = isinstance(connection, TursoConnection)
+        row = None
+        if remote:
+            revision = connection.execute(
+                "SELECT revision FROM recommendation_training_revision WHERE id = 1"
+            ).fetchone()["revision"]
+            saved = _training_counts.get(connection.origin)
+            if saved is not None and saved["revision"] == revision:
+                row = saved
+        if row is None:
+            revision_column = (
+                "(SELECT revision FROM recommendation_training_revision WHERE id = 1) AS revision, "
+                if remote else ""
+            )
+            row = connection.execute(
+                "SELECT " + revision_column +
             """
-            SELECT
                 (SELECT COUNT(*) FROM recommendation_events) AS event_count,
                 (SELECT COALESCE(MAX(occurred_at), 0) FROM recommendation_events) AS max_occurred_at,
                 (SELECT COUNT(DISTINCT user_scope_id) FROM recommendation_events) AS user_count,
@@ -1455,7 +1486,9 @@ def _recommendation_model_source_signature():
                 (SELECT COUNT(DISTINCT user_scope_id) FROM recommendation_search_events) AS search_user_count,
                 (SELECT COUNT(DISTINCT query) FROM recommendation_search_events) AS distinct_query_count
             """
-        ).fetchone()
+            ).fetchone()
+            if remote:
+                _training_counts[connection.origin] = row
         payload = {
             "training_contract": "implicit-bpr-v2",
             "recency_epoch": int(time.time() // max(60, RECOMMENDATION_MODEL_MAX_AGE_SECONDS)),
@@ -1533,93 +1566,97 @@ def _recommendation_train_collaborative_model(source_signature: str):
     _recommendation_init_store_db()
     connection = _recommendation_store_connection()
     try:
-        event_rows = connection.execute(
+        # Both inputs share one read snapshot. Release it before model fitting.
+        connection.execute("BEGIN")
+        event_count = connection.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM recommendation_events LIMIT ?)",
+            [RECOMMENDATION_MODEL_MAX_EVENTS],
+        ).fetchone()[0]
+        if event_count < RECOMMENDATION_MODEL_MIN_EVENTS:
+            return {
+                "ready": False,
+                "reason": "insufficient_events",
+                "event_count": event_count,
+                "trained_at": time.time(),
+                "source_signature": source_signature,
+            }
+
+        now = time.time()
+        user_track_weights = defaultdict(dict)
+        user_positive_order = defaultdict(list)
+        track_artists = {}
+        item_popularity = defaultdict(float)
+        user_search_weights = defaultdict(dict)
+        query_track_scores = defaultdict(dict)
+        query_artist_scores = defaultdict(dict)
+
+        for row in connection.execute(
             """
-            SELECT user_scope_id, track_id, artist_name, event_type, weight, metadata_json, occurred_at
+            SELECT user_scope_id, track_id, artist_name, event_type, weight,
+                   CASE WHEN artist_name IS NULL OR artist_name = '' THEN metadata_json END AS metadata_json,
+                   occurred_at
             FROM recommendation_events
             ORDER BY occurred_at DESC
             LIMIT ?
             """,
             [RECOMMENDATION_MODEL_MAX_EVENTS],
-        ).fetchall()
-        search_rows = connection.execute(
+        ):
+            user_scope_id = _assistant_safe_scope_id(row["user_scope_id"] or "guest")
+            track_id = _recommendation_trim_text(row["track_id"])
+            if not track_id:
+                continue
+            event_type = (row["event_type"] or "play").strip().lower() or "play"
+            base_weight = float(row["weight"] or _recommendation_event_weight(event_type))
+            occurred_at = float(row["occurred_at"] or now)
+            age_days = max(0.0, (now - occurred_at) / 86400.0)
+            recency_weight = max(0.35, 1.0 / (1.0 + (age_days / 45.0)))
+            weighted_value = base_weight * recency_weight
+
+            artist = row["artist_name"]
+            if not artist:
+                try:
+                    payload = json.loads(row["metadata_json"] or "{}")
+                except Exception:
+                    payload = {}
+                artist = payload.get("channel") or payload.get("artist") or payload.get("author")
+            artist_name = _recommendation_trim_text(artist)
+            if artist_name:
+                track_artists[track_id] = artist_name
+
+            user_values = user_track_weights[user_scope_id]
+            user_values[track_id] = user_values.get(track_id, 0.0) + weighted_value
+            if weighted_value > 0:
+                item_popularity[track_id] += weighted_value
+                positives = user_positive_order[user_scope_id]
+                if track_id not in positives:
+                    positives.append(track_id)
+
+        search_event_count = 0
+        for row in connection.execute(
             """
-            SELECT user_scope_id, query, result_count, metadata_json, occurred_at
+            SELECT user_scope_id, query, result_count, occurred_at
             FROM recommendation_search_events
             ORDER BY occurred_at DESC
             LIMIT ?
             """,
             [RECOMMENDATION_MODEL_MAX_EVENTS],
-        ).fetchall()
+        ):
+            search_event_count += 1
+            user_scope_id = _assistant_safe_scope_id(row["user_scope_id"] or "guest")
+            query = _recommendation_trim_text(row["query"])
+            if not query:
+                continue
+            occurred_at = float(row["occurred_at"] or now)
+            age_days = max(0.0, (now - occurred_at) / 86400.0)
+            recency_weight = max(0.3, 1.0 / (1.0 + (age_days / 30.0)))
+            base_weight = 1.0 + min(max(int(row["result_count"] or 0), 0), 12) * 0.04
+            normalized_query = _normalize_text(query)
+            user_search_weights[user_scope_id][normalized_query] = (
+                user_search_weights[user_scope_id].get(normalized_query, 0.0)
+                + (base_weight * recency_weight)
+            )
     finally:
         connection.close()
-
-    event_count = len(event_rows)
-    if event_count < RECOMMENDATION_MODEL_MIN_EVENTS:
-        return {
-            "ready": False,
-            "reason": "insufficient_events",
-            "event_count": event_count,
-            "trained_at": time.time(),
-            "source_signature": source_signature,
-        }
-
-    now = time.time()
-    user_track_weights = defaultdict(dict)
-    user_positive_order = defaultdict(list)
-    track_artists = {}
-    item_popularity = defaultdict(float)
-    user_search_weights = defaultdict(dict)
-    query_track_scores = defaultdict(dict)
-    query_artist_scores = defaultdict(dict)
-
-    for row in event_rows:
-        user_scope_id = _assistant_safe_scope_id(row["user_scope_id"] or "guest")
-        track_id = _recommendation_trim_text(row["track_id"])
-        if not track_id:
-            continue
-        event_type = (row["event_type"] or "play").strip().lower() or "play"
-        base_weight = float(row["weight"] or _recommendation_event_weight(event_type))
-        occurred_at = float(row["occurred_at"] or now)
-        age_days = max(0.0, (now - occurred_at) / 86400.0)
-        recency_weight = max(0.35, 1.0 / (1.0 + (age_days / 45.0)))
-        weighted_value = base_weight * recency_weight
-
-        try:
-            payload = json.loads(row["metadata_json"] or "{}")
-        except Exception:
-            payload = {}
-        artist_name = _recommendation_trim_text(
-            row["artist_name"]
-            or payload.get("channel")
-            or payload.get("artist")
-            or payload.get("author")
-        )
-        if artist_name:
-            track_artists[track_id] = artist_name
-
-        user_values = user_track_weights[user_scope_id]
-        user_values[track_id] = user_values.get(track_id, 0.0) + weighted_value
-        if weighted_value > 0:
-            item_popularity[track_id] += weighted_value
-            positives = user_positive_order[user_scope_id]
-            if track_id not in positives:
-                positives.append(track_id)
-
-    for row in search_rows:
-        user_scope_id = _assistant_safe_scope_id(row["user_scope_id"] or "guest")
-        query = _recommendation_trim_text(row["query"])
-        if not query:
-            continue
-        occurred_at = float(row["occurred_at"] or now)
-        age_days = max(0.0, (now - occurred_at) / 86400.0)
-        recency_weight = max(0.3, 1.0 / (1.0 + (age_days / 30.0)))
-        base_weight = 1.0 + min(max(int(row["result_count"] or 0), 0), 12) * 0.04
-        normalized_query = _normalize_text(query)
-        user_search_weights[user_scope_id][normalized_query] = (
-            user_search_weights[user_scope_id].get(normalized_query, 0.0)
-            + (base_weight * recency_weight)
-        )
 
     positive_user_items = {}
     holdout_track_by_user = {}
@@ -1873,7 +1910,7 @@ def _recommendation_train_collaborative_model(source_signature: str):
         "trained_at": time.time(),
         "source_signature": source_signature,
         "event_count": event_count,
-        "search_event_count": len(search_rows),
+        "search_event_count": search_event_count,
         "user_count": len(positive_user_items),
         "item_count": len(all_items),
         "factor_dim": dimension,
@@ -2024,15 +2061,18 @@ def _recommendation_export_model_artifact(artifact):
 
 @_with_server_globals
 def _recommendation_store_collaborative_model(artifact):
+    from .store_runtime import pack_feature_payload
+
     _recommendation_init_store_db()
     model_id = _recommendation_trim_text(artifact.get("model_id")) or str(uuid.uuid4())
     artifact["model_id"] = model_id
     metrics_json = json.dumps(artifact.get("evaluation_metrics") or {}, ensure_ascii=False)
+    artifact_json = pack_feature_payload(json.dumps(artifact, ensure_ascii=False))
     created_at = float(artifact.get("trained_at") or time.time())
     connection = _recommendation_store_connection()
     try:
         connection.execute(
-            "UPDATE recommendation_model_versions SET is_active = 0"
+            "UPDATE recommendation_model_versions SET is_active = 0 WHERE is_active <> 0"
         )
         connection.execute(
             """
@@ -2052,7 +2092,7 @@ def _recommendation_store_collaborative_model(artifact):
                 model_id,
                 artifact.get("source_signature") or "",
                 artifact.get("model_type") or "implicit_bpr_collaborative",
-                json.dumps(artifact, ensure_ascii=False),
+                artifact_json,
                 metrics_json,
                 created_at,
             ],
@@ -2076,7 +2116,7 @@ def _recommendation_store_collaborative_model(artifact):
             [
                 "global",
                 artifact.get("source_signature") or "",
-                json.dumps(artifact, ensure_ascii=False),
+                artifact_json,
                 metrics_json,
                 created_at,
                 time.time(),
@@ -2097,7 +2137,6 @@ def _recommendation_run_maintenance_cycle(
     force_train: bool = False,
     run_experiment_evaluation: bool = False,
 ):
-    _recommendation_init_store_db()
     cycle_started_at = time.time()
     result = {
         "synced": 0,
@@ -2108,6 +2147,7 @@ def _recommendation_run_maintenance_cycle(
         "experiment_evaluation": None,
     }
     try:
+        _recommendation_init_store_db()
         if force_sync or bool(RECOMMENDATION_SYNC_DATABASE_DSN):
             sync_result = _recommendation_sync_external_events(force=force_sync)
             result["synced"] = int((sync_result or {}).get("synced") or 0)
@@ -2165,8 +2205,12 @@ def _recommendation_run_maintenance_cycle(
             str(time.time()),
         )
     except Exception as exc:
-        _recommendation_sync_state_set("scheduler_last_error", str(exc)[:1000])
-        traceback.print_exc()
+        if _sqlite_write_contended(exc):
+            result["sqlite_busy"] = True
+            print("[recommendation_worker] maintenance=sqlite_busy", flush=True)
+        else:
+            _record_worker_state("scheduler_last_error", str(exc)[:1000])
+            traceback.print_exc()
     return result
 
 
@@ -2186,7 +2230,7 @@ def _recommendation_worker_heartbeat(worker_mode: str, status: str):
     try:
         _recommendation_init_store_db()
         connection = _recommendation_store_connection()
-        connection.execute("PRAGMA busy_timeout=1000")
+        set_sqlite_busy_timeout(connection, 1000)
         now = time.time()
         connection.executemany(
             """INSERT INTO recommendation_sync_state(name, value, updated_at)
@@ -2200,8 +2244,7 @@ def _recommendation_worker_heartbeat(worker_mode: str, status: str):
         )
         connection.commit()
     except sqlite3.OperationalError as exc:
-        # Only SQLite busy contention is transient; surface disk/schema faults.
-        if (getattr(exc, "sqlite_errorcode", -1) & 0xff) != sqlite3.SQLITE_BUSY:
+        if not _sqlite_write_contended(exc):
             raise
         _HEARTBEAT_BUSY_COUNT += 1
         if _HEARTBEAT_BUSY_COUNT & (_HEARTBEAT_BUSY_COUNT - 1) == 0:
@@ -2240,20 +2283,23 @@ def _home_feed_lane_loop(server, stop_event, lane_name, job_types, worker_mode):
     )
     from .workload import is_idle
     while not stop_event.is_set():
-        if lane_name in {"candidates", "radio", "artwork"} and is_idle(server):
+        if lane_name in {"candidates", "artwork"} and is_idle(server):
             stop_event.wait(5.0)
             continue
         try:
             result = worker.run_once()
         except Exception as exc:
-            _recommendation_sync_state_set(
-                f"home_worker_{lane_name}_last_error",
-                f"{type(exc).__name__}:{str(exc)[:500]}",
-            )
+            if _sqlite_write_contended(exc):
+                print(f"[recommendation_worker] home_lane={lane_name} sqlite_busy", flush=True)
+            else:
+                _record_worker_state(
+                    f"home_worker_{lane_name}_last_error",
+                    f"{type(exc).__name__}:{str(exc)[:500]}",
+                )
             stop_event.wait(1.0)
             continue
         if result.claimed:
-            _recommendation_sync_state_set(
+            _record_worker_state(
                 f"home_worker_{lane_name}_last_run_at",
                 str(time.time()),
             )
@@ -2264,6 +2310,8 @@ def _home_feed_lane_loop(server, stop_event, lane_name, job_types, worker_mode):
 @_with_server_globals
 def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
     from threading import Thread
+    from auralis_backend.home_feed.repositories import HomeRepositorySet
+    from auralis_backend.home_feed.repository_records import EXPOSURE_PRUNE_BATCH
     from auralis_backend.home_feed.worker import HOME_WORKER_LANES
     from .workload import is_idle
     from .feature_store import prune_hot_runtime_caches
@@ -2275,10 +2323,11 @@ def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
     next_charts_at = 0.0
     next_heartbeat_at = 0.0
     next_cache_prune_at = 0.0
+    next_exposure_prune_at = time.time() + 60
     minimum_sync_interval = max(30, RECOMMENDATION_SYNC_INTERVAL_SECONDS)
     minimum_train_interval = max(60, RECOMMENDATION_TRAIN_INTERVAL_SECONDS)
     minimum_eval_interval = max(60, RECOMMENDATION_EXPERIMENT_EVAL_INTERVAL_SECONDS)
-    _recommendation_sync_state_set("worker_started_at", str(time.time()))
+    _record_worker_state("worker_started_at", str(time.time()))
     _recommendation_worker_heartbeat(worker_mode, "running")
     server = resolve_server()
     lane_threads = [
@@ -2309,6 +2358,16 @@ def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
             if now >= next_heartbeat_at:
                 _recommendation_worker_heartbeat(worker_mode, "idle" if idle else "running")
                 next_heartbeat_at = now + 30
+            if now >= next_exposure_prune_at:
+                next_exposure_prune_at = now + 60 * 60
+                try:
+                    removed = HomeRepositorySet.from_server(server).exposures.prune_expired()
+                    if removed == EXPOSURE_PRUNE_BATCH:
+                        next_exposure_prune_at = now + 60
+                except sqlite3.OperationalError as exc:
+                    next_exposure_prune_at = now + 60
+                    if not _sqlite_write_contended(exc):
+                        traceback.print_exc()
             if idle:
                 recommendation_scheduler_stop.wait(5.0)
                 continue
@@ -2324,27 +2383,35 @@ def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
                     traceback.print_exc()
                 next_charts_at = now + 30 * 60
             if should_sync or should_train:
-                _recommendation_run_maintenance_cycle(
+                cycle = _recommendation_run_maintenance_cycle(
                     force_sync=should_sync,
                     force_train=False,
                     run_experiment_evaluation=should_evaluate,
                 )
                 completed_at = time.time()
+                retry_seconds = 5.0 if cycle.get("sqlite_busy") else None
                 if should_sync:
-                    next_sync_at = completed_at + minimum_sync_interval
+                    next_sync_at = completed_at + (retry_seconds or minimum_sync_interval)
                 if should_train:
-                    next_train_at = completed_at + minimum_train_interval
+                    next_train_at = completed_at + (retry_seconds or minimum_train_interval)
                 if should_evaluate:
-                    next_eval_at = completed_at + minimum_eval_interval
+                    next_eval_at = completed_at + (retry_seconds or minimum_eval_interval)
             elif should_evaluate:
-                evaluation = _recommendation_evaluate_experiment()
+                try:
+                    evaluation = _recommendation_evaluate_experiment()
+                except sqlite3.OperationalError as exc:
+                    if not _sqlite_write_contended(exc):
+                        raise
+                    print("[recommendation_worker] evaluation=sqlite_busy", flush=True)
+                    next_eval_at = time.time() + 5.0
+                    continue
                 completed_at = time.time()
                 next_eval_at = completed_at + minimum_eval_interval
-                _recommendation_sync_state_set(
+                _record_worker_state(
                     "experiment_last_evaluated_at",
                     str(completed_at),
                 )
-                _recommendation_sync_state_set(
+                _record_worker_state(
                     "experiment_last_evaluation_reason",
                     _recommendation_trim_text(evaluation.get("reason", "")),
                 )

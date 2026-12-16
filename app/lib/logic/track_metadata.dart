@@ -29,6 +29,12 @@ int trackDurationSeconds(dynamic rawTrack) {
   return seconds.clamp(0, 24 * 60 * 60).toInt();
 }
 
+bool trackDurationDisagrees(num expected, num observed) {
+  return expected.isFinite && expected > 0 && observed.isFinite &&
+      observed > 0 && (expected - observed).abs() >
+          (expected * .1).clamp(12, double.infinity);
+}
+
 String formatCollectionDuration(Iterable<dynamic> tracks) {
   final totalSeconds = tracks.fold<int>(
     0,

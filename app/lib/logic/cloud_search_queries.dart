@@ -127,7 +127,9 @@ Future<List<RecentSearchPick>> _loadRecentSearchPicksFromProxy({
         'limit': limit.toString(),
       },
     );
-    final response = await proxyControlHttpClient.get(uri).timeout(
+    final response = await proxyControlHttpClient
+        .get(uri, headers: proxyAccountHeaders(scopeId))
+        .timeout(
           _recentCloudSearchQueryTimeout,
         );
     if (response.statusCode < 200 || response.statusCode >= 300) {

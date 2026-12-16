@@ -11,6 +11,7 @@ from ..domain.catalog import (
 )
 from ..recommend.store_runtime import open_recommendation_store_connection
 from .intelligence import (
+    _json_loads as _json_mapping,
     backfill_canonical_catalog,
     load_catalog_entity_memories,
     remember_catalog_entity,
@@ -41,18 +42,6 @@ def _as_list(value: Any) -> List[Any]:
     if isinstance(value, tuple):
         return list(value)
     return []
-
-
-def _json_mapping(value: Any) -> Dict[str, Any]:
-    if isinstance(value, dict):
-        return dict(value)
-    if not value:
-        return {}
-    try:
-        parsed = json.loads(str(value))
-    except Exception:
-        return {}
-    return dict(parsed) if isinstance(parsed, dict) else {}
 
 
 def _row_count(row: Any) -> int:

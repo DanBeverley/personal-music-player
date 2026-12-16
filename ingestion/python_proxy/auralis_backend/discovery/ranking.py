@@ -4,7 +4,6 @@ from collections import Counter, defaultdict, deque
 from dataclasses import replace
 from typing import Any, Callable, Dict, Iterable, List, Sequence, Set, Tuple, TypeVar
 import hashlib
-import re
 import time
 
 from .admission import (
@@ -13,7 +12,17 @@ from .admission import (
     candidate_profile_compatibility,
 )
 from .allocation import allocate_home_rows
-from .candidates import album_name, artist_name, is_recommendation_excluded, item_signature, metadata_text, music_genre_label, normalize_text, track_id
+from .candidates import (
+    _contains_token_phrase,
+    album_name,
+    artist_name,
+    is_recommendation_excluded,
+    item_signature,
+    metadata_text,
+    music_genre_label,
+    normalize_text,
+    track_id,
+)
 from .config import LANE_ORDER, LANE_RECIPES, ROW_RECIPES
 from ..domain.catalog import artist_credit, normalize_artist_name
 from .schema import DiscoveryCandidate, DiscoveryRow, LaneRecipe, RowRecipe, TasteProfile, composition_fact, composition_facts
@@ -50,17 +59,6 @@ def balance_exposure(
         output.append(partitions[preferred].popleft())
         counts[preferred] += 1
     return output
-
-
-def _contains_token_phrase(text: str, phrase: Any) -> bool:
-    normalized_text = normalize_text(text)
-    normalized_phrase = normalize_text(phrase)
-    if not normalized_text or not normalized_phrase:
-        return False
-    pattern = r"(?<![a-z0-9])" + r"\s+".join(
-        re.escape(part) for part in normalized_phrase.split()
-    ) + r"(?![a-z0-9])"
-    return re.search(pattern, normalized_text) is not None
 
 
 SOURCE_WEIGHTS = {
@@ -218,23 +216,6 @@ def _hard_avoid_ids(taste: TasteProfile) -> Set[str]:
         if normalized:
             output.add(normalized)
     return output
-
-
-def _track_identity_keys(item: Dict[str, Any]) -> Set[str]:
-    keys = {
-        str(value or "").strip().casefold()
-        for value in (
-            track_id(item),
-            item.get("canonical_track_identity"),
-            item.get("canonical_source_identity"),
-            item.get("canonical_title_artist_identity"),
-        )
-        if str(value or "").strip()
-    }
-    signature = normalize_text(item_signature(item))
-    if signature:
-        keys.add(signature)
-    return keys
 
 
 def _refresh_jitter(taste: TasteProfile, identity: Any) -> float:

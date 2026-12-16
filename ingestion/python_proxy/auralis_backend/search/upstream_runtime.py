@@ -62,11 +62,18 @@ class CompatibleYTMusic(YTMusic):
             return payload
         while len(tabs) < 3:
             tabs.append({"tabRenderer": {"unselectable": True}})
-        for tab in tabs[1:3]:
+        optional_types = ("MUSIC_PAGE_TYPE_TRACK_LYRICS", "MUSIC_PAGE_TYPE_TRACK_RELATED")
+        for tab, page_type in zip(tabs[1:3], optional_types):
             optional = tab.setdefault("tabRenderer", {})
-            browse_id = ((optional.get("endpoint") or {}).get("browseEndpoint") or {}).get("browseId")
-            if not browse_id:
+            browse = (optional.get("endpoint") or {}).get("browseEndpoint") or {}
+            if not browse.get("browseId"):
                 optional["unselectable"] = True
+            elif "unselectable" not in optional:
+                context = browse.get("browseEndpointContextSupportedConfigs") or {}
+                config = context.get("browseEndpointContextMusicConfig") or {}
+                config.setdefault("pageType", page_type)
+                context["browseEndpointContextMusicConfig"] = config
+                browse["browseEndpointContextSupportedConfigs"] = context
         return payload
 
 

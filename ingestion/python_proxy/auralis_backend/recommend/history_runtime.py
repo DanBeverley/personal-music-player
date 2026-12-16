@@ -3,7 +3,37 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from ..domain.server_adapter import adapt_domain_server
-from ..domain.user_state import _build_scope_history_seed_from_events
+from ..domain.user_state import _build_scope_history_seed_from_events, _history_build_lock
+from ..storage.cache_runtime import (
+    detail_result_cache, detail_result_cache_lock, lookup_ttl_cache, store_ttl_cache,
+)
+from .store_runtime import open_recommendation_store_connection
+
+
+def _committed_history(server, scope, pending):
+    if scope == 'guest':
+        return {}
+    key = f'{id(server)}:{scope}'
+    with _history_build_lock(scope):
+        connection = open_recommendation_store_connection(server)
+        try:
+            row = connection.execute(
+                'SELECT revision FROM recommendation_training_revision WHERE id=1'
+            ).fetchone()
+        finally:
+            connection.close()
+        cached = lookup_ttl_cache(detail_result_cache, detail_result_cache_lock,
+                                  'committed_history', key)
+        stamp = (row[0], pending) if row is not None else None
+        if stamp is not None and cached is not None and cached[0] == stamp:
+            return cached[1]
+        seed = _build_scope_history_seed_from_events(
+            adapt_domain_server(server), scope, pending_play_keys=pending, strict_errors=True,
+        )
+        if stamp is not None:
+            store_ttl_cache(detail_result_cache, detail_result_cache_lock,
+                            'committed_history', key, (stamp, seed), 30)
+        return seed
 
 
 def history_seed(server: Any, req: Any) -> Dict[str, Any]:
@@ -13,17 +43,8 @@ def history_seed(server: Any, req: Any) -> Dict[str, Any]:
     limit = max(1, min(int(getattr(req, "limit", 24) or 24), 50))
     diagnostics: Dict[str, Any] = {}
     try:
-        # This display endpoint reads committed account events. The profile's
-        # process-local snapshot may lag another device or the durable worker.
-        # No remote metadata acquisition or snapshot writes on this path.
-        seed = _build_scope_history_seed_from_events(
-            adapt_domain_server(server),
-            normalized_scope,
-            pending_play_keys=frozenset(
-                str(value) for value in (getattr(req, "pending_play_keys", []) or [])[:512]
-            ),
-            strict_errors=True,
-        )
+        pending = frozenset(str(value) for value in (getattr(req, 'pending_play_keys', []) or [])[:512])
+        seed = _committed_history(server, normalized_scope, pending)
     except Exception as exc:
         # An unavailable store is not an empty account. Clients retain their
         # last confirmed history and retry without replacing it with emptiness.

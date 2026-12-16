@@ -51,6 +51,7 @@ class MusicApi {
   final Set<String> _preparingMedia = {};
   final Map<(String, bool), Future<Uri>> _preparationTasks = {};
   Timer? _startupHold;
+  bool get playbackStarting => _startupHold != null;
   int _startupTicket = 0;
 
   /// Only optional cache hints wait; native Play and interactive API calls do not.
@@ -153,7 +154,7 @@ class MusicApi {
 
   bool needsRepresentationRefresh(String id) {
     final media = preparedMedia(id);
-    return storageBase != null && media != null &&
+    return (storageBase != null || catalogMediaHints) && media != null &&
             const {'aac-v1', 'opus-v1'}.contains(media.uri.queryParameters['cache_variant']) &&
             (media.deliveryUri == null ||
                 !media.deliveryUntil!.isAfter(clock().add(const Duration(seconds: 60)))) ||
@@ -353,7 +354,8 @@ class MusicApi {
   }
 
   ({Uri uri, DateTime until})? _directDelivery(Uri canonical, Map? data) {
-    if (storageBase == null || data == null ||
+    if (data == null ||
+        (storageBase == null && !catalogMediaHints) ||
         data['delivery_version'] != canonical.queryParameters['cache_version'] ||
         !const {'aac-v1', 'opus-v1'}.contains(canonical.queryParameters['cache_variant'])) return null;
     final raw = data['delivery_url'], expiry = data['delivery_expires_at'];
@@ -362,8 +364,7 @@ class MusicApi {
         expiry * 1000 > clock().add(const Duration(days: 1, seconds: 2)).millisecondsSinceEpoch) return null;
     final uri = Uri.tryParse(raw);
     final until = DateTime.fromMillisecondsSinceEpoch((expiry * 1000).round());
-    if (uri == null || uri.scheme != 'https' || uri.origin != storageBase!.origin ||
-        uri.userInfo.isNotEmpty || uri.hasFragment ||
+    if (uri == null || !isStorageDelivery(uri) ||
         !until.isAfter(clock().add(const Duration(seconds: 60))) ||
         until.isAfter(clock().add(const Duration(days: 1, seconds: 2)))) return null;
     final source = canonical.queryParameters['source_id'] ?? canonical.pathSegments.last;
@@ -384,6 +385,16 @@ class MusicApi {
     final signedUntil = signedAt.add(Duration(seconds: ttl));
     if (until.difference(signedUntil).abs() > const Duration(seconds: 2)) return null;
     return (uri: uri, until: signedUntil.isBefore(until) ? signedUntil : until);
+  }
+
+  bool isStorageDelivery(Uri uri) {
+    if (uri.scheme != 'https' || uri.userInfo.isNotEmpty || uri.hasFragment) {
+      return false;
+    }
+    final configured = storageBase;
+    if (configured != null) return uri.origin == configured.origin;
+    return catalogMediaHints && uri.port == 443 &&
+        RegExp(r'^[a-f0-9]{32}\.r2\.cloudflarestorage\.com$').hasMatch(uri.host);
   }
 
   List<Map<String, dynamic>> savedPreparedMedia() => [
@@ -666,19 +677,36 @@ class MusicApi {
         extractPlaybackProvider(item) == 'youtube' &&
         item['playable'] != false &&
         RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(source);
+    // Use the supplied release artwork only. Do not borrow a cover by title
+    // from another pressing, artist or recording.
+    final images = <dynamic>[
+      if (item['thumbnails'] is List) ...(item['thumbnails'] as List).reversed,
+      if (item['images'] is List) ...(item['images'] as List).reversed,
+    ];
+    int squareSize(dynamic image) {
+      if (image is! Map) return 0;
+      final w = int.tryParse('${image['width']}') ?? 0;
+      final h = int.tryParse('${image['height']}') ?? 0;
+      return w == h ? w : 0;
+    }
+    final squares = images.where((image) => squareSize(image) > 0).toList()
+      ..sort((a, b) => squareSize(b).compareTo(squareSize(a)));
     final values = <dynamic>[
-      item['thumbnail'],
-      item['thumbnail_url'],
+      if ('${item['thumbnail']}'.startsWith('/entity_artwork/') ||
+          '${item['thumbnail']}'.startsWith('/artist_artwork/')) item['thumbnail'],
       if (type == 'artist' || type == 'artists') item['artist_thumbnail'],
       item['artwork_url'],
       item['artwork'],
       item['cover_url'],
+      ...squares.where((image) => squareSize(image) >= 384),
+      item['thumbnail'],
+      item['thumbnail_url'],
       item['image_url'],
       if (item['artwork_source_urls'] is List)
         ...item['artwork_source_urls'] as List,
       item['artwork_source_url'],
-      if (item['thumbnails'] is List) ...(item['thumbnails'] as List).reversed,
-      if (item['images'] is List) ...(item['images'] as List).reversed,
+      ...squares,
+      ...images,
       if (youtube) 'https://i.ytimg.com/vi/$source/hqdefault.jpg',
     ];
     final urls = <String>[];
@@ -695,7 +723,10 @@ class MusicApi {
       final url = uri.toString();
       if (!urls.contains(url)) urls.add(url);
     }
-    return urls;
+    if (!track) return urls;
+    bool video(String url) => const {'i.ytimg.com', 'img.youtube.com'}
+        .contains(Uri.parse(url).host);
+    return [...urls.where((url) => !video(url)), ...urls.where(video)];
   }
 
   Future<Map<String, dynamic>> post(String path, Map<String, dynamic> body,
@@ -999,7 +1030,7 @@ class MusicApi {
     return playbackUri(endpoint('/playback/stream/${Uri.encodeComponent(id)}'))
         .replace(queryParameters: {
       'resolve': '1',
-      if (storageBase != null) 'direct_cached': '1',
+      if (storageBase != null || catalogMediaHints) 'direct_cached': '1',
       if (preferredCachedVariant.isNotEmpty)
         'preferred_cached_variant': preferredCachedVariant,
       for (final entry in data.entries) entry.key: entry.value.toString()
@@ -1095,6 +1126,9 @@ class MusicApi {
         {
           'track_keys': [id],
           'current_track_key': id,
+          if (!cacheFull && (id.startsWith('recording:') ||
+              id.startsWith('musicbrainz:recording:')))
+            'current_track_identity': identity(track),
           'active_queue': activeQueue,
           'lookahead': 1,
           'cache_full': cacheFull,
@@ -1103,9 +1137,10 @@ class MusicApi {
             'preferred_cached_variant': preferredCachedVariant,
         },
         timeout: const Duration(seconds: 90));
+    final data = (result['prepared'] as Map?)?[id] as Map?;
+    final failed = (result['failed'] as Map?)?[id] as Map?;
     if (revision == _scopeRevision) {
-      if ((result['prepared'] as Map?)?[id] != null) _preparedMedia.remove(id);
-      final data = (result['prepared'] as Map?)?[id] as Map?;
+      if (data != null) _preparedMedia.remove(id);
       final expiry = data?['expires_at'];
       _preparationExpiry.remove(id);
       if (expiry is num &&
@@ -1135,19 +1170,16 @@ class MusicApi {
     void reportPreparation() {
       if (revision != _scopeRevision) return;
       final media = preparedMedia(id);
-      final failed = (result['failed'] as Map?)?[id] as Map?;
       final facts = failed?['diagnostics'] as Map?;
-      final tier = _cacheTier((result['prepared'] as Map?)?[id]);
+      final tier = _cacheTier(data);
       onDiagnostic?.call('prepare-result', {
         'requestedTrack': id,
-        'preparedSourceId': ((result['prepared'] as Map?)?[id] as Map?)?['source_id'],
+        'preparedSourceId': data?['source_id'],
         'preparedVariant': media?.uri.queryParameters['cache_variant'],
         'preparedVersion': media?.uri.queryParameters['cache_version'] ?? media?.uri.queryParameters['stream_version'],
         'preparedDirect': media?.deliveryUri != null,
         'requestPurpose': cacheFull ? 'background_cache' : 'upcoming',
-        'failureCode': _failureCode(
-            ((result['failed'] as Map?)?[id] as Map?)?['code'] ??
-                result['skip_reason']),
+        'failureCode': _failureCode(failed?['code'] ?? result['skip_reason']),
         'cacheTier': tier,
         'failureStage': const {
           'cookie_load',
@@ -1168,26 +1200,21 @@ class MusicApi {
             ? facts['http_status']
             : null,
         'serverMs': result['server_ms'],
-        'cachedPrefixBytes':
-            ((result['prepared'] as Map?)?[id] as Map?)?['cached_prefix_bytes'],
-        'chunkDeferred':
-            ((result['prepared'] as Map?)?[id] as Map?)?['chunk_deferred'],
+        'cachedPrefixBytes': data?['cached_prefix_bytes'],
+        'chunkDeferred': data?['chunk_deferred'],
         'startupBytesReady': startupPrepared(id),
-        'prepared': (result['prepared'] as Map?)?[id] != null,
+        'prepared': data != null,
         'fullyCached': const {'r2_full', 'local_full'}.contains(tier) ||
-            ((result['prepared'] as Map?)?[id] as Map?)?['fully_cached'] ==
-                true,
+            data?['fully_cached'] == true,
         'failed': (result['failed_ids'] as List?)?.contains(id) == true
       });
     }
-    if ((result['prepared'] as Map?)?[id] == null) {
+    if (data == null) {
       reportPreparation();
       throw PlaybackPreparationException(
-          _failureCode(((result['failed'] as Map?)?[id] as Map?)?['code']) ??
-              'stream_failed');
+          _failureCode(failed?['code']) ?? 'stream_failed');
     }
-    final path = ((result['prepared'] as Map?)?[id] as Map?)?['playback_path']
-        ?.toString();
+    final path = data['playback_path']?.toString();
     if (path != null && path.isNotEmpty && revision == _scopeRevision) {
       final uri = base.resolve(path);
       if (!['http', 'https'].contains(uri.scheme) ||
@@ -1196,7 +1223,6 @@ class MusicApi {
         throw StateError(
             'The music service returned an unexpected stream origin.');
       }
-      final data = (result['prepared'] as Map)[id] as Map;
       final mime =
           '${data['mime_type'] ?? ''}'.split(';').first.trim().toLowerCase();
       final expiry = data['expires_at'];
@@ -1268,7 +1294,7 @@ class MusicApi {
     ].take(48).toList();
   }
 
-  Future<({List<Map<String, dynamic>> tracks, bool hasMore, Set<String> eligibleKnown})> familiar({
+  Future<({List<Map<String, dynamic>> tracks, bool hasMore, Set<String> eligibleKnown, bool supplyPending})> familiar({
     required List<Map<String, dynamic>> known,
     Map<String, dynamic>? seed,
     Iterable<Map<String, dynamic>> avoid = const [],
@@ -1277,7 +1303,7 @@ class MusicApi {
   }) async {
     if (known.isEmpty && seed == null && userScopeId == 'guest') {
       return (tracks: const <Map<String, dynamic>>[], hasMore: false,
-          eligibleKnown: const <String>{});
+          eligibleKnown: const <String>{}, supplyPending: false);
     }
     final likedIds = <String>{
       if (seed != null)
@@ -1287,8 +1313,9 @@ class MusicApi {
     };
     Map<String, dynamic> metadata(Map<String, dynamic> track) => {
       for (final key in const [
-        'id', 'track_key', 'title', 'artist', 'channel', 'album', 'album_id',
+        'id', 'track_key', 'title', 'artist', 'channel', 'album', 'album_title', 'album_id',
         'artist_id', 'provider_artist_id', 'artist_browse_id',
+        'canonical_artist_id', 'musicbrainz_artist_id', 'artist_mbid',
         'canonical_recording_id', 'musicbrainz_recording_id', 'recording_mbid',
         'canonical_entity_id', 'canonical_track_identity', 'isrc', 'duration',
         'thumbnail', 'videoId', 'playable', 'source_verified', 'play_count',
@@ -1301,11 +1328,18 @@ class MusicApi {
           key: track[key],
       if (track['playback'] case final Map playback)
         'playback': {'provider': playback['provider'], 'source_id': playback['source_id']},
-      if (track['artists'] case final List artists)
-        'artists': [
-          for (final artist in artists.whereType<Map>().take(8))
-            {'id': artist['id'] ?? artist['browseId'], 'name': artist['name']},
-        ],
+      if (track['artist_ids'] case final List ids)
+        'artist_ids': ids
+            .whereType<String>()
+            .where((id) => id.length <= 128)
+            .take(8)
+            .toList(),
+      for (final field in const ['artist_entities', 'artists'])
+        if (track[field] case final List artists)
+          field: [
+            for (final artist in artists.whereType<Map>().take(8))
+              {'id': artist['id'] ?? artist['browseId'], 'name': artist['name']},
+          ],
       if (track['lastfm_track_tags'] case final List tags)
         'lastfm_track_tags': [
           for (final tag in tags.whereType<Map>().take(12))
@@ -1337,6 +1371,7 @@ class MusicApi {
     }
     return (
       tracks: tracks(result['tracks']), hasMore: result['has_more'] == true,
+      supplyPending: result['supply_pending'] == true,
       eligibleKnown: (result['eligible_known'] as List? ?? const [])
           .whereType<String>().toSet(),
     );
@@ -1367,7 +1402,12 @@ class MusicApi {
     final familiar = {...recentIds, ...?familiarTrackIds?.call()};
     final result = await post('/related_tracks', {
       ...identity(seed),
-      'avoid_ids': queue.map(extractTrackId).whereType<String>().toList(),
+      'avoid_ids': {
+        for (final track in queue) ...[
+          if (extractTrackId(track) case final String id) id,
+          if (extractPlaybackSourceId(track) case final String source) source,
+        ],
+      }.toList(),
       'limit': limit,
       'user_scope_id': userScopeId,
       if (discoverySession.isNotEmpty) 'discovery_session': discoverySession,

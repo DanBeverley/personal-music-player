@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
 import 'catalog_api.dart';
 import 'artwork_image.dart';
@@ -530,7 +531,7 @@ class _CatalogDetailState extends State<CatalogDetail> {
             (urls: widget.api.api.artworkUrls(track, 'track'), size: 48.0)
         ],
         child: CustomScrollView(
-          cacheExtent: 700,
+          scrollCacheExtent: const ScrollCacheExtent.pixels(700),
           slivers: [
             SliverPadding(
                 padding: EdgeInsets.fromLTRB(
@@ -627,7 +628,7 @@ class _CatalogDetailState extends State<CatalogDetail> {
                                 : TextButton(
                                     onPressed: () => _showArtistWorks(
                                         releaseTabs[selectedReleaseTab]!,
-                                        [selectedReleaseTab!]),
+                                        [selectedReleaseTab]),
                                     child: const Text('Show all'),
                                   ))),
                     SliverToBoxAdapter(
@@ -930,7 +931,7 @@ class _Header extends StatelessWidget {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: NeatieDesign.thumbnailFrame,
                     child: ArtworkImage(
                       key: const ValueKey('artist-profile-portrait'),
                       urls: thumbnail, width: portrait, height: portrait,
@@ -958,7 +959,7 @@ class _Header extends StatelessWidget {
           origin: origin,
           urls: thumbnail,
           child: ClipRRect(
-            borderRadius: BorderRadius.circular(4),
+            borderRadius: NeatieDesign.thumbnailFrame,
             child: ArtworkImage(
               urls: thumbnail,
               width: size,
@@ -980,7 +981,7 @@ class _Cover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: NeatieDesign.thumbnailFrame,
       child: ArtworkImage(
           urls: urls, width: size, height: size, icon: Icons.album_outlined),
     );

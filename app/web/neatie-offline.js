@@ -3,6 +3,8 @@ const root = new URL(self.registration.scope);
 const shellAssets = [
   'index.html',
   'flutter_bootstrap.js',
+  'hls.light.min.js',
+  'neatie-hls.js',
   'main.dart.js',
   'assets/AssetManifest.bin.json',
   'assets/FontManifest.json',

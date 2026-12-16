@@ -9,7 +9,7 @@ import time
 import uuid
 
 from ..storage.session_store import get_session_store
-from ..storage.inventory_codec import decode_inventory_payload, encode_inventory_payload
+from ..storage.inventory_codec import InventoryStorageError, decode_inventory_payload, encode_inventory_payload
 from .candidates import build_candidate_pools, _album_segment_pools, _freshness_pool
 from .schema import DiscoveryCandidate, TasteProfile
 
@@ -376,7 +376,7 @@ def _from_payload(payload: Dict[str, Any] | None) -> CandidateInventory | None:
         if not isinstance(values, list):
             continue
         pools[str(name)] = [
-            _candidate_from_dict(dict(value))
+            _candidate_from_dict(value)
             for value in values
             if isinstance(value, dict)
         ]
@@ -515,14 +515,21 @@ def store_candidate_inventory(
     *,
     expected_ready_generation_id: str | None = None,
 ) -> bool:
-    from ..recommend.store_runtime import open_recommendation_store_connection
+    from ..recommend.store_runtime import open_recommendation_store_connection, pack_catalog_payload
 
     payload = _to_payload(inventory)
     key = _key(inventory.user_scope_id)
     # Large codec/catalog work must not occupy SQLite's single writer slot.
     try:
-        encoded_payload = json.dumps(encode_inventory_payload(payload, "candidate"), ensure_ascii=False)
-        album_rows = _playable_album_catalog_rows(inventory, updated_at=time.time())
+        stored_payload = encode_inventory_payload(payload, "candidate")
+        encoded_payload = json.dumps(stored_payload, ensure_ascii=False)
+        album_rows = [
+            (*row[:8], pack_catalog_payload(row[8]), row[9])
+            for row in _playable_album_catalog_rows(inventory, updated_at=time.time())
+        ]
+    except InventoryStorageError as error:
+        print(f"[EBB:candidate-store] phase=encode code={error}", flush=True)
+        return False
     except Exception as error:
         print(f"[EBB:candidate-store] phase=encode_or_project error={type(error).__name__}",
               flush=True)
@@ -544,7 +551,9 @@ def store_candidate_inventory(
                 ).fetchone()
                 current_generation = ""
                 if row is not None:
-                    decoded = decode_inventory_payload(json.loads(row["payload_json"] or "{}"), "candidate")
+                    decoded = decode_inventory_payload(
+                        json.loads(row["payload_json"] or "{}"), "candidate", copy_references=False,
+                    )
                     if (
                         isinstance(decoded, dict)
                         and str(decoded.get("inventory_version") or "")
@@ -553,6 +562,7 @@ def store_candidate_inventory(
                         == inventory.profile_fingerprint
                     ):
                         current_generation = str(decoded.get("generation_id") or "")
+                    del decoded
                 if (
                     expected_ready_generation_id is not None
                     and current_generation != str(expected_ready_generation_id or "")
@@ -614,7 +624,9 @@ def store_candidate_inventory(
         elif expected_ready_generation_id is not None:
             cached = None
             try:
-                cached = get_session_store().get(key)
+                cached = decode_inventory_payload(
+                    get_session_store().get(key), "candidate", copy_references=False,
+                )
             except Exception:
                 cached = None
             cached_generation = (
@@ -625,7 +637,7 @@ def store_candidate_inventory(
             if cached_generation != str(expected_ready_generation_id or ""):
                 return False
         try:
-            get_session_store().set(key, payload, INVENTORY_TTL_SECONDS)
+            get_session_store().set(key, stored_payload, INVENTORY_TTL_SECONDS)
         except Exception:
             return connection is not None
         return True
@@ -642,7 +654,7 @@ def load_candidate_inventory(
     key = _key(user_scope_id)
     payload = None
     try:
-        payload = get_session_store().get(key)
+        payload = decode_inventory_payload(get_session_store().get(key), "candidate")
     except Exception:
         payload = None
     inventory = _from_payload(payload if isinstance(payload, dict) else None)

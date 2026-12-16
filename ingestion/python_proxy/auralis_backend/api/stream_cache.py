@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 import json
 import hashlib
+import re
 import subprocess
 import tempfile
 import time
 import math
 from urllib.parse import urlsplit
 from pathlib import Path
+from email.utils import parsedate_to_datetime
 from threading import Lock, BoundedSemaphore
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
@@ -32,6 +34,7 @@ _STREAM_PUBLISH_SLOTS = BoundedSemaphore(2)
 _CACHE_HEAD_READS = ThreadPoolExecutor(max_workers=4, thread_name_prefix='audio-head')
 _CACHE_HEAD_SLOTS = BoundedSemaphore(8)
 _HEAD_PROBE = ContextVar('audio_head_probe', default=None)
+VERIFIED_AUDIO_R2_PREFIX = 'verified-audio-v1/'
 
 
 def _playback_trace():
@@ -100,6 +103,7 @@ def playback_content_type(value: Any, codec: str = '') -> str:
 
 class StreamCacheBackend:
     enabled = False
+    read_only = False
     backend_name = "none"
 
     def head(self, video_id: str) -> Optional[Dict[str, Any]]:
@@ -133,13 +137,15 @@ class R2StreamCache(StreamCacheBackend):
     enabled = True
     backend_name = "r2"
 
-    def __init__(self, server: Any) -> None:
+    def __init__(self, server: Any, *, read_only: bool = False, credentials=None) -> None:
         if boto3 is None or Config is None:
             raise RuntimeError("boto3 dependency unavailable")
         bucket = _clean(getattr(server, "AURALIS_STREAM_CACHE_BUCKET", ""))
         account_id = _clean(getattr(server, "AURALIS_R2_ACCOUNT_ID", ""))
         access_key = _clean(getattr(server, "AURALIS_R2_ACCESS_KEY_ID", ""))
         secret_key = _clean(getattr(server, "AURALIS_R2_SECRET_ACCESS_KEY", ""))
+        if credentials:
+            access_key, secret_key = credentials
         endpoint = _clean(getattr(server, "AURALIS_R2_ENDPOINT_URL", ""))
         if not endpoint and account_id:
             endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
@@ -147,6 +153,8 @@ class R2StreamCache(StreamCacheBackend):
             raise RuntimeError("R2 stream cache is missing bucket, endpoint/account, or credentials")
 
         self.bucket = bucket
+        self.read_only = read_only
+        self.verified_audio_enabled = os.environ.get('NEATIE_VERIFIED_R2_CACHE') == '1'
         self.prefix = _clean(getattr(server, "AURALIS_STREAM_CACHE_PREFIX", "streams")) or "streams"
         self._head_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
         self._head_cache_lock = Lock()
@@ -173,6 +181,9 @@ class R2StreamCache(StreamCacheBackend):
         safe_id = _safe_video_id(video_id)
         return f"{self.prefix.rstrip('/')}/{safe_id}.bin"
 
+    def _verified_key(self, video_id: str) -> str:
+        return f'{VERIFIED_AUDIO_R2_PREFIX}{_safe_video_id(video_id)}.bin.aac-v1'
+
     def _indexed_key(self, video_id: str, version: str = 'v1') -> str:
         if version not in {'v1', 'v2'}:
             raise ValueError('Unsupported audio index')
@@ -188,9 +199,12 @@ class R2StreamCache(StreamCacheBackend):
             cached = self._head_cache.get(_safe_video_id(video_id))
             if cached and cached[0] > time.monotonic() and cached[1] and cached[1].get('key') == key:
                 return dict(cached[1])
-        return self._cached_head(
-            _safe_video_id(video_id) + ':' + variant,
-            lambda: self._fetch_key_head(video_id, key))
+        def fetch():
+            head = self._fetch_key_head(video_id, key)
+            if head is None and variant == 'aac-v1' and self.verified_audio_enabled:
+                head = self._fetch_key_head(video_id, self._verified_key(video_id))
+            return head
+        return self._cached_head(_safe_video_id(video_id) + ':' + variant, fetch)
 
     def head(self, video_id: str) -> Optional[Dict[str, Any]]:
         return self._cached_head(_safe_video_id(video_id), lambda: self._fetch_head(video_id))
@@ -337,6 +351,13 @@ class R2StreamCache(StreamCacheBackend):
                 "etag": str(response.get("ETag") or "").strip('"'),
                 "metadata": dict(response.get("Metadata") or {}),
             }
+            if key.startswith(VERIFIED_AUDIO_R2_PREFIX):
+                expiry = re.search(r'expiry-date="([^"]+)"', response.get('Expiration') or '')
+                if expiry:
+                    try:
+                        metadata['object_expires_at'] = parsedate_to_datetime(expiry[1]).timestamp()
+                    except (TypeError, ValueError, OverflowError):
+                        pass
         except ClientError as exc:
             status = int((exc.response or {}).get("ResponseMetadata", {}).get("HTTPStatusCode") or 0)
             if observation is not None:
@@ -376,7 +397,6 @@ class R2StreamCache(StreamCacheBackend):
         body = response["Body"]
         try:
             if expected:
-                import re
                 match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.get('ContentRange', ''))
                 total = int(expected.get('content_length') or 0)
                 last = min(end if end is not None else total-1, total-1)
@@ -410,6 +430,8 @@ class R2StreamCache(StreamCacheBackend):
         content_type: str,
         metadata: Optional[Dict[str, str]] = None,
     ) -> bool:
+        if self.read_only:
+            return False
         try:
             if (metadata or {}).get('cache_variant') == 'opus-v1' and not (
                     metadata.get('validated') == 'capture-v1' and metadata.get('seek_index') == 'v2'
@@ -459,6 +481,30 @@ class R2StreamCache(StreamCacheBackend):
         except (BotoCoreError, ClientError, OSError):
             return False
 
+    def publish_verified_audio(self, video_id, body, size, duration):
+        """Single publisher for the disposable prefix. Existing objects are immutable."""
+        if (self.read_only or not self.verified_audio_enabled
+                or not 0 < size <= 32 * 1024**2 or not 0 < duration <= 86400):
+            return False
+        key = self._verified_key(video_id)
+        objects = self._client.list_objects_v2(
+            Bucket=self.bucket, Prefix=VERIFIED_AUDIO_R2_PREFIX, MaxKeys=256)
+        current = objects.get('Contents') or []
+        if any(obj['Key'] == key for obj in current):
+            return True
+        if (objects.get('IsTruncated') or len(current) >= 256
+                or sum(int(obj['Size']) for obj in current) + size > 512 * 1024**2):
+            return False
+        try:
+            self._client.put_object(Bucket=self.bucket, Key=key, Body=body,
+                ContentLength=size, ContentType='audio/mp4', IfNoneMatch='*',
+                Metadata={'cache_variant': 'aac-v1', 'audio_codec': 'aac',
+                    'seek_index': 'v2', 'validated': 'capture-v1', 'duration': str(duration)})
+        except ClientError as exc:
+            if int((exc.response or {}).get('ResponseMetadata', {}).get('HTTPStatusCode') or 0) != 412:
+                raise
+        return True
+
     def direct_delivery(self, video_id: str, metadata: Dict[str, Any]) -> dict:
         """Sign only validated derivatives whose sole publisher is create-only.
 
@@ -469,13 +515,23 @@ class R2StreamCache(StreamCacheBackend):
             return {}
         variant = cached_variant(metadata)
         version = cached_resource_version(metadata)
+        key = metadata.get('key')
+        verified_key = (self.verified_audio_enabled and variant == 'aac-v1'
+                        and key == self._verified_key(video_id))
         if (variant not in {'aac-v1', 'opus-v1'} or not version
-                or metadata.get('key') != self._key(video_id) + '.' + variant
+                or (key != self._key(video_id) + '.' + variant and not verified_key)
                 or not current_audio_index(metadata)):
             return {}
         # At least the complete recording plus a resume/seek margin. A new
         # selection renews near-expiry URLs; the canonical relay remains valid.
         ttl = min(86400, max(3600, math.ceil(cached_audio_duration(metadata)) + 600))
+        if verified_key:
+            # This prefix expires objects. Once a key can be recreated, an old
+            # signed GET must no longer be valid for its replacement.
+            remaining = int(metadata.get('object_expires_at', 0) - time.time()) - 60
+            if remaining < min(ttl, math.ceil(cached_audio_duration(metadata)) + 600):
+                return {}  # The conditional relay still verifies the ETag.
+            ttl = min(ttl, remaining)
         try:
             url = self._client.generate_presigned_url('get_object', Params={
                 'Bucket': self.bucket, 'Key': metadata['key'],
@@ -502,14 +558,14 @@ def get_stream_cache(server: Any) -> StreamCacheBackend:
         return cached
 
     backend = _clean(getattr(server, "AURALIS_STREAM_CACHE_BACKEND", "none")).lower()
-    if backend != "r2":
+    if backend not in {"r2", "r2-read-only"}:
         cache: StreamCacheBackend = NullStreamCache()
     else:
         try:
-            cache = R2StreamCache(server)
+            cache = R2StreamCache(server, read_only=backend == "r2-read-only")
             print(
                 "[EBB:stream-cache] backend=r2 status=enabled "
-                f"bucket={cache.bucket} prefix={cache.prefix}"
+                f"bucket={cache.bucket} prefix={cache.prefix} read_only={cache.read_only}"
             )
         except Exception as exc:
             print(f"[EBB:stream-cache] backend=r2 status=disabled reason={exc}")
@@ -779,7 +835,7 @@ def iter_and_store_full_stream(
     independent: bool = False,
 ) -> Iterable[bytes]:
     cache = get_stream_cache(server)
-    if not cache.enabled:
+    if not cache.enabled or getattr(cache, 'read_only', False) is True:
         yield from chunks
         return
 

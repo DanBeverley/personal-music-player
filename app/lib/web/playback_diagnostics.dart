@@ -674,6 +674,14 @@ class PlaybackDiagnostics {
       'acquisitionAttemptsDropped',
       'cookieSessionState',
       'providerSessionInvalid',
+      'mediaClientLabel',
+      'providerLeaseSeconds',
+      'mediaPreflightRange',
+      'upstreamDeniedStatus',
+      'upstreamDeniedOffset',
+      'verificationReacquired',
+      'verifiedDurationSeconds',
+      'audioVerificationMs',
       'requestId',
       'at',
       'edgeRequestId',
@@ -824,6 +832,33 @@ class PlaybackDiagnostics {
                             : detail[key],
                   }
               ],
+          if (row['providerMedia'] is List)
+            'providerMedia': [
+              for (final media
+                  in (row['providerMedia'] as List).whereType<Map>().take(8))
+                {
+                  for (final key in const [
+                    'phase',
+                    'status',
+                    'leaseFingerprint',
+                    'apiBytesSent',
+                    'prefixBytesRead',
+                    'resolutionId',
+                    'attempt',
+                    'providerRange',
+                    'providerOffset',
+                    'directClient',
+                    'mediaClientLabel',
+                    'formatId',
+                    'audioCodec',
+                    'providerLeaseSeconds',
+                    'providerReasonCode',
+                  ])
+                    if (media[key] is String ||
+                        media[key] is num && (media[key] as num).isFinite)
+                      key: media[key] is String ? safeText(media[key]) : media[key],
+                },
+            ],
           if (row['resolutions'] is List)
             'resolutions': [
               for (final resolution
@@ -1572,6 +1607,8 @@ class PlaybackDiagnostics {
                         if (detail[key] != null) key: detail[key],
                     }
                 ],
+              if (raw['providerMedia'] is List)
+                'providerMedia': raw['providerMedia'],
             }
         ];
         detailed['deliveryReduced'] = true;

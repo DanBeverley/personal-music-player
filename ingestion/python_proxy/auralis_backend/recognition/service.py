@@ -5,9 +5,10 @@ import time
 import uuid
 from email.parser import BytesParser
 from email.policy import default
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Tuple
 
 from fastapi import HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 from ..domain.catalog import (
     normalize_album_title,
@@ -66,7 +67,9 @@ class RecognitionService:
         self._server = server
         self._provider = ACRCloudRecognitionProvider()
 
-    async def recognize_audio(self, request: Request) -> Dict[str, Any]:
+    async def recognize_audio(
+        self, request: Request, *, resolve_scope: Callable[[Request, str], str]
+    ) -> Dict[str, Any]:
         request_id = str(uuid.uuid4())
         started_at = time.perf_counter()
         try:
@@ -80,7 +83,7 @@ class RecognitionService:
         client_filename = _clean_text(fields.get("filename")) or file_part.get("filename") or "upload.bin"
         mime_type = _clean_text(file_part.get("content_type")) or _clean_text(fields.get("mime_type"))
         media_kind = _clean_text(fields.get("media_kind")) or guess_media_kind(client_filename, mime_type)
-        user_scope_id = _clean_text(fields.get("user_scope_id")) or "guest"
+        user_scope_id = await run_in_threadpool(resolve_scope, request, _clean_text(fields.get("user_scope_id")))
         session_id = _clean_text(fields.get("session_id"))
         if media_kind not in {"audio", "video"}:
             raise HTTPException(status_code=415, detail="Only audio and video uploads are supported")

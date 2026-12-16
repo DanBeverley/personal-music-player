@@ -21,6 +21,41 @@ void main() {
   ];
   Future<void> flush() => Future<void>.delayed(Duration.zero);
 
+  test('same recording uses the device file without changing queue identity', () async {
+    final audio = Device(false);
+    final player = WebPlayer(FakeApi(), audio, MemoryStore(), demandDriven: true);
+    addTearDown(player.dispose);
+    final file = Uri.parse('blob:https://example.org/device');
+    player.offlineSource = (id) => id == 'offline:recording:first'
+        ? (uri: file, mimeType: 'audio/mp4') : null;
+    await player.startQueue(tracks, 0, 'Queue', allowRelated: false);
+    expect(audio.uri, file);
+    expect(audio.loadedTrackId, first['id']);
+    expect(player.current?['id'], first['id']);
+  });
+
+  test('device file is staged and adopted for the exact next recording', () async {
+    final audio = Device(false);
+    final player = WebPlayer(FakeApi(), audio, MemoryStore(), demandDriven: true);
+    addTearDown(player.dispose);
+    final file = Uri.parse('blob:https://example.org/next');
+    player.offlineSource = (id) => id == 'offline:recording:second'
+        ? (uri: file, mimeType: 'audio/mp4') : null;
+    await player.startQueue(tracks, 0, 'Queue', allowRelated: false);
+    expect(audio.uri, isNot(file));
+    audio.position = 88;
+    audio.changes.add('timeupdate');
+    await flush();
+    expect(audio.stagedUri, file);
+    audio.staged!.complete();
+    await flush();
+    audio.reportedPhase = PlaybackPhase.ended;
+    audio.changes.add('ended');
+    await flush();
+    expect(audio.loadedTrackId, second['id']);
+    expect(audio.commits, 1);
+  });
+
   for (final demand in [false, true]) {
     test('balanced search and queue request counts demand=$demand', () async {
       final api = FakeApi()

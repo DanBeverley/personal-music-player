@@ -1,4 +1,5 @@
 """Bounded single-writer cache for repeat plays of already verified AAC."""
+from .acquisition_metrics import observe
 import hashlib
 import os
 import shutil
@@ -17,6 +18,10 @@ class ReplayStore:
     def __init__(self, directory, max_item):
         self.root = Path(directory)
         self.max_item = max_item
+        try:
+            self.budget = min(1024, max(1, int(os.getenv('NEATIE_REPLAY_MIB', '256')))) << 20
+        except ValueError:
+            pass
 
     def _path(self, key):
         return self.root / (hashlib.sha256(key.encode()).hexdigest() + '.aac1')
@@ -27,14 +32,16 @@ class ReplayStore:
             return False
         now = time.time()
         used = item.size + self.header.size
+        if used > self.budget or shutil.disk_usage(self.root).free < used + (512 << 20):
+            return False
         for path in sorted(self.root.glob('*.aac1'), key=lambda p: p.stat().st_mtime, reverse=True):
+            if path == self._path(key):
+                continue
             stat = path.stat()
             if stat.st_mtime + self.ttl <= now or used + stat.st_size > self.budget:
                 path.unlink(missing_ok=True)
             else:
                 used += stat.st_size
-        if shutil.disk_usage(self.root).free < 512 * 1024 * 1024:
-            return False
         with item.path.open('rb') as audio:
             data = audio.read(self.max_item + 1)
         if len(data) != item.size:
@@ -71,4 +78,10 @@ class ReplayStore:
                 audio.close()
                 Path(audio.name).unlink(missing_ok=True)
                 raise
+        # Only recency changes. The immutable creation time still enforces TTL.
+        try:
+            os.utime(self._path(key), None)
+        except OSError:
+            pass
+        observe('disk_restore')
         return Path(audio.name), len(data), duration

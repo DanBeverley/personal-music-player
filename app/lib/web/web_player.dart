@@ -1100,7 +1100,7 @@ class WebPlayer extends ChangeNotifier {
     if (_nextBufferedId != null && id != _nextBufferedId) _clearNextBuffer();
     if (id == null) return;
     final horizon = '$_preparationScope:${extractTrackId(current)}:$id';
-    if (_primedHorizon != horizon) {
+    if (_deviceCopy(id) == null && _primedHorizon != horizon) {
       _primedHorizon = horizon;
       api.preloadCachedMedia([next], priority: true);
     }
@@ -1404,8 +1404,20 @@ class WebPlayer extends ChangeNotifier {
     if (!_nextBufferReady || _nextBuffer == null || staged == null ||
         target >= queue.length || _nextBufferedId != extractTrackId(queue[target]) ||
         staged.until?.isAfter(api.clock()) == false) return false;
+    final local = _deviceCopy(_nextBufferedId!);
+    if (local != null || staged.uri.scheme == 'blob') {
+      return local?.uri == staged.uri;
+    }
     final window = staged.window;
     return window == null || _windowFits(window, target);
+  }
+
+  // WebDownloads creates offline:<recording> only for a file explicitly
+  // attached to that recording. Never match by title or artist.
+  ({Uri uri, String mimeType})? _deviceCopy(String id) {
+    final key = id.startsWith('offline:') ? id : 'offline:$id';
+    final local = offlineSource?.call(key);
+    return local?.uri.scheme == 'blob' ? local : null;
   }
 
   void _primeNextBuffer() {
@@ -1426,9 +1438,10 @@ class WebPlayer extends ChangeNotifier {
     // the sole ready audio element while it still matches the successor.
     if (audio.isAndroid && _hasReadySuccessor(target)) return;
     final track = queue[target], id = extractTrackId(queue[target])!;
-    final window = _windowFor(target);
-    final media = api.preparedMedia(id);
-    final cold = window == null &&
+    final local = _deviceCopy(id);
+    final window = local == null ? _windowFor(target) : null;
+    final media = local == null ? api.preparedMedia(id) : null;
+    final cold = local == null && window == null &&
         (media == null || !media.uri.queryParameters.containsKey('cache_version'));
     if (!playing || audio.paused || !audio.sourceAssigned) return;
     // A cache miss on mobile still gets one muted successor in the last 15s.
@@ -1444,15 +1457,16 @@ class WebPlayer extends ChangeNotifier {
         (_nextBufferRetryAt?.isAfter(api.clock()) ?? false) || _nearTrackEnd(5))) {
       return;
     }
-    final source = cold ? api.streamUri(track) : window?.uri ?? media!.uri;
+    final source = cold ? api.streamUri(track) : local?.uri ?? window?.uri ?? media!.uri;
     final canonical = cold ? source.replace(queryParameters: {
       ...source.queryParameters,
       'background': '1',
       'stage_next': '1',
       'playback_session': 'next-${DateTime.now().microsecondsSinceEpoch}-$_operation',
     }) : source;
-    final mimeType = cold ? null : window == null ? media!.mimeType : 'audio/mp4';
-    final selectedUri = window?.uri ?? api.playbackUri(canonical);
+    final mimeType = local?.mimeType ??
+        (cold ? null : window == null ? media!.mimeType : 'audio/mp4');
+    final selectedUri = local?.uri ?? window?.uri ?? api.playbackUri(canonical);
     final previous = _nextBufferedSource;
     final sameCandidate = _nextBufferedId == id &&
         previous?.canonical == canonical &&
@@ -1566,6 +1580,11 @@ class WebPlayer extends ChangeNotifier {
   }) _selectSource(Map<String, dynamic> track, int operation,
       {bool explicitRetry = false, bool renewSource = false}) {
     final id = extractTrackId(track)!;
+    final local = _deviceCopy(id);
+    if (local != null) {
+      return (uri: local.uri, cachedUri: local.uri, mimeType: local.mimeType,
+          until: null, prepared: true, duration: null);
+    }
     var previous = api.preparedMedia(id);
     if (trackDurationDisagrees(trackDurationSeconds(track), previous?.duration ?? 0)) {
       _ready.remove(id);
@@ -1788,7 +1807,14 @@ class WebPlayer extends ChangeNotifier {
     if (endedWithoutBuffer) {
       audio.record('next-buffer-bypassed', {'requestedTrack': extractTrackId(queue[target])});
     }
-    final window = automaticAdvance && !resume ? _windowFor(target) : null;
+    final local = _deviceCopy(extractTrackId(queue[target])!);
+    if (queue[target]['offline_local'] == true && local == null) {
+      selectionError = 'This file is unavailable on this device. Open Downloads to refresh.';
+      _notify();
+      return;
+    }
+    final window = automaticAdvance && !resume && local == null
+        ? _windowFor(target) : null;
     if (!resume && allowStaging && !endedWithoutBuffer && (_shouldStage(queue[target]) ||
         _nextBufferedId == extractTrackId(queue[target]) && _nextBuffer != null)) {
       final selected = queue[target];
@@ -2734,6 +2760,7 @@ class WebPlayer extends ChangeNotifier {
     }
     final providerDenied = const {
       'provider_verification',
+      'provider_restricted',
       'source_blocked',
       'video_unavailable',
       'format_unavailable'
@@ -2770,7 +2797,9 @@ class WebPlayer extends ChangeNotifier {
       _startupPriority = null;
       error = switch (audio.sourceFailureCode) {
         'provider_verification' =>
-          'YouTube requested verification. Try Play again in 30 seconds or play a cached song.',
+          'YouTube requested verification for this play. You can still play saved audio.',
+        'provider_restricted' =>
+          'YouTube restricted access to this recording.',
         'source_blocked' =>
           'The music provider is blocking this track. Try again later.',
         'video_unavailable' => 'This recording is unavailable.',

@@ -33,7 +33,7 @@ import 'playback_diagnostics.dart';
 import 'ui_performance.dart';
 import 'artwork_image.dart';
 
-const webBuild = '2026-12-16-demand-hls';
+const webBuild = '2026-12-16-on-demand-rc';
 
 PreparationPolicy _browserPreparationPolicy() {
   final connection = web.window.navigator.getProperty<JSObject?>('connection'.toJS);
@@ -208,7 +208,7 @@ class _PlayerPageState extends State<_PlayerPage> {
     _guestPlaybackEvents = audio.events.listen(_guestPlaybackEvent);
     _downloads = WebDownloads(scope);
     player.offlineSource = _downloads.source;
-    if (player.current?['offline_local'] == true) unawaited(_downloads.refresh());
+    unawaited(_downloads.refresh());
     audio.diagnosticContext = () => {'build': webBuild, ...player.diagnostics};
     audio.onReconcile = (reason) {
       player.reconcile();
@@ -348,7 +348,7 @@ class _PlayerPageState extends State<_PlayerPage> {
       api.userScopeId = next;
       player.changeAccount(BrowserSessionStore(storageNamespace, scope: next));
       _downloads.changeScope(next);
-      if (player.current?['offline_local'] == true) unawaited(_downloads.refresh());
+      unawaited(_downloads.refresh());
       audio.setDiagnosticScope(storageNamespace, next);
       _historyTracker.reset();
       _listeningHistory = _loadListeningHistory();

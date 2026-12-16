@@ -8,6 +8,7 @@ import sqlite3
 import time
 
 from ..playback_policy import demand_driven
+from .acquisition_metrics import observe
 
 
 _successor = ContextVar("immediate_successor", default=False)
@@ -70,39 +71,22 @@ def shared_admission(*, discovery=False, challenge=False, recovered=False):
         return False
 
 
-# A challenge is provider-wide. A missing/private song or a media 403 is not.
-QUIET_SECONDS = 6 * 3600 + 1800
-PROBE_SECONDS = 300
-
-
-def _reserve(path, foreground):
-    with closing(sqlite3.connect(path, timeout=.5)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE IF NOT EXISTS events(kind TEXT, at REAL)")
-        now = time.time()
-        challenge, probe = db.execute("""
-            SELECT max(at) FILTER (WHERE kind='challenge'),
-                   max(at) FILTER (WHERE kind='probe') FROM events
-        """).fetchone()
-        if challenge is None:
+def _challenge_at(path):
+    # Read a snapshot without a write lease. An unrelated play must never wait
+    # for another recording to finish or for a provider-wide timer.
+    with closing(sqlite3.connect(path, timeout=.05)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
             return None
-        if (not foreground or now < challenge + QUIET_SECONDS
-                or (probe is not None and now < probe + PROBE_SECONDS)):
-            raise RuntimeError('audio_resolver_busy')
-        # A crash or an inconclusive result backs off for five minutes.
-        db.execute("DELETE FROM events WHERE kind='probe'")
-        db.execute("INSERT INTO events VALUES ('probe', ?)", (now,))
-        return now
+        return db.execute("SELECT max(at) FROM events WHERE kind='challenge'").fetchone()[0]
 
 
 def _accept(path, token):
-    with closing(sqlite3.connect(path, timeout=.5)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        now = time.time()
-        if now >= token + PROBE_SECONDS:
-            return
-        if db.execute("DELETE FROM events WHERE kind='probe' AND at=?", (token,)).rowcount:
-            db.execute("UPDATE events SET kind='cooldown', at=? WHERE kind='challenge'", (now,))
+    # A slow success cannot undo a more recent rejection on another request.
+    with closing(sqlite3.connect(path, timeout=.1)) as db, db:
+        return db.execute(
+            "UPDATE events SET kind='cooldown', at=? WHERE kind='challenge' AND at=?",
+            (time.time(), token),
+        ).rowcount > 0
 
 
 @contextmanager
@@ -112,21 +96,29 @@ def acquisition(*, foreground):
     if not path or not demand_driven():
         yield
         return
+    token = None
     try:
-        token = _reserve(path, foreground)
+        token = _challenge_at(path)
+        if token is not None and not foreground:
+            observe('deferred')
+            raise RuntimeError('audio_resolver_busy')
     except sqlite3.Error as exc:
         logging.getLogger(__name__).warning('Admission unavailable (%s)', type(exc).__name__)
-        raise RuntimeError('audio_resolver_busy') from None
+        if not foreground:
+            raise RuntimeError('audio_resolver_busy') from None
+    observe('foreground' if foreground else 'other')
     try:
         yield
     except Exception as exc:
         status = getattr(getattr(exc, 'response', None), 'status_code', None)
         if status == 429 or 'not a bot' in str(exc).casefold():
             shared_admission(challenge=True)
+            observe('rate_limit' if status == 429 else 'verification')
         raise
     else:
         if token is not None:
             try:
-                _accept(path, token)
+                if _accept(path, token):
+                    observe('recovered')
             except sqlite3.Error as exc:
                 logging.getLogger(__name__).warning('Recovery deferred (%s)', type(exc).__name__)

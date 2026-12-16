@@ -23,6 +23,7 @@ from yt_dlp.cookies import YoutubeDLCookieJar
 
 from .stream_cache import (opus_playback_enabled)
 from ..playback_policy import demand_driven
+from .acquisition_metrics import observe
 from .acquisition_budget import acquisition, allow_background_lookup, shared_admission
 from .music_health import for_server, generation_for
 
@@ -307,9 +308,7 @@ def _admit_discovery_start(server):
 def _bot_challenge(payload):
     facts = payload.get('diagnostics') or {}
     return (payload.get('code') == 'source_blocked'
-            and facts.get('provider_reason') == 'bot_verification'
-            and not facts.get('http_status')
-            and facts.get('extractor_flags') == ['sign_in_required'])
+            and facts.get('provider_reason') == 'bot_verification')
 
 
 @contextmanager
@@ -362,9 +361,11 @@ def _get_stream_failure(server: Any, video_id: str, *, retry: bool = False):
         cached = server.stream_failure_cache.get(video_id)
         if cached and cached.get('code') not in {'video_unavailable', 'format_unavailable'}:
             cooldown = min(cooldown, 60)
-        # A challenge is transient. Allow a normal Play after the same delay
-        # as an explicit retry. Repeated taps must not extend this window.
+        # Demand-driven listener requests own their attempt. Other callers
+        # retain legacy per-recording backoff.
         if cached and _bot_challenge(cached) and not _background_acquisition.get():
+            if demand_driven() and (playback_trace_context.get() or {}).get('trackKey'):
+                return None
             cooldown = min(cooldown, _BOT_RETRY_SECONDS)
         if cached and (now - float(cached.get("created_at") or 0.0)) < cooldown:
             if (cached.get('background') and not _background_acquisition.get()
@@ -1415,6 +1416,8 @@ def _get_primary_stream_info(server: Any, video_id: str, *, allow_takeover=True)
                     raise
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 media_denial = facts['stage'] == 'media_preflight' and status in {401, 403}
+                if media_denial and status == 403:
+                    observe('media_403')
                 flags = getattr(exc, '_auralis_extractor_flags', ())
                 invalid_auth = 'cookies_invalid' in flags
                 if invalid_auth and request_trace is not None:

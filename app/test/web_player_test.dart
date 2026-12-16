@@ -3203,7 +3203,7 @@ void main() {
     api.forgetPreparedMedia(first['id'] as String);
     expect(api.preparedMedia(first['id'] as String), isNull);
   });
-  test('verification asks for a delayed manual retry without replaying', () async {
+  test('verification does not promise a recovery time or replay automatically', () async {
     final audio = FakeAudio()
       ..startFailure =
           const PlaybackStartException(PlaybackStartFailure.failed, 'network');
@@ -3212,7 +3212,8 @@ void main() {
     await player.start(first);
     audio.sourceFailureCode = 'provider_verification';
     audio.changes.add('source-failure');
-    expect(player.error, contains('30 seconds'));
+    expect(player.error, contains('verification'));
+    expect(player.error, isNot(contains('seconds')));
     expect(player.phase, PlaybackPhase.failed);
     expect(player.diagnostics['playRequested'], isFalse);
   });

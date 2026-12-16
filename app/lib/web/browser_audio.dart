@@ -574,7 +574,8 @@ class BrowserAudio extends PlaybackPort {
             requests.isNotEmpty &&
             requests.last is Map) {
           final last = requests.last as Map;
-          final code = last['failureCode'] == 'source_blocked' &&
+          final code = const {'source_blocked', 'provider_restricted'}
+                  .contains(last['failureCode']) &&
                   last['verificationRequired'] == true
               ? 'provider_verification'
               : last['failureCode'];
@@ -583,6 +584,7 @@ class BrowserAudio extends PlaybackPort {
           if (rejected &&
               const {
                 'source_blocked',
+                'provider_restricted',
                 'provider_verification',
                 'video_unavailable',
                 'format_unavailable',

@@ -14,12 +14,14 @@ from fastapi.responses import RedirectResponse, Response
 
 from . import stream_sources as sources
 from . import hls_capture
+from .acquisition_metrics import observe, SegmentWindow
 from ..playback_policy import demand_driven
 from .acquisition_budget import acquisition, allow_background_lookup, shared_admission
 
 PART = re.compile(r'hls-([a-f0-9]{32})-(index\.m3u8|[0-9]{1,5}\.(?:ts|aac))')
 _HEADERS = {'Cache-Control': 'private, no-store', 'X-Auralis-Stream-Cache': 'hls'}
 _sessions = OrderedDict()
+_window = SegmentWindow()
 _lock = threading.Lock()
 # Serialize duplicate opens without holding the session registry during I/O.
 _slots = [threading.Lock() for _ in range(64)]
@@ -133,16 +135,25 @@ class Session:
         with self.lock:
             if index in self.recent:
                 self.recent.move_to_end(index)
+                observe('fragment_hit')
                 return self.recent[index]
             if self.capture:
+                retained = _window.get((self.token, index))
+                if retained is not None:
+                    observe('fragment_hit')
+                    return retained
                 saved = self.capture.read(index)
                 if saved is not None:
+                    observe('fragment_hit')
                     return saved
             for attempt in range(2):
                 try:
+                    observe('fragment_fetch')
                     data = _read(server, self.urls[index], self.headers, 2 << 20)
                     break
                 except Exception as exc:
+                    if getattr(getattr(exc, 'response', None), 'status_code', None) == 403:
+                        observe('media_403')
                     if (opening or attempt or
                             getattr(getattr(exc, 'response', None), 'status_code', None) != 403):
                         raise
@@ -156,6 +167,7 @@ class Session:
                 raise ValueError('segment container changed')
             self.extension = container
             if self.capture:
+                _window.put((self.token, index), data)
                 self.capture.add(index, data, container)
             self.recent[index] = data
             while len(self.recent) > 4:
@@ -199,9 +211,15 @@ def start(server, video_id, session, background, expected, mismatch, *, inline=F
             flags = getattr(exc, '_auralis_extractor_flags', ())
             status = getattr(getattr(exc, 'response', None), 'status_code', None)
             failure = sources.classify_stream_failure(exc)
-            if 'sign_in_required' in flags or status == 429 or 'sign in to confirm' in str(exc).lower():
+            reason = str(exc).casefold()
+            verification = 'not a bot' in reason
+            if (verification or 'sign_in_required' in flags or status == 429
+                    or 'sign in to confirm' in reason):
                 if not demand_driven() and 'confirm your age' not in str(exc).lower():
                     shared_admission(challenge=True)
+                trace = sources.playback_trace_context.get()
+                if trace is not None and verification:
+                    trace['verificationRequired'] = True
                 raise HTTPException(403, detail={'code': 'provider_restricted'}) from None
             if failure['code'] in ('video_unavailable', 'preparation_busy'):
                 raise HTTPException(failure['status_code'], detail={'code': failure['code']}) from None

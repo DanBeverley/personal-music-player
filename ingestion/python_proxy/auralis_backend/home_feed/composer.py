@@ -697,6 +697,9 @@ def compose_snapshot_artifact(
         name: list(values or []) for name, values in candidate.pools.items()
         if name != 'popular_radio_cards' and not name.startswith('radio_')
     }
+    from .catalog_identity import recover_pools
+    if recover_pools(server, pools, generated_at) and not (rotation_library or {}).get("cards"):
+        rotation_library = None
     parent = prior_artifacts[-1] if prior_artifacts else None
     hypothesis_diagnostics = {} if hypotheses_enabled() else None
     row_started = time.perf_counter()

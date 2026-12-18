@@ -180,6 +180,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     'because_you_played': 6,
     'tiktok_trending': 7,
     'made_for_you': 8,
+    'quiet_picks': 9,
     'adaptive_discovery_1': 9,
     'adaptive_discovery_2': 10,
     'adaptive_discovery_3': 11,
@@ -669,6 +670,15 @@ class _CatalogScreenState extends State<CatalogScreen> {
     // A public starter is useful on first launch. It must not displace an
     // already available personal edition while a fresh one is prepared.
     if (_homeSavedAt != null && feed['feed_action'] == 'served_public') return;
+    // Do not cache a partial starter over a complete, current edition.
+    if (_homeSavedAt != null &&
+        widget.api.clock().difference(_homeSavedAt!) < const Duration(hours: 24) &&
+        (feed['feed_action'] == 'preparing_initial' ||
+            feed['feed_action'] == 'served_stale_active_fallback') && !_publicStarter &&
+        _visibleHomeRows(data).any((r) => r['kind'] == 'because_you_played' &&
+            maps(r['items']).length >= 21) &&
+        !_visibleHomeRows(feed).any((r) => r['kind'] == 'because_you_played' &&
+            maps(r['items']).length >= 21)) return;
     final editionChanged = _homeVersion(data) != _homeVersion(feed);
     data = feed;
     if (editionChanged) {
@@ -2933,13 +2943,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
   }
 
   Widget _moreLike(Map<String, dynamic> row, List<Map<String, dynamic>> tracks) {
-    final meta = row['meta'];
-    final ready = meta is Map && meta['listening_mix_ready'] == true &&
-        row['has_more'] != true && tracks.length > 20;
-    if (!ready) {
-      return _trackStrip('Related to your listening', tracks,
-          row: {...row, 'has_more': false});
-    }
+    // A short edition is still a listening shelf. Keep its ranked order and
+    // let the existing tab loader fetch more, without claiming stream readiness.
+    tracks = tracks.where((t) => t['playable'] != false && t['isHidden'] != true).toList();
+    if (tracks.isEmpty) return const SizedBox.shrink();
 
     return ListeningMixShelf(
       desktop: widget.home && NeatieDesign.desktopHome(context),
@@ -3318,7 +3325,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     final preparingFirst = widget.home && !_hasHomeRows(data) &&
         error == null && (busy || _homePreparing(data));
     final homeRows = widget.home
-        ? groupRotationRows(rows, publicCards: _publicCollections)
+        ? groupRotationRows(rows, publicCards: _publicCollections, familiar: [..._homeLikes, ..._quickPlay])
         : const <Map<String, dynamic>>[];
     final featured = rows.any((r) => r['kind'] == 'featured_new_albums');
     final likedShelf = _likesShelf();

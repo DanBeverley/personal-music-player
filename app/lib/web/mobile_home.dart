@@ -818,7 +818,9 @@ class _MobileHomeState extends State<_MobileHome> {
           if (MusicApi.tracks(row['items']) case final tracks
               when tracks.isNotEmpty)
             _mobileSection(
-                kind == 'trending' ? _trendTitle(tracks) : 'Viral on TikTok',
+                kind == 'trending'
+                    ? (row['id'] == 'global-daily' ? 'Trending Now · Global' : _trendTitle(tracks))
+                    : 'Viral on TikTok',
                 gap: 4,
                 open: () => home.openShelf(row),
                 _mobilePages(context,
@@ -830,12 +832,16 @@ class _MobileHomeState extends State<_MobileHome> {
                         () => home.onPlay(row, tracks, i),
                         () => home.onMenu(tracks[i]),
                         rank: i + 1))),
+      if (MusicApi.tracks(rows['tiktok_trending']?['items']).isEmpty)
+        home._viralPreview(context),
       if (rows['recommended_artists'] case final row?)
         _catalog(row, artists: true),
       for (final row in home.rows)
         if ('${row['kind']}'.startsWith('adaptive_discovery_') &&
             home.maps(row['items']).isNotEmpty)
           home.renderRow(row),
+      if (rows['public_charts'] case final charts?)
+        _collections('Charts', home.maps(charts['items']), 'mix'),
       if (home.community.isNotEmpty)
         _collections('Community playlists', home.community, 'community')
       else if (home.communityFallback != null)

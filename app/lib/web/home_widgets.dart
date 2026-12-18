@@ -698,8 +698,60 @@ class _HomeCollectionCardState extends State<HomeCollectionCard> {
 
 /// Merge the genre mixes into the visible Rotation shelf. Server row IDs and
 /// saved feed data stay available for their normal playback and cache paths.
+// Build local playlists only from this account's already ranked tracks.
+// Public charts are separate and never backfill a personal collection.
+List<_Item> _personalMixes(List<_Item> rows, List<_Item> familiar) {
+  final seen = <String>{};
+  List<_Item> unique(Iterable<_Item> source) => [
+    for (final song in source)
+      if (song['playable'] != false && song['isHidden'] != true &&
+          _artist(song).trim().isNotEmpty && extractTrackId(song) != null &&
+          seen.add(extractTrackId(song)!)) song,
+  ];
+  List<_Item> tracks(String kind) => MusicApi.tracks(
+      rows.where((row) => row['kind'] == kind).firstOrNull?['items']);
+  final known = unique([...tracks('jump_back_in'), ...familiar]);
+  final related = unique(tracks('because_you_played'));
+  final quiet = unique(tracks('quiet_picks'));
+  final cards = <_Item>[];
+  void add(String id, String title, Iterable<_Item> pool) {
+    final artists = <String, int>{};
+    final songs = <_Item>[];
+    for (final song in pool) {
+      final key = _artist(song).trim().toLowerCase();
+      if ((artists[key] ?? 0) >= 2) continue;
+      artists[key] = (artists[key] ?? 0) + 1;
+      songs.add(song);
+      if (songs.length == 20) break;
+    }
+    if (songs.length < 8 || artists.length < 5) return;
+    cards.add({
+      'id': 'listening-$id', 'title': title, 'tracks': songs,
+      'track_count': songs.length, 'thumbnail': songs.first['thumbnail'],
+      'subtitle': songs.take(3).map(_artist).toSet().join(', '),
+    });
+  }
+
+  // Interleave familiar recordings with related discoveries, without reusing
+  // those discoveries in the next playlist.
+  final blend = <_Item>[];
+  for (final song in known.take(10)) {
+    final artist = _artist(song).trim().toLowerCase();
+    final linked = related.indexWhere((t) =>
+        t['related_to_track'] == extractTrackId(song) ||
+        '${t['related_to_artist']}'.trim().toLowerCase() == artist);
+    blend.add(song);
+    if (linked >= 0) blend.add(related.removeAt(linked));
+  }
+  add('rotation', 'In rotation', blend);
+  if (cards.isEmpty) related.insertAll(0, blend.where((t) => !known.contains(t)));
+  add('discovery', 'Discovery mix', related);
+  add('quiet', 'Quiet picks', quiet);
+  return cards;
+}
+
 List<Map<String, dynamic>> groupRotationRows(List<Map<String, dynamic>> rows,
-    {List<Map<String, dynamic>> publicCards = const []}) {
+    {List<_Item> publicCards = const [], List<_Item> familiar = const []}) {
   bool isRotationTheme(Map<String, dynamic> row) =>
       '${row['kind']}'.startsWith('adaptive_discovery_') &&
       ((row['items'] is List && (row['items'] as List).length == 1) ||
@@ -708,7 +760,7 @@ List<Map<String, dynamic>> groupRotationRows(List<Map<String, dynamic>> rows,
 
   final themes = rows.where(isRotationTheme).toList();
   final rotation = rows.where((row) => row['kind'] == 'made_for_you').firstOrNull;
-  if (themes.isEmpty && publicCards.isEmpty && rotation == null) return rows;
+
   final cards = <String, Map>{};
   for (final row in [if (rotation != null) rotation, ...themes]) {
     if (row['items'] case final List items) {
@@ -725,6 +777,11 @@ List<Map<String, dynamic>> groupRotationRows(List<Map<String, dynamic>> rows,
       }
     }
   }
+  if (cards.isEmpty) {
+    for (final mix in _personalMixes(rows, familiar)) {
+      cards[mix['id'] as String] = mix;
+    }
+  }
   final anchor = rotation ?? themes.firstOrNull;
   final shelf = <String, dynamic>{
     ...?rotation,
@@ -732,7 +789,7 @@ List<Map<String, dynamic>> groupRotationRows(List<Map<String, dynamic>> rows,
     'kind': 'made_for_you',
     'item_type': 'mix',
     'title': 'Your rotation',
-    'items': [...cards.values, ...publicCards],
+    'items': cards.values.toList(),
     'has_more': false,
   };
   return [
@@ -741,7 +798,14 @@ List<Map<String, dynamic>> groupRotationRows(List<Map<String, dynamic>> rows,
         shelf
       else if (!isRotationTheme(row))
         row,
-    if (anchor == null) shelf,
+    if (anchor == null && cards.isNotEmpty) shelf,
+    if (publicCards.isNotEmpty)
+      {'kind': 'public_charts', 'id': 'public_charts', 'items': publicCards},
+    if (!rows.any((r) => r['kind'] == 'trending' && MusicApi.tracks(r['items']).isNotEmpty))
+      if (publicCards.where((c) => c['id'] == 'home-chart:youtube_daily:GLOBAL' &&
+          c['stale'] != true).firstOrNull case final daily?)
+        {'kind': 'trending', 'id': 'global-daily', 'title': 'Trending Now · Global',
+         'item_type': 'track', 'items': daily['tracks'], 'has_more': false},
   ];
 }
 

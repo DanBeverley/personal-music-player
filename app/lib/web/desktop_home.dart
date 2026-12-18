@@ -1250,10 +1250,11 @@ class DesktopHome extends StatelessWidget {
       parts.add(win > 1190 ? join(library, a: 12, b: 17) : stacked(library));
     final artists = items('recommended_artists');
     final rising = MusicApi.tracks(items('trending'));
+    final viral = MusicApi.tracks(items('tiktok_trending'));
     final charts = join([
       if (rising.isNotEmpty)
         section(
-          _trendTitle(rising),
+          byKind['trending']?['id'] == 'global-daily' ? 'Trending Now · Global' : _trendTitle(rising),
           _Rail(
             name: 'rising',
             count: rising.length,
@@ -1261,14 +1262,21 @@ class DesktopHome extends StatelessWidget {
             rows: 5,
             height: 56 * scale,
             item: (i, w) => Tooltip(
-              message: '${rising[i]['rise']?['reason'] ?? 'Climbing the charts'}',
-              child: _song(api, rising[i], () => onPlay(rising[i], rising, i),
+              message: '${rising[i]['rise']?['reason'] ?? 'Daily music chart'}',
+              child: _song(api, rising[i], () => onPlay(byKind['trending']!, rising, i),
                   end: _heart(rising[i], isLiked(rising[i]), () => onLike(rising[i]))),
             ),
           ),
           tap: () => openShelf(byKind['trending']!),
         ),
-      _viralPreview(context),
+      if (viral.isNotEmpty)
+        section('Viral on TikTok', _Rail(
+          name: 'viral', count: viral.length, columns: 1, rows: 5, height: 56 * scale,
+          item: (i, w) => _song(api, viral[i], () => onPlay(byKind['tiktok_trending']!, viral, i),
+              end: _heart(viral[i], isLiked(viral[i]), () => onLike(viral[i]))),
+        ), tap: () => openShelf(byKind['tiktok_trending']!))
+      else
+        _viralPreview(context),
     ]);
     if (artists.isNotEmpty) {
       final artistSection = section(
@@ -1319,6 +1327,9 @@ class DesktopHome extends StatelessWidget {
     for (final row in rows) {
       if ('${row['kind']}'.startsWith('adaptive_discovery_') &&
           maps(row['items']).isNotEmpty) parts.add(renderRow(row));
+    }
+    if (items('public_charts').isNotEmpty) {
+      parts.add(collections('Charts', items('public_charts'), 'mix'));
     }
     if (community.isNotEmpty) {
       parts.add(collections('Community playlists', community, 'community'));

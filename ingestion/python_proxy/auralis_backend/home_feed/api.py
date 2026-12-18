@@ -509,6 +509,8 @@ class HomeFeedApi:
         artifact = self._visible_artifact(artifact)
         _attach_inventory_portraits(artifact.rows, self._server)
         artifact.rows = qualify_home_artist_rows(artifact.rows)
+        from .catalog_identity import recover_listening_row
+        recover_listening_row(self._server, artifact.rows, time.time())
         if not stale_fallback:
             exposure_started = time.perf_counter()
             self._record_impressions_once(

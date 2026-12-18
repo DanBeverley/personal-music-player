@@ -1392,17 +1392,29 @@ class MusicApi {
       Map<String, dynamic> seed, List<Map<String, dynamic>> queue,
       {required int limit, required String discoverySession,
       required List<String> recentIds}) =>
-      _relatedPage(seed, queue, limit: limit.clamp(1, 24),
+      _relatedPage(seed, queue, limit: limit.clamp(1, 24), previewOnly: true,
           discoverySession: discoverySession, recentIds: recentIds);
+
+  // Match the server's title/artist alias so alternate uploads do not use
+  // slots in a preview only to be discarded by the shelf after ranking.
+  String? _previewAlias(Map<String, dynamic> track) {
+    String normalize(Object? value) =>
+        (value ?? '').toString().trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+    final title = normalize(track['title']);
+    final artist = normalize(track['artist'] ?? track['channel']);
+    return title.isEmpty || artist.isEmpty ? null : 'track:$title|$artist';
+  }
 
   Future<({List<Map<String, dynamic>> tracks, bool hasMore})> _relatedPage(
       Map<String, dynamic> seed, List<Map<String, dynamic>> queue,
       {required int limit, required String discoverySession,
-      required List<String> recentIds}) async {
+      required List<String> recentIds, bool previewOnly = false}) async {
     final familiar = {...recentIds, ...?familiarTrackIds?.call()};
     final result = await post('/related_tracks', {
       ...identity(seed),
+      if (previewOnly) 'preview_only': true,
       'avoid_ids': {
+        if (previewOnly) ...[seed, ...queue].map(_previewAlias).whereType<String>(),
         for (final track in queue) ...[
           if (extractTrackId(track) case final String id) id,
           if (extractPlaybackSourceId(track) case final String source) source,

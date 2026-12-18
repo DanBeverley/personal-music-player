@@ -152,7 +152,7 @@ class PlaybackTransport extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = phoneDock
-        ? 44.0
+        ? (compact ? 34.0 : 44.0)
         : compact
             ? 34.0
             : 56.0;
@@ -184,7 +184,7 @@ class PlaybackTransport extends StatelessWidget {
           onPressed: () =>
               player.canPause ? player.pause() : unawaited(player.play()),
           size: size,
-          accent: dockRepeat != null,
+          accent: dockRepeat != null || (phoneDock && compact),
           iconSize: compact ? 19 : 24,
           playing: player.playing,
           loading: player.busy,

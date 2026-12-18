@@ -1105,13 +1105,12 @@ def _recommendation_invalidate_collaborative_cache():
     )
 
 
-@_with_server_globals
-def _recommendation_store_interaction_event(req: RecommendationInteractionEventRequest):
-    _recommendation_init_store_db()
+def _insert_interaction(connection, repositories, user_scope_id, req):
+    from ..home_feed.contracts import HomeJobType
+
     track_id = _recommendation_trim_text(req.track_id)
     if not track_id:
-        return False
-    user_scope_id = _assistant_safe_scope_id(req.user_scope_id or "guest")
+        raise ValueError("Interaction requires a track")
     event_type = (req.event_type or "play").strip().lower() or "play"
     artist_name = _recommendation_trim_text(
         req.artist_name
@@ -1136,63 +1135,90 @@ def _recommendation_store_interaction_event(req: RecommendationInteractionEventR
         ).encode("utf-8")
     ).hexdigest()
 
-    # The event and its leased follow-up are committed together. A restart
-    # cannot lose feedback after returning stored=true to the client.
-    from ..home_feed.repositories import HomeRepositorySet
-    from ..home_feed.contracts import HomeJobType
-    repositories = HomeRepositorySet.from_server(resolve_server())
     deferred = (os.environ.get("NEATIE_ASYNC_LISTENING_FEEDBACK", "true").lower() == "true"
                 and event_type in {"play", "complete", "replay"}
                 and payload.get("reason") != "history_delete")
+    inserted = connection.execute(
+        """
+        INSERT OR IGNORE INTO recommendation_events(
+            id, user_scope_id, track_id, artist_name, event_type, source, weight, metadata_json, occurred_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            event_id,
+            user_scope_id,
+            track_id,
+            artist_name or None,
+            event_type,
+            _recommendation_trim_text(req.source or "app") or "app",
+            _recommendation_event_weight(event_type),
+            json.dumps(payload, ensure_ascii=False),
+            occurred_at,
+        ],
+    )
+    if deferred and inserted.rowcount == 1:
+        request = req.model_dump(mode="json")
+        request.update(user_scope_id=user_scope_id, occurred_at=occurred_at)
+        repositories.jobs.enqueue(
+            user_scope_id, HomeJobType.RECONCILE_INTERACTION,
+            f"interaction:{event_id}",
+            payload={"request": request, "event_id": event_id,
+                     "reason": "interaction_followup"},
+            priority=100, max_attempts=8, connection=connection,
+        )
+    return event_id, inserted.rowcount == 1, deferred
+
+
+def _recommendation_store_interaction_event(req: RecommendationInteractionEventRequest):
+    if not str(req.track_id or "").strip():
+        return False
+    return _recommendation_store_interaction_batch([req])
+
+
+@_with_server_globals
+def _recommendation_store_interaction_batch(events):
+    """Commit one account's events and durable feedback jobs together."""
+    from ..home_feed.repositories import HomeRepositorySet
+
+    if not events:
+        return False
+    user_scope_id = _assistant_safe_scope_id(events[0].user_scope_id or "guest")
+    if any(_assistant_safe_scope_id(req.user_scope_id or "guest") != user_scope_id
+           for req in events):
+        raise ValueError("Mixed account history")
+    _recommendation_init_store_db()
+    repositories = HomeRepositorySet.from_server(resolve_server())
+    followups = []
+    changed = False
     connection = _recommendation_store_connection()
     try:
         connection.execute("BEGIN IMMEDIATE")
-        inserted = connection.execute(
-            """
-            INSERT OR IGNORE INTO recommendation_events(
-                id, user_scope_id, track_id, artist_name, event_type, source, weight, metadata_json, occurred_at
+        for req in events:
+            event_id, inserted, deferred = _insert_interaction(
+                connection, repositories, user_scope_id, req,
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                event_id,
-                user_scope_id,
-                track_id,
-                artist_name or None,
-                event_type,
-                _recommendation_trim_text(req.source or "app") or "app",
-                _recommendation_event_weight(event_type),
-                json.dumps(payload, ensure_ascii=False),
-                occurred_at,
-            ],
-        )
-        if deferred and inserted.rowcount == 1:
-            request = req.model_dump(mode="json")
-            request.update(user_scope_id=user_scope_id, occurred_at=occurred_at)
-            repositories.jobs.enqueue(
-                user_scope_id, HomeJobType.RECONCILE_INTERACTION,
-                f"interaction:{event_id}",
-                payload={"request": request, "event_id": event_id,
-                         "reason": "interaction_followup"},
-                priority=100, max_attempts=8, connection=connection,
-            )
+            if inserted:
+                changed = True
+                if not deferred:
+                    followups.append((req, event_id))
         connection.commit()
     finally:
         connection.close()
+    if not changed:
+        return True
     try:
         from ..domain.user_state import schedule_history_seed_snapshot_refresh
 
         schedule_history_seed_snapshot_refresh(resolve_server(), user_scope_id)
     except Exception:
         pass
-    if deferred or inserted.rowcount == 0:
-        # In-memory invalidation is cheap; cloud feedback and scheduling are
-        # owned by the durable worker. Explicit hide/save remains synchronous.
+    if not followups:
         from .profile_runtime import invalidate_profile_cache
         invalidate_profile_cache()
         _recommendation_invalidate_collaborative_cache()
-        return True
-    _apply_interaction_followup(req, event_id)
+    for req, event_id in followups:
+        _apply_interaction_followup(req, event_id)
     return True
 
 

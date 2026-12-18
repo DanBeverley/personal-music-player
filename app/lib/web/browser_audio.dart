@@ -1077,6 +1077,12 @@ class BrowserAudio extends PlaybackPort {
           '${ranges.start(i).toStringAsFixed(3)}-${ranges.end(i).toStringAsFixed(3)}'
       ].join(',');
 
+  @override
+  int get mediaReadyState => element.readyState;
+
+  @override
+  double get bufferedAheadSeconds => _bufferedAhead;
+
   double get _bufferedAhead {
     for (var i = 0; i < element.buffered.length; i++) {
       if (element.buffered.start(i) <= position &&

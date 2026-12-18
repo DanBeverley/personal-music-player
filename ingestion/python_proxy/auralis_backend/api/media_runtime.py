@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from uuid import uuid4
 from collections import Counter
 from threading import Lock, Condition, BoundedSemaphore, Event
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -28,8 +29,9 @@ from ..storage.cache_runtime import (
     detail_result_cache, detail_result_cache_lock, lookup_ttl_cache, store_ttl_cache,
 )
 
-# Bounded striped locks coalesce a seed's requests without retaining futures.
+# Seed I/O must never block an unrelated account's ranking lock.
 _related_locks = [Lock() for _ in range(32)]
+_radio_locks = [Lock() for _ in range(128)]
 _lyrics_service_lock = Lock()
 
 # Queue work uses the existing stream/cache owner, not Home's durable jobs.
@@ -293,8 +295,17 @@ def queue_cache_session(server, req):
 
 
 def _related_watch(server: Any, source_id: str, depth: int):
-    key = f"{id(server.ytmusic)}:{source_id}"
-    with _related_locks[hash(key) % len(_related_locks)]:
+    client = server.ytmusic
+    market = (getattr(client, "context", {}) or {}).get("client", {}).get("gl", "")
+    # Python may reuse an object's address before the five-minute entry
+    # expires. Give each client a stable token without caching credentials.
+    state = getattr(client, "__dict__", None)
+    token = state.setdefault("_neatie_radio_cache_token", uuid4().hex) if state is not None else uuid4().hex
+    key = f"{token}:{market}:{getattr(client, 'language', '')}:{source_id}"
+    cached = lookup_ttl_cache(detail_result_cache, detail_result_cache_lock, "related", key)
+    if cached and cached["depth"] >= depth:
+        return cached["watch"]
+    with _radio_locks[hash(key) % len(_radio_locks)]:
         cached = lookup_ttl_cache(detail_result_cache, detail_result_cache_lock, "related", key)
         if cached and cached["depth"] >= depth:
             return cached["watch"]
@@ -519,8 +530,11 @@ def _related_catalog_tracks(server, provider_tracks, *, avoid, exposure, session
                     source = verified_playback_source(track)
                     key = source.get('source_id')
                     credit = artist_credit(track.get('artist'),track.get('channel'),name)
-                    if source.get('provider') != 'youtube' or not key or recommendation_track_identities(track) & seen or credit.casefold()!=name.casefold():
+                    aliases = recommendation_track_identities(track)
+                    if (source.get('provider') != 'youtube' or not key or key in seen
+                            or aliases & seen or credit.casefold() != name.casefold()):
                         continue
+                    seen.update(aliases)
                     seen.add(key)
                     output.append({**track, 'id':key, 'track_key':str(track.get('track_key') or key),
                         'videoId':key,'artist':credit,'channel':credit,
@@ -591,89 +605,11 @@ def _related_page_with_familiar(ranked, familiar_ids, limit):
     return selected
 
 
-def get_related_tracks(server: Any, req: Any, *, defer=None):
-    """Resolve a canonical seed once, then page its provider radio results."""
-
-    from ..discovery.candidates import is_recommendation_excluded
-    from ..recommend.feature_store import load_negative_feedback
-    from .stream_runtime import playback_source_candidates
-
-    track_key = str(req.track_key or "").strip()
-    sources = playback_source_candidates(server, track_key)
-    if not sources and track_key.startswith(
-        ("recording:", "musicbrainz:recording:")
-    ):
-        from ..discovery.source_registry import (
-            resolve_user_requested_playback_source,
-        )
-
-        try:
-            resolved = resolve_user_requested_playback_source(
-                server,
-                track_key=track_key,
-                title=str(getattr(req, "title", "") or ""),
-                artist=str(getattr(req, "artist", "") or ""),
-                album=str(getattr(req, "album", "") or ""),
-                duration=int(getattr(req, "duration", 0) or 0),
-                source_id=str(getattr(req, "source_id", "") or ""),
-                source_provider=str(
-                    getattr(req, "source_provider", "youtube") or "youtube"
-                ),
-            )
-        except Exception as exc:
-            print(
-                "[EBB:related-tracks] "
-                f"track={track_key} outcome=source_resolution_failed "
-                f"error={type(exc).__name__}"
-            )
-            resolved = None
-        if resolved is not None:
-            sources = [resolved]
-    source_id = next(
-        (
-            str(source.get("source_id") or "").strip()
-            for source in sources
-            if source.get("provider") == "youtube" and source.get("source_id")
-        ),
-        "",
-    )
-    if not source_id and len(track_key) == 11 and ":" not in track_key:
-        source_id = track_key
-    if not source_id:
-        return {
-            "status": "temporarily_unavailable",
-            "tracks": [],
-            "next_cursor": str(max(int(req.offset), 0)),
-            "has_more": True,
-        }
-    try:
-        # Fetch beyond tracks the client already owns; the provider defaults to
-        # a short first page, which makes repeated retries return only duplicates.
-        from ..home_feed.repositories import HomeRepositorySet
-        from ..discovery.inventory import recommendation_track_identities
-        scope = str(getattr(req, 'user_scope_id', '') or 'guest')
-        repositories = (HomeRepositorySet.from_server(server)
-                        if scope != 'guest' and getattr(server, 'RECOMMENDATION_STORE_DB_PATH', None) else None)
-        exposure = (repositories.exposures.recent_track_exposures(
-            scope, since=time.time() - 7 * 24 * 60 * 60) if repositories else {})
-        # Grow the source page against consumed recommendations, not listens.
-        depth = min(300, max(50, len(req.avoid_ids) + int(req.offset) + int(req.limit) + 1,
-                             min(len(exposure), 240) + int(req.limit)))
-        watch = _related_watch(server, source_id, depth)
-    except Exception as exc:
-        print(f"[EBB:related-tracks] source={source_id} provider_error={type(exc).__name__}")
-        return {
-            "status": "temporarily_unavailable",
-            "tracks": [],
-            "next_cursor": str(max(int(req.offset), 0)),
-            "has_more": True,
-        }
-    avoid = {str(value or "").strip() for value in req.avoid_ids if str(value or "").strip()}
-    avoid.update({track_key, source_id})
+def radio_candidates(server, watch, avoid):
     candidates = []
     seen = set(avoid)
     for entry in watch.get("tracks") or []:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get("isAvailable") is False:
             continue
         video_id = str(entry.get("videoId") or entry.get("id") or "").strip()
         if not video_id or video_id in seen:
@@ -704,31 +640,174 @@ def get_related_tracks(server: Any, req: Any, *, defer=None):
                 "authority": "ytmusic_radio",
             },
         })
+    return candidates
+
+
+def _radio_source(server, req, track_key):
+    """Find a seed for discovery without starting or verifying an audio stream."""
+    from ..discovery import source_registry as registry
+    from .stream_runtime import _catalog_entity_key, playback_source_candidates
+
+    if registry._YOUTUBE_ID_RE.fullmatch(track_key):
+        return track_key
+    if not track_key.startswith(("recording:", "musicbrainz:recording:")):
+        return ""
+    known = playback_source_candidates(server, track_key)
+    for source in known:
+        if source.get("provider") == "youtube" and source.get("source_id"):
+            return source["source_id"]
+    # A client may already carry the physical radio anchor. Treat it exactly
+    # like a direct browse key. Never persist it as a canonical playback match.
+    hint = str(getattr(req, "source_id", "") or "").strip()
+    if (getattr(req, "source_provider", "youtube") in {"youtube", "ytmusic", "youtube_music"}
+            and registry._YOUTUBE_ID_RE.fullmatch(hint)):
+        return hint
+    item = {k: getattr(req, k, "") for k in ("title", "artist", "album", "duration")}
+    if not item["title"] or not item["artist"]:
+        return ""
+    key = _catalog_entity_key(track_key)
+    rows = registry._load_sources(server, [key]).get(key, []) if getattr(
+        server, "RECOMMENDATION_STORE_DB_PATH", None) else []
+    match = registry.catalog_match(rows, item)
+    if not match:
+        blocked = {row.get("source_id") for row in rows if registry._source_is_terminal(row)}
+        matches = registry._enumerate_youtube_sources(server, item)
+        match = registry.catalog_match([r for r in matches if r.get("source_id") not in blocked], item)
+    return (match or {}).get("source_id", "")
+
+
+def _radio_page(server, source_id, depth):
+    """Share only public credits with Home. User filters always run below."""
+    from ..discovery.public_radio import public_radio
+
+    partial = False
+
+    def fetch():
+        nonlocal partial
+        watch = _related_watch(server, source_id, depth)
+        partial = bool(watch.get("partial_supply"))
+        return radio_candidates(server, watch, ())
+
+    if depth > 50:
+        return fetch(), partial
+    page = public_radio(server, source_id, fetch)
+    # Persistent pages intentionally contain no URLs, account or playback data.
+    tracks = []
+    for row in page:
+        if "playback" in row:
+            tracks.append(row)
+        else:
+            video = row["id"]
+            tracks.append({
+                **row, "track_key": video,
+                "thumbnail": f"https://i.ytimg.com/vi/{video}/hqdefault.jpg",
+                "playback": {"provider": "youtube", "source_id": video, "authority": "ytmusic_radio"},
+            })
+    return tracks, partial
+
+
+def get_related_tracks(server: Any, req: Any, *, defer=None):
+    """Read one bounded radio page, expanding only if the listener needs more."""
+    from ..discovery.candidates import is_recommendation_excluded
+    from ..discovery.inventory import recommendation_track_identities
+    from ..home_feed.repositories import HomeRepositorySet
+    from ..recommend.feature_store import load_negative_feedback
+
+    track_key = str(req.track_key or "").strip()
+    try:
+        source_id = _radio_source(server, req, track_key)
+    except Exception as exc:
+        print(f"[EBB:related-tracks] source_resolution_failed={type(exc).__name__}")
+        source_id = ""
+    if not source_id:
+        return {
+            "status": "temporarily_unavailable",
+            "tracks": [],
+            "next_cursor": str(max(int(req.offset), 0)),
+            "has_more": True,
+        }
+    scope = str(getattr(req, "user_scope_id", "") or "guest")
+    repositories = (HomeRepositorySet.from_server(server)
+                    if scope != "guest" and getattr(server, "RECOMMENDATION_STORE_DB_PATH", None) else None)
+    exposure = (repositories.exposures.recent_track_exposures(
+        scope, since=time.time() - 7 * 24 * 60 * 60) if repositories else {})
+    feedback = load_negative_feedback(server, user_scope_id=scope) if repositories else {}
+    avoid = {str(value).strip() for value in req.avoid_ids if value}
+    avoid.update((track_key, source_id))
     offset = max(int(req.offset), 0)
     limit = min(max(int(req.limit), 1), 30)
     discovery_session = str(getattr(req, "discovery_session", "") or "").strip()[:128]
+    preview = bool(getattr(req, "preview_only", False))
+    familiar = {str(value).strip().casefold() for value in getattr(req, "familiar_ids", [])[:100] if value}
+    target = offset + limit
+    # A queue that has actually consumed a full page can skip it. Exposure
+    # aliases and the other tabs' cards do not imply this radio was consumed.
+    depth = 50 if preview or len(req.avoid_ids) + offset < 50 else min(
+        300, max(100, len(req.avoid_ids) + target + 1))
+    candidates = []
+    seen = set(avoid)
+    partial = False
     catalog_count = 0
-    if repositories:
-        # Supply already prepared by the catalog owner can deepen an artist's
-        # works without another request-time discography/search path.
+
+    def add(rows):
+        for row in rows:
+            key = row["id"]
+            aliases = recommendation_track_identities(row)
+            if key in seen or aliases & seen or is_recommendation_excluded(row, feedback):
+                continue
+            candidates.append(row)
+            seen.update(aliases)
+            seen.add(key)
+
+    def needs_more():
+        if len(candidates) < target:
+            return True
+        # A shelf can be full but dominated by alternate songs from the same
+        # artists after removing the other Home cards.
+        if preview and discovery_session and limit >= 12:
+            artists = {str(row.get("artist") or row.get("channel") or "").strip().casefold()
+                       for row in candidates}
+            if len(artists - {""}) < limit:
+                return True
+        # Preserve freshness for repeat listeners. Measure the actual overlap
+        # with this radio, not the size of seven days of unrelated exposure.
+        familiar_or_seen = exposure.keys() | familiar
+        fresh = sum(not (recommendation_track_identities(row) & familiar_or_seen)
+                    for row in candidates)
+        return fresh < target - min(4, limit // 5)
+
+    try:
+        page, partial = _radio_page(server, source_id, depth)
+    except Exception as exc:
+        print(f"[EBB:related-tracks] provider_error={type(exc).__name__}")
+        page, partial = [], True
+    add(page)
+    if repositories and needs_more():
         try:
-            catalog_tracks = _related_catalog_tracks(server, watch.get('tracks') or [],
-                avoid=seen, exposure=exposure, session=discovery_session or source_id)
-            catalog_count = len(catalog_tracks)
-            candidates.extend(catalog_tracks)
+            before = len(candidates)
+            add(_related_catalog_tracks(server, page, avoid=seen, exposure=exposure,
+                                        session=discovery_session or source_id))
+            catalog_count = len(candidates) - before
         except Exception as exc:
             print(f"[EBB:related-tracks] catalog_read_error={type(exc).__name__}")
-    if repositories:
-        feedback = load_negative_feedback(server, user_scope_id=scope)
-        candidates = [item for item in candidates
-                      if not is_recommendation_excluded(item, feedback)]
+    if page and not partial and depth < 300 and needs_more():
+        # A short continuation often fills the preview. Keep the original
+        # ceiling available for sparse, repetitive or heavily filtered radio.
+        depths = (75, 100) if preview else (min(300, max(depth * 2, len(avoid) + target + 1)),)
+        for depth in depths:
+            try:
+                more, partial = _radio_page(server, source_id, depth)
+                add(more)
+            except Exception as exc:
+                print(f"[EBB:related-tracks] deeper_page_error={type(exc).__name__}")
+                partial = True
+            if partial or not needs_more():
+                break
     with _related_locks[hash(scope) % len(_related_locks)]:
-        if repositories:
+        if repositories and not preview:
             exposure = repositories.exposures.recent_track_exposures(
                 scope, since=time.time() - 7 * 24 * 60 * 60)
         recent = {str(value or "").strip() for value in getattr(req, "recent_ids", [])[:100]}
-        familiar = {str(value or "").strip().casefold()
-                    for value in getattr(req, "familiar_ids", [])[:100]} - {""}
         seed = str(track_key or source_id)
         is_exposed = lambda item: bool(recommendation_track_identities(item) & exposure.keys())
         is_familiar = lambda item: bool(recommendation_track_identities(item) & familiar)
@@ -736,7 +815,7 @@ def get_related_tracks(server: Any, req: Any, *, defer=None):
         ranked = rank_related_queue(candidates, exposure=exposure, recent=recent,
                                     seed=seed, session=discovery_session)
         page = _related_page_with_familiar(ranked[offset:], familiar, limit)
-        if repositories and page:
+        if repositories and page and not preview:
             entries = {
                 ('related_queue', 'track', identity)
                 for item in page for identity in recommendation_track_identities(item)
@@ -749,11 +828,11 @@ def get_related_tracks(server: Any, req: Any, *, defer=None):
     next_offset = offset + len(page)
     return {
         "status": "ready" if page else (
-            "temporarily_unavailable" if watch.get('partial_supply') else "exhausted"
+            "temporarily_unavailable" if partial else "exhausted"
         ),
         "tracks": page,
         "next_cursor": str(next_offset),
-        "has_more": len(candidates) > next_offset or watch.get('partial_supply') is True,
+        "has_more": len(candidates) > next_offset or partial,
         "source_id": source_id,
         "recommendation_diagnostics": {
             "candidate_count": len(candidates), "fresh_count": len(fresh),

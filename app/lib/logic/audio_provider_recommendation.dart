@@ -322,7 +322,7 @@ class RecommendationNotifier extends StateNotifier<RecommendationFeedState> {
                 (state.diagnostics['queue_revision'] as num?)?.toInt() ?? 0,
             'feed_queue_wait_ms': 9000,
           });
-          if (!mounted || res.statusCode != 200) return;
+          if (!mounted || scope != _cacheScopeId() || res.statusCode != 200) return;
           final payload = jsonDecode(res.body) as Map<String, dynamic>;
           final raw = payload['diagnostics'];
           if (raw is! Map) return;
@@ -352,6 +352,18 @@ class RecommendationNotifier extends StateNotifier<RecommendationFeedState> {
           );
           final activeArtifactId =
               diagnostics['active_artifact_id']?.toString().trim() ?? '';
+          bool waitingForFirst() => !state.hasRows ||
+              state.rows.every((row) => row.kind == 'guest_chart');
+          if (waitingForFirst() && ready > 0 && activeArtifactId.isEmpty) {
+            // The first prepared edition needs a full read to become active.
+            await _runSerialized(() async {
+              if (!mounted || scope != _cacheScopeId() || !waitingForFirst()) return;
+              await _refreshFromCurrentSignals(
+                forceRefresh: false, promoteReadyOnLaunch: false,
+              );
+            });
+            return;
+          }
           if (activeArtifactId.isNotEmpty &&
               state.sessionId != activeArtifactId &&
               _activeArtifactFetchInFlight != activeArtifactId) {
@@ -840,6 +852,12 @@ class RecommendationNotifier extends StateNotifier<RecommendationFeedState> {
             );
             // Keep a valid active feed visible while the backend prepares the
             // next ready head. Do not poll indefinitely or synthesize rows.
+          } else if (nextState.feedAction == 'preparing_initial' &&
+              nextState.preparationState != 'blocked') {
+            state = nextState.copyWith(
+              requestState: 'loading', preparationState: 'preparing', clearError: true,
+            );
+            _scheduleQueueStatusMonitor(diagnostics);
           } else if (diagnostics['fresh_account_empty_home'] == true ||
               diagnostics['client_signal_tier'] == 'cold_start') {
             state = RecommendationFeedState(

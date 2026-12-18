@@ -2825,7 +2825,10 @@ class WebPlayer extends ChangeNotifier {
         (_loadedId != audio.loadedTrackId ||
             _loadedId != extractTrackId(current) ||
             !audio.sourceMatches)) return;
+    final bufferEvent = event == 'waiting' || event == 'stalled';
     _metrics?.observe(event, _mediaPosition,
+        readyState: bufferEvent ? audio.mediaReadyState : null,
+        bufferedAhead: bufferEvent ? audio.bufferedAheadSeconds : null,
         playing: audio.phase == PlaybackPhase.playing,
         paused: audio.paused, wantsPlayback: _wantsPlayback);
     if (const {

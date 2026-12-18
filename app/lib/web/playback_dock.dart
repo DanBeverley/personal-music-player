@@ -33,7 +33,7 @@ class PlaybackDock extends StatelessWidget {
             kind: 'track',
             size: cover,
             diagnosticKey: 'dock-${player.diagnostics['operation']}'),
-        const SizedBox(width: 14),
+        SizedBox(width: wide ? 14 : 9),
         Expanded(
             child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -71,6 +71,7 @@ class PlaybackDock extends StatelessWidget {
       onTap: () => onOpen(),
       child: InkWell(
         onTap: () => onOpen(),
+        onLongPress: !wide && onAddToPlaylist != null ? _addCurrent : null,
         borderRadius: BorderRadius.circular(8),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
@@ -163,31 +164,43 @@ class PlaybackDock extends StatelessWidget {
     if (player.current == null) return const SizedBox.shrink();
     return Material(
       color: NeatieDesign.surface,
-      child: DecoratedBox(
-        decoration: const BoxDecoration(
-          border: Border(top: BorderSide(color: NeatieDesign.line)),
-        ),
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-              horizontal: wide ? (MediaQuery.sizeOf(context).width > 940 ? 28 : 15) : 8,
-              vertical: wide ? 10 : 5),
-          child: LayoutBuilder(builder: (context, bounds) {
-            if (wide) return _desktop(context, bounds.maxWidth);
-            return Row(children: [
-              Expanded(child: _trackButton()),
-              PlaybackTransport(player: player, phoneDock: true),
-              _action(
-                  'Add current song to playlist',
-                  Icons.playlist_add_rounded,
-                  onAddToPlaylist == null ? null : _addCurrent,
-                  mobile: true),
-              _action(liked ? 'Remove from likes' : 'Like current song',
-                  liked ? Icons.favorite : Icons.favorite_border, onLike,
-                  selected: liked, mobile: true),
-            ]);
-          }),
-        ),
-      ),
+      child: wide
+          ? DecoratedBox(
+              decoration: const BoxDecoration(
+                border: Border(top: BorderSide(color: NeatieDesign.line)),
+              ),
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                    horizontal: MediaQuery.sizeOf(context).width > 940 ? 28 : 15,
+                    vertical: 10),
+                child: LayoutBuilder(
+                    builder: (context, bounds) => _desktop(context, bounds.maxWidth)),
+              ),
+            )
+          : Column(mainAxisSize: MainAxisSize.min, children: [
+              AnimatedBuilder(
+                animation: player.progress,
+                builder: (_, __) => LinearProgressIndicator(
+                  value: player.duration > 0
+                      ? (player.position / player.duration).clamp(0.0, 1.0)
+                      : 0,
+                  minHeight: 2,
+                  color: NeatieDesign.accent,
+                  backgroundColor: NeatieDesign.line,
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 8, 6, 8),
+                child: Row(children: [
+                  Expanded(child: _trackButton(cover: 43)),
+                  _action(liked ? 'Remove from likes' : 'Like current song',
+                      liked ? Icons.favorite : Icons.favorite_border, onLike,
+                      selected: liked, mobile: true),
+                  PlaybackTransport(player: player, phoneDock: true, compact: true),
+                  _action('Open queue', Icons.queue_music_rounded, _queue, mobile: true),
+                ]),
+              ),
+            ]),
     );
   }
 }

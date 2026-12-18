@@ -105,6 +105,8 @@ abstract class PlaybackPort {
   bool get repeatOne => false;
   set repeatOne(bool enabled) {}
   bool get hasPlayableBuffer => fullyBuffered;
+  int? get mediaReadyState => null;
+  double? get bufferedAheadSeconds => null;
 
   Future<void> stage(Uri uri, Map<String, dynamic> track,
           {String? mimeType, bool requireRunway = false}) =>

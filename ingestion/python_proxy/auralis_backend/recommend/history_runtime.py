@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from ..contracts import RecommendationInteractionEventRequest
 from ..domain.server_adapter import adapt_domain_server
 from ..domain.user_state import _build_scope_history_seed_from_events, _history_build_lock
 from ..storage.cache_runtime import (
@@ -44,6 +45,27 @@ def history_seed(server: Any, req: Any) -> Dict[str, Any]:
     diagnostics: Dict[str, Any] = {}
     try:
         pending = frozenset(str(value) for value in (getattr(req, 'pending_play_keys', []) or [])[:512])
+        # Use the original web event identity and durable feedback path. A
+        # committed batch can safely be retried after a lost response.
+        plays = getattr(req, "pending_plays", ()) or ()
+        if plays:
+            if normalized_scope == "guest" or normalized_scope.startswith("guest:"):
+                raise ValueError("Account required for listening history")
+            events = []
+            for play in plays:
+                metadata = dict(play.metadata)
+                metadata.pop("reason", None)
+                metadata["web_play_key"] = play.key
+                event = RecommendationInteractionEventRequest(
+                    user_scope_id=normalized_scope, event_type="play", source="web_playback",
+                    track_id=play.track_id, occurred_at=play.occurred_at,
+                    artist_name=metadata.get("artist") or metadata.get("channel"),
+                    metadata=metadata,
+                )
+                events.append(event)
+            if not server._recommendation_store_interaction_batch(events):
+                raise RuntimeError("Play write failed")
+            pending = pending.union(play.key for play in plays)
         seed = _committed_history(server, normalized_scope, pending)
     except Exception as exc:
         # An unavailable store is not an empty account. Clients retain their

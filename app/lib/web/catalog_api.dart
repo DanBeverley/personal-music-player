@@ -285,14 +285,30 @@ class CatalogApi {
     };
   }
 
-  Future<Map<String, dynamic>> history(
-          {List<String> pendingPlayKeys = const []}) =>
-      api.post('/history_seed', {
-        'user_scope_id': api.homeRequestScopeId,
-        'limit': 32,
-        if (pendingPlayKeys.isNotEmpty)
-          'pending_play_keys': pendingPlayKeys.take(512).toList(),
+  Future<Map<String, dynamic>> history({
+    List<String> pendingPlayKeys = const [],
+    List<Map<String, dynamic>> pendingPlays = const [],
+  }) {
+    final plays = <Map<String, dynamic>>[];
+    for (final event in pendingPlays.take(16)) {
+      final track = Map<String, dynamic>.from(event['track'] as Map);
+      final id = extractTrackId(track);
+      if (id == null) continue;
+      plays.add({
+        'key': event['key'],
+        'track_id': id,
+        'occurred_at': event['occurred_at'],
+        'metadata': _playMetadata(track),
       });
+    }
+    return api.post('/history_seed', {
+      if (plays.isNotEmpty) 'pending_plays': plays,
+      'user_scope_id': api.homeRequestScopeId,
+      'limit': 32,
+      if (pendingPlayKeys.isNotEmpty)
+        'pending_play_keys': pendingPlayKeys.take(512).toList(),
+    });
+  }
 
   Future<void> recordPlay(Map<String, dynamic> track,
       {required String scope,

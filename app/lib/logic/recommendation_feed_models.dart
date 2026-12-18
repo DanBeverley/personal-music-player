@@ -11,6 +11,7 @@ const Set<String> activeHomeFeedRowKinds = <String>{
   'recommended_albums',
   'recommended_artists',
   'quiet_picks',
+  'guest_chart',
 };
 
 bool isActiveHomeFeedRowKind(String rowKind) =>

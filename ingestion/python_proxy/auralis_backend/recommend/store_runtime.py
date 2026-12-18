@@ -237,8 +237,8 @@ def init_recommendation_store(server: Any | None = None) -> Any:
                 "CREATE INDEX IF NOT EXISTS idx_recommendation_search_events_query_time "
                 "ON recommendation_search_events(query, occurred_at DESC)"
             )
-            if remote:
-                _install_training_revision(connection)
+            # Committed history checks this revision on SQLite and Turso.
+            _install_training_revision(connection)
             try:
                 connection.execute(
                     """

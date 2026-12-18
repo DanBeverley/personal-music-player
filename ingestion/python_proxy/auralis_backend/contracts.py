@@ -110,7 +110,15 @@ class RecommendationSearchEventRequest(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
+class PendingWebPlay(BaseModel):
+    key: str = Field(min_length=1, max_length=160)
+    track_id: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    occurred_at: float = Field(gt=0, allow_inf_nan=False)
+    metadata: Dict[str, Any] = Field(default_factory=dict, max_length=32)
+
+
 class HistorySeedRequest(BaseModel):
+    pending_plays: List[PendingWebPlay] = Field(default_factory=list, max_length=16)
     user_scope_id: str = "guest"
     limit: int = 24
     pending_play_keys: List[str] = Field(default_factory=list, max_length=512)
@@ -161,6 +169,7 @@ class PrepareSessionRequest(BaseModel):
 
 class RelatedTracksRequest(BaseModel):
     track_key: str
+    preview_only: bool = False
     title: str = ""
     artist: str = ""
     album: str = ""

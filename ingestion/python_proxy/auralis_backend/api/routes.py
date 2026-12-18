@@ -286,7 +286,9 @@ def recent_search_picks(request: Request, response: Response, user_scope_id: str
 @router.post("/history_seed")
 def recommendation_history_seed(req: HistorySeedRequest, request: Request):
     import time
-    req.user_scope_id = account_scope(request, req.user_scope_id)
+    req.user_scope_id = account_scope(
+        request, req.user_scope_id, allow_guest=not req.pending_plays,
+    )
     arrived = request.scope.get('neatie_history_received')
     route_wait_ms = round((time.perf_counter()-arrived)*1000,2) if arrived is not None else None
     result = _require_recommendation_service().history_seed(req)

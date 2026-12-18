@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent, ScrollDirection;
 import '../logic/track_metadata.dart';
@@ -35,7 +36,7 @@ class CatalogScreen extends StatefulWidget {
   final MusicApi api;
   final WebPlayer player;
   final bool home, active;
-  final bool homeSignalsReady;
+  final bool homeSignalsReady, likesReady;
   final int homeSignalRevision;
   final int foregroundRevision;
   final int recommendationRevision;
@@ -80,6 +81,7 @@ class CatalogScreen extends StatefulWidget {
       this.onHomePainted,
       this.onHomeHypotheses,
       this.homeSignalsReady = true,
+      this.likesReady = true,
       this.homeSignalRevision = 0,
       this.foregroundRevision = 0,
       this.foreground = true,
@@ -139,7 +141,14 @@ class _CatalogScreenState extends State<CatalogScreen> {
   bool prepareInFlight = false, prepareAgain = false, launchedHome = false;
   bool homeStatusInFlight = false, homeAwaitingPreparation = false;
   bool homePaintReported = false;
-  bool _restoredHome = false;
+  DateTime? _homeSavedAt;
+  bool _snapshotScheduled = false;
+  List<VoidCallback>? _openingUpdates;
+  List<Map<String, dynamic>> _savedLikes = const [];
+  List<Map<String, dynamic>> get _homeLikes =>
+      widget.home && !widget.likesReady && widget.likedTracks.isEmpty
+          ? _savedLikes
+          : widget.likedTracks;
   List<Map<String, dynamic>> _publicCollections = const [];
   bool _publicCollectionsPending = false;
   Timer? _publicCollectionsPoll;
@@ -160,12 +169,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
   bool _communityUnavailable = false;
   int? _communityVisibleEdition;
   int _communityOpen = 0, _communityRequest = 0;
-  static const _homeStoreLimit = 384 * 1024;
+  static const _homeStoreLimit = 1024 * 1024;
   static const _homeRowOrder = {
     'featured_new_albums': 0,
     'todays_pick': 1,
     'trending': 2,
     'jump_back_in': 4,
+    'guest_chart': 5,
     'rediscover': 5,
     'because_you_played': 6,
     'tiktok_trending': 7,
@@ -213,15 +223,42 @@ class _CatalogScreenState extends State<CatalogScreen> {
     // Updated signals prepare successors without replacing the active feed.
     if (widget.home) {
       _restoreHome();
-      if (homeActive) {
-        unawaited(load());
-        unawaited(_loadPublicCollections());
-        unawaited(_loadHomeFamiliar());
-        unawaited(_loadCommunityPicks());
-      }
+      if (homeActive) unawaited(_openHome());
     }
     if (!widget.home && widget.active) unawaited(_loadHistory());
     if (!widget.home && widget.active) _focusSearchInput();
+  }
+
+  Future<void> _openHome() async {
+    // Never block an empty screen on optional shelves. When an edition is
+    // already visible, swap the first set of responses together in one frame.
+    final scope = widget.api.homeRequestScopeId;
+    if (_homeSavedAt != null) _openingUpdates = [];
+    await Future.wait([
+      load(),
+      _loadPublicCollections(),
+      _loadHomeFamiliar(),
+      _loadCommunityPicks(),
+    ]);
+    if (!mounted || scope != widget.api.homeRequestScopeId) return;
+    final updates = _openingUpdates;
+    _openingUpdates = null;
+    if (updates == null) return;
+    setState(() {
+      for (final update in updates) {
+        update();
+      }
+    });
+    _scheduleSnapshot();
+  }
+
+  void _updateShelf(VoidCallback update) {
+    if (_openingUpdates case final updates?) {
+      updates.add(update);
+    } else {
+      setState(update);
+      _scheduleSnapshot();
+    }
   }
 
   Future<void> _loadPublicCollections() async {
@@ -234,7 +271,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
       if (!mounted) return;
       if (result['country'] == 'ALL') {
         final cards = {for (final card in maps(result['cards'])) card['id']: card};
-        setState(() {
+        _updateShelf(() {
           _publicCollections = [
             for (final current in _publicCollections)
               if (cards.remove(current['id']) case final updated?) updated,
@@ -260,15 +297,31 @@ class _CatalogScreenState extends State<CatalogScreen> {
       final stored = widget.homeStore?.read();
       if (stored == null) return;
       final entry = jsonDecode(stored) as Map<String, dynamic>;
+      if (entry['schema'] != 2 || entry['scope'] != widget.api.homeRequestScopeId) {
+        return;
+      }
       final savedAt = DateTime.fromMillisecondsSinceEpoch(entry['savedAt'] as int);
       final age = widget.api.clock().difference(savedAt);
       final feed = entry['feed'] as Map<String, dynamic>;
       if (age.isNegative ||
           age > const Duration(hours: 24) ||
           !_hasHomeRows(feed)) return;
+      final eligible = (entry['eligible'] as List).cast<String>().toSet();
+      final quick = maps(entry['quick']);
+      final likes = maps(entry['likes']);
+      final cards = maps(entry['collections']);
+      final community = maps(entry['community']);
+      final edition = entry['communityEdition'] as int?;
       data = feed;
       submitted = true;
-      _restoredHome = true;
+      _homeSavedAt = savedAt;
+      _savedLikes = likes;
+      _quickPlay = quick;
+      _showingQuickPreview = entry['preview'] == true;
+      _eligibleKnown = eligible;
+      _publicCollections = cards;
+      _communityPicks = community;
+      _communityVisibleEdition = edition;
     } catch (_) {
       // Invalid or unavailable browser storage is a cache miss.
     }
@@ -287,7 +340,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
   bool _hasHomeRows(Map<String, dynamic> feed) =>
       _visibleHomeRows(feed).any((row) => maps(row['items']).isNotEmpty);
 
-  bool get _needsHomeWait => !_hasHomeRows(data);
+  bool get _publicStarter => data['feed_action'] == 'served_public';
+  bool get _needsHomeWait => _publicStarter || !_hasHomeRows(data);
 
   List<Map<String, dynamic>> _orderedHomeRows(
     Map<String, dynamic> feed, {
@@ -297,7 +351,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     final rows = _visibleHomeRows(feed);
     final history = maps(feed['rows']);
     final live = widget.homeSignals?.call()['listening_history_available'] == true;
-    final recentTracks = live ? recent : maps(history
+    final recentTracks = live || (!_hasHomeRows(feed) && recent.isNotEmpty) ? recent : maps(history
         .where((row) => row['kind'] == 'last_played').firstOrNull?['items']);
     final frequentTracks = live ? frequent : maps(history
         .where((row) => row['kind'] == 'frequently_listened').firstOrNull?['items']);
@@ -322,7 +376,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
 
   List<Map<String, dynamic>> _rediscoverCandidates() => rediscoverTracks(
     history: widget.listeningHistory?.call() ?? const [],
-    likes: widget.likedTracks,
+    likes: _homeLikes,
     now: widget.api.clock(),
   );
 
@@ -371,12 +425,14 @@ class _CatalogScreenState extends State<CatalogScreen> {
           _quickPlay = preview.tracks;
           _showingQuickPreview = true;
         });
+        _scheduleSnapshot();
       }, onError: (Object _, StackTrace __) {}));
     }
     try {
       final result = await widget.api.familiar(known: evidence, limit: 64);
       if (!current()) return;
-      setState(() {
+      _updateShelf(() {
+        if (!current()) return;
         _eligibleKnown = result.eligibleKnown;
         if (result.tracks.isNotEmpty) {
           _quickPlay = result.tracks;
@@ -465,7 +521,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
       if (!current()) return;
       final warming = result['warming'] == true;
       final picks = maps(result['playlists']);
-      setState(() {
+      _updateShelf(() {
+        if (!current()) return;
         if (picks.isNotEmpty) {
           // Add new cards as their searches finish without moving visible cards.
           final byId = {for (final item in picks) item['id']: item};
@@ -538,6 +595,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
           _communityDetailOffset = null;
           _communityDetailError = 'This playlist is no longer public.';
         });
+        _scheduleSnapshot();
         return;
       }
       if (result['status'] != 'success' || playlist is! Map || playlist['id'] != id) {
@@ -608,17 +666,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
       if (!_hasHomeRows(data)) data = feed;
       return;
     }
-    final store = widget.homeStore;
-    Object? artistCount(Map<String, dynamic> snapshot) =>
-        (maps(snapshot['rows']).where((row) => row['kind'] == 'recommended_artists')
-                .firstOrNull?['meta'] as Map?)?['prepared_count'];
-    final changed = _restoredHome ||
-        !_hasHomeRows(data) ||
-        _homeVersion(data) != _homeVersion(feed) ||
-        data['session_id'] != feed['session_id'] ||
-        artistCount(data) != artistCount(feed) ||
-        (data['diagnostics'] as Map?)?['recommendation_exclusion_count'] !=
-            (feed['diagnostics'] as Map?)?['recommendation_exclusion_count'];
+    // A public starter is useful on first launch. It must not displace an
+    // already available personal edition while a fresh one is prepared.
+    if (_homeSavedAt != null && feed['feed_action'] == 'served_public') return;
     final editionChanged = _homeVersion(data) != _homeVersion(feed);
     data = feed;
     if (editionChanged) {
@@ -632,38 +682,47 @@ class _CatalogScreenState extends State<CatalogScreen> {
       });
     }
     _homeFullResponseAt = widget.api.clock();
-    if (store == null || !changed) return;
+    _homeSavedAt = _homeFullResponseAt;
+    _scheduleSnapshot();
+  }
+
+  void _scheduleSnapshot() {
+    final store = widget.homeStore;
+    if (store == null || _homeSavedAt == null || _snapshotScheduled ||
+        _openingUpdates != null || _publicStarter) return;
+    final scope = widget.api.homeRequestScopeId;
+    _snapshotScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !identical(data, feed)) return;
+      _snapshotScheduled = false;
+      if (!mounted || scope != widget.api.homeRequestScopeId ||
+          _publicStarter || !_hasHomeRows(data)) return;
       try {
-        // Keep complete row pages so mixes and row offsets still work.
-        // Live revalidation supplies any remaining rows and mood lanes.
-        final rows = <Map<String, dynamic>>[];
-        var remaining = _homeStoreLimit - 1024;
-        for (final row in [
-          ..._visibleHomeRows(feed),
-          ...maps(feed['rows']).where((row) =>
-              row['kind'] == 'last_played' || row['kind'] == 'frequently_listened'),
-        ]) {
-          if (maps(row['items']).isEmpty) continue;
-          final size = jsonEncode(row).length + 1;
-          if (size > remaining) continue;
-          rows.add(row);
-          remaining -= size;
-        }
-        if (rows.isEmpty) return;
+        // The timestamp belongs to the feed. A chart refresh must not keep
+        // yesterday's recommendations alive indefinitely. Never skip a row
+        // to meet the size bound or replace the prior value on quota errors.
         final entry = jsonEncode({
-          'savedAt': widget.api.clock().millisecondsSinceEpoch,
+          'schema': 2,
+          'scope': scope,
+          'savedAt': _homeSavedAt!.millisecondsSinceEpoch,
           'feed': {
-            'session_id': feed['session_id'],
-            'feed_version': _homeVersion(feed),
-            'rows': rows,
+            'session_id': data['session_id'],
+            'feed_version': _homeVersion(data),
+            'rows': [
+              ..._visibleHomeRows(data),
+              ...maps(data['rows']).where((row) =>
+                  row['kind'] == 'last_played' ||
+                  row['kind'] == 'frequently_listened'),
+            ],
           },
+          'quick': _quickPlay,
+          'preview': _showingQuickPreview,
+          'eligible': _eligibleKnown.toList(),
+          'likes': _homeLikes.take(64).toList(),
+          'collections': _publicCollections,
+          'community': _communityPicks,
+          'communityEdition': _communityVisibleEdition,
         });
-        if (entry.length <= _homeStoreLimit) {
-          store.write(entry);
-          _restoredHome = false;
-        }
+        if (entry.length <= _homeStoreLimit) store.write(entry);
       } catch (_) {
         // A full or unavailable cache must not prevent Home from opening.
       }
@@ -892,6 +951,11 @@ class _CatalogScreenState extends State<CatalogScreen> {
   @override
   void didUpdateWidget(covariant CatalogScreen old) {
     super.didUpdateWidget(old);
+    if (widget.home && widget.likesReady &&
+        (!old.likesReady || !listEquals(widget.likedTracks, old.likedTracks))) {
+      _savedLikes = const [];
+      _scheduleSnapshot();
+    }
     if (widget.home && homeActive && (!old.active || !old.foreground)) {
       unawaited(_loadPublicCollections());
     } else if (!homeActive) {
@@ -1304,7 +1368,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                 ])));
   }
 
-  bool _isLiked(Map<String, dynamic> track) => widget.likedTracks.any(
+  bool _isLiked(Map<String, dynamic> track) => _homeLikes.any(
         (item) => extractTrackId(item) == extractTrackId(track),
       );
 
@@ -1602,7 +1666,14 @@ class _CatalogScreenState extends State<CatalogScreen> {
       }
       setState(() {
         if (widget.home) {
-          _acceptHome(result);
+          if (_openingUpdates != null && _hasHomeRows(result) &&
+              result['feed_action'] != 'served_public') {
+            _openingUpdates!.add(() {
+              if (version == generation) _acceptHome(result);
+            });
+          } else {
+            _acceptHome(result);
+          }
         } else {
           data = result;
         }
@@ -1699,6 +1770,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     }
     final signals = widget.homeSignals?.call() ?? const <String, dynamic>{};
     final signature = jsonEncode(signals);
+    if (_publicStarter && signals['fresh_account_empty_home'] == true) return;
     if (signature == lastPreparedSignals &&
         lastPreparedAt != null &&
         DateTime.now().difference(lastPreparedAt!) <
@@ -1822,11 +1894,11 @@ class _CatalogScreenState extends State<CatalogScreen> {
         'feedVersion': _homeVersion(status),
       });
       if ('${incomingDiagnostics['active_artifact_id'] ?? ''}'.isNotEmpty &&
-          (maps(data['rows']).isEmpty ||
+          (_needsHomeWait ||
               homeAwaitingPreparation && _homeVersion(status) > _homeVersion(data))) {
         await _loadHomeArtifact(version);
       } else if (incomingRevision >= currentRevision && _homeReady(status)) {
-        if (maps(data['rows']).isEmpty)
+        if (_needsHomeWait)
           await _loadHomeArtifact(version);
         else {
           setState(() {
@@ -1936,6 +2008,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
       final result =
           await catalog.home(signals: widget.homeSignals?.call() ?? const {});
       if (!mounted || !homeActive || version != generation) return;
+      // A new hero above the pointer would move the current song mid-tap.
+      // Finish the scroll gesture before placing the first full edition.
+      if (_catalogScroll.hasClients &&
+          _catalogScroll.position.isScrollingNotifier.value) {
+        _scheduleHomeStatus(version);
+        return;
+      }
       setState(() {
         _acceptHome(result);
         error = null;
@@ -2312,8 +2391,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
         : '';
   }
 
-  QuickPlayShelf _quickShelf({bool desktop = false}) => QuickPlayShelf(
+  QuickPlayShelf _quickShelf({required bool desktop}) => QuickPlayShelf(
       desktop: desktop,
+      mobile: !desktop,
       key: const ValueKey('home-quick-play'),
       api: widget.api,
       tracks: _quickPlay,
@@ -2334,32 +2414,20 @@ class _CatalogScreenState extends State<CatalogScreen> {
 
   HomeLikesSection _likesShelf() => HomeLikesSection(
       api: widget.api,
-      tracks: widget.likedTracks,
+      tracks: _homeLikes,
       onOpen: () => _openHomeShelf({
         'title': 'Your likes',
         'item_type': 'track',
-        'items': widget.likedTracks,
+        'items': _homeLikes,
       }),
       onPlay: (index) => unawaited(widget.player.startQueue(
-        widget.likedTracks, index, 'Your likes',
+        _homeLikes, index, 'Your likes',
       )),
       onShuffle: () {
-        final tracks = [...widget.likedTracks]..shuffle();
+        final tracks = [..._homeLikes]..shuffle();
         unawaited(widget.player.startQueue(tracks, 0, 'Your likes'));
       },
     );
-
-  Widget _listeningShelves() => LayoutBuilder(builder: (context, bounds) {
-    final quick = _quickShelf();
-    final likes = _likesShelf();
-    if (_quickPlay.isEmpty) return likes;
-    if (bounds.maxWidth < 740) return Column(children: [quick, likes]);
-    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Expanded(flex: 6, child: quick),
-      const SizedBox(width: 24),
-      Expanded(flex: 5, child: likes),
-    ]);
-  });
 
   List<Map<String, dynamic>> _uniqueResults(
       String type, Iterable<Map<String, dynamic>> items,
@@ -3130,7 +3198,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         : const <String, dynamic>{};
     final rows = widget.home
         ? _orderedHomeRows(data,
-            recent: maps(signals['last_played_tracks']),
+            recent: maps(signals['last_played_tracks'] ?? signals['recent_track_snapshots']),
             frequent: maps(signals['top_track_snapshots']))
         : maps(data['rows']);
     if (widget.home &&
@@ -3245,8 +3313,11 @@ class _CatalogScreenState extends State<CatalogScreen> {
     final policy = widget.api.preparationPolicy();
     final desktopHome = widget.home && NeatieDesign.desktopHome(context);
     final horizontalPadding = desktopHome ? NeatieDesign.homePadding(context)
+        : widget.home ? mobileHomePadding(context)
         : NeatieDesign.isMobile(context) ? 16.0 : 36.0;
-    final desktopRows = desktopHome
+    final preparingFirst = widget.home && !_hasHomeRows(data) &&
+        error == null && (busy || _homePreparing(data));
+    final homeRows = widget.home
         ? groupRotationRows(rows, publicCards: _publicCollections)
         : const <Map<String, dynamic>>[];
     final featured = rows.any((r) => r['kind'] == 'featured_new_albums');
@@ -3447,13 +3518,14 @@ class _CatalogScreenState extends State<CatalogScreen> {
                   child: Text('Based on your previous selection'),
                 ),
               if (widget.home) ...[
-                if (desktopHome && selectedLane == 'all')
+                if (selectedLane == 'all')
                   DesktopHome(
                     api: widget.api,
-                    rows: desktopRows,
+                    rows: homeRows,
+                    mobile: !desktopHome,
                     featured: featured && heroAlbums.isNotEmpty ? hero : null,
-                    quick: _quickPlay.isEmpty ? null : _quickShelf(desktop: true),
-                    likes: widget.likedTracks,
+                    quick: _quickPlay.isEmpty ? null : _quickShelf(desktop: desktopHome),
+                    likes: _homeLikes,
                     community: _communityPicks,
                     communityFallback: _communityLoaded || _communityUnavailable ? _communityShelf() : null,
                     onMenu: _trackOptions,
@@ -3467,9 +3539,18 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     shuffleLikes: likedShelf.onShuffle,
                     renderRow: homeRow,
                     openShelf: _openHomeShelf,
-                  )
-                else ...[hero, _listeningShelves()],
-                if (!busy && error == null && rows.isEmpty)
+                  ),
+                for (final row in rows.where((r) => r['kind'] == 'guest_chart'))
+                  homeRow(row),
+                if (preparingFirst)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: LinearProgressIndicator(
+                      minHeight: 2,
+                      semanticsLabel: 'Preparing personalized recommendations',
+                    ),
+                  ),
+                if (!preparingFirst && !busy && error == null && rows.isEmpty)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 24),
                     child: Column(
@@ -3483,21 +3564,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       ],
                     ),
                   ),
-                if (!desktopHome && selectedLane == 'all') ...[
-                  for (final row in groupRotationRows(rows, publicCards: _publicCollections))
-                    if (row['kind'] != 'featured_new_albums' &&
-                        (row['kind'] != 'recommended_albums' ||
-                            rows.any(
-                                (r) => r['kind'] == 'featured_new_albums')))
-                      Builder(
-                        builder: (_) => Padding(
-                          padding: const EdgeInsets.only(bottom: 16),
-                          child: homeRow(row),
-                        ),
-                      ),
-                  if (_communityLoaded || _communityUnavailable)
-                    _communityShelf(),
-                ] else if (selectedLane != 'all') ...[
+                if (selectedLane != 'all') ...[
                   homeRow({
                     'kind': 'discoveries',
                     'item_type': 'track',

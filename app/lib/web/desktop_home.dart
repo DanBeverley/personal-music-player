@@ -136,6 +136,14 @@ class _LiftState extends State<_Lift> {
       );
 }
 
+// Reserve real, hit-testable space on both sides so moving the pointer
+// between a card and its arrow never shifts the page or hides the control.
+double _railGutter(BuildContext context) => _window(context) < 600
+    ? 0
+    : _window(context) < 1190
+        ? 32
+        : 38;
+
 // The arrows share the row's hover and keyboard focus region. Keep the
 // controls out of hit testing when hidden so each visible tile stays usable.
 class _Arrows extends StatefulWidget {
@@ -166,6 +174,8 @@ class _ArrowsState extends State<_Arrows> {
   @override
   Widget build(BuildContext context) {
     final visible = over || focused;
+    final gutter = widget.move == null ? 0.0 : _railGutter(context);
+    final buttonSize = gutter == 0 ? 30.0 : gutter - 6;
     return MouseRegion(
       onEnter: (_) => update(hover: true),
       onExit: (_) => update(hover: false),
@@ -176,7 +186,10 @@ class _ArrowsState extends State<_Arrows> {
           alignment: Alignment.center,
           clipBehavior: Clip.none,
           children: [
-            widget.child,
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: gutter),
+              child: widget.child,
+            ),
             if (widget.move != null)
               for (final direction in [-1, 1])
                 Positioned(
@@ -194,10 +207,16 @@ class _ArrowsState extends State<_Arrows> {
                         shape: const CircleBorder(
                           side: BorderSide(color: Color(0x33ffffff)),
                         ),
-                        elevation: 6,
                         child: IconButton(
                           tooltip:
                               '${direction < 0 ? "Previous" : "Next"} ${widget.name}',
+                          padding: EdgeInsets.zero,
+                          style: IconButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: Size.square(buttonSize),
+                            maximumSize: Size.square(buttonSize),
+                            visualDensity: VisualDensity.standard,
+                          ),
                           onPressed: () => widget.move!(direction),
                           icon: Icon(
                             direction < 0
@@ -230,12 +249,14 @@ class _Rail extends StatefulWidget {
     this.rows = 1,
     this.gap = 16,
     this.rowGap = 0,
+    this.squareCover = false,
     this.initialPage = 0,
     this.onPage,
   });
   final String name;
   final int count, columns, rows, initialPage;
   final double height, gap, rowGap;
+  final bool squareCover;
   final Widget Function(int, double) item;
   final ValueChanged<int>? onPage;
   @override
@@ -281,13 +302,17 @@ class _RailState extends State<_Rail> {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
         builder: (context, bounds) {
-          final width = (bounds.maxWidth - widget.gap * (widget.columns - 1)) /
+          final gutter = pages > 1 ? _railGutter(context) : 0.0;
+          final width = (bounds.maxWidth -
+                  2 * gutter -
+                  widget.gap * (widget.columns - 1)) /
               widget.columns;
+          final rowHeight = widget.height + (widget.squareCover ? width : 0);
           return _Arrows(
             name: widget.name,
             move: pages > 1 ? move : null,
             child: SizedBox(
-              height: widget.rows * widget.height +
+              height: widget.rows * rowHeight +
                   (widget.rows - 1) * widget.rowGap +
                   14,
               child: PageView.builder(
@@ -304,7 +329,7 @@ class _RailState extends State<_Rail> {
                       for (int r = 0; r < widget.rows; r++) ...[
                         if (r > 0) SizedBox(height: widget.rowGap),
                         SizedBox(
-                          height: widget.height,
+                          height: rowHeight,
                           child: Row(
                             children: [
                               for (int c = 0; c < widget.columns; c++) ...[
@@ -454,21 +479,21 @@ class _Featured extends StatelessWidget {
     final wide = _window(context) > 1190;
     final scale = _scale(context);
     final multiple = albums.length > 1;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
-      child: ColoredBox(
-        color: NeatieDesign.raised,
-        child: _Arrows(
-          name: 'featured albums',
-          onHover: (v) {
-            state.hovering = v;
-            state._schedule();
-          },
-          move: multiple
-              ? (d) => state._go(
-                    state.index + d < 0 ? albums.length - 1 : state.index + d,
-                  )
-              : null,
+    return _Arrows(
+      name: 'featured albums',
+      onHover: (v) {
+        state.hovering = v;
+        state._schedule();
+      },
+      move: multiple
+          ? (d) => state._go(
+                state.index + d < 0 ? albums.length - 1 : state.index + d,
+              )
+          : null,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: ColoredBox(
+          color: NeatieDesign.raised,
           child: SizedBox(
             height: (wide
                     ? 284.0
@@ -527,8 +552,12 @@ class _Featured extends StatelessWidget {
                                   ),
                                 ),
                                 const SizedBox(height: 6),
-                                Text(_artist(item), maxLines: 1, overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w400)),
+                                Text(_artist(item),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w400)),
                                 const SizedBox(height: 14),
                                 _pill(
                                   'Play album',
@@ -684,7 +713,9 @@ Widget _desktopMix(
   List<String> filters,
   String? active,
   ValueChanged<String?> select,
+  bool loading,
 ) {
+  final count = matches.length + (loading ? 1 : 0);
   final widget = state.widget;
   final compact = state._compact;
   final scale = _scale(context);
@@ -693,7 +724,6 @@ Widget _desktopMix(
       final columns = compact
           ? (bounds.maxWidth < 850 ? 2 : 3)
           : math.max(2, ((bounds.maxWidth + 16) / 176).round());
-      final tile = (bounds.maxWidth - 16 * (columns - 1)) / columns;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -765,13 +795,15 @@ Widget _desktopMix(
           _Rail(
             key: ValueKey((active, compact)),
             name: 'recommendations',
-            count: matches.length,
+            count: count,
             columns: columns,
             rows: compact
-                ? math.min(4, (matches.length + columns - 1) ~/ columns)
+                ? math.min(4, (count + columns - 1) ~/ columns)
                 : 1,
-            height: compact ? 60 * scale : tile + 60 * scale,
+            height: 60 * scale,
+            squareCover: !compact,
             item: (i, width) {
+              if (i == matches.length) return const _MixLoadingTile();
               final item = matches[i];
               if (compact)
                 return _song(
@@ -902,6 +934,7 @@ Widget _desktopQuick(BuildContext context, _QuickPlayShelfState state) {
 class DesktopHome extends StatelessWidget {
   const DesktopHome({
     super.key,
+    this.mobile = false,
     required this.api,
     required this.rows,
     required this.featured,
@@ -932,8 +965,10 @@ class DesktopHome extends StatelessWidget {
   final ValueChanged<int> playLikes;
   final VoidCallback openLikes, shuffleLikes;
   final Widget Function(_Item) renderRow;
+  final bool mobile;
   @override
   Widget build(BuildContext context) {
+    if (mobile) return _MobileHome(this);
     final win = _window(context), scale = _scale(context);
     final gap = win > 1450
         ? win * .022
@@ -1149,33 +1184,59 @@ class DesktopHome extends StatelessWidget {
       );
     final pick = MusicApi.tracks(byKind['todays_pick']?['items']).firstOrNull;
     final albums = items('recommended_albums');
+    final paired = win > 1190 && pick != null && albums.isNotEmpty;
+    final pickSize = (win * .1).clamp(112.0, 174.0).toDouble();
+    final pickHeight = math.max(pickSize, 164 * scale) + 36;
     final library = [
-      if (pick != null) section('Today’s Pick', _pick(context, pick)),
+      if (pick != null)
+        section(
+          'Today’s Pick',
+          Padding(
+            padding: paired
+                ? const EdgeInsets.only(top: 8, bottom: 6)
+                : EdgeInsets.zero,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: paired ? pickHeight : 0),
+              child: _pick(context, pick, pickSize),
+            ),
+          ),
+        ),
       if (albums.isNotEmpty)
         section(
           'Recommended albums',
           LayoutBuilder(
             builder: (context, b) {
-              final columns = win <= 740 ? 3 : 4;
+              // Add columns on wide screens instead of enlarging the covers.
+              final cover = pickHeight - 58 * scale;
+              final available = b.maxWidth - 2 * _railGutter(context);
+              final columns =
+                  math.max(2, ((available + 16) / (cover + 16)).floor());
               return _Rail(
                 name: 'recommended albums',
                 count: albums.length,
                 columns: columns,
-                height:
-                    (b.maxWidth - 16 * (columns - 1)) / columns + 58 * scale,
+                height: pickHeight,
                 item: (i, w) {
                   final item = albums[i];
                   return InkWell(
+                    key: ValueKey('home-album-$i'),
                     onTap: () => open('album', item),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _Lift(_art(api, item, w, kind: 'album')),
-                        const SizedBox(height: 10),
-                        _line(_name(item)),
-                        const SizedBox(height: 4),
-                        _line(_artist(item), size: 12, muted: true),
-                      ],
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: SizedBox(
+                        width: math.min(w, cover),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _Lift(_art(api, item, math.min(w, cover),
+                                kind: 'album')),
+                            const SizedBox(height: 10),
+                            _line(_name(item)),
+                            const SizedBox(height: 4),
+                            _line(_artist(item), size: 12, muted: true),
+                          ],
+                        ),
+                      ),
                     ),
                   );
                 },
@@ -1188,11 +1249,27 @@ class DesktopHome extends StatelessWidget {
     if (library.isNotEmpty)
       parts.add(win > 1190 ? join(library, a: 12, b: 17) : stacked(library));
     final artists = items('recommended_artists');
-    final charts = _pair(
-      _placeholder(context, 'Trending now', false),
-      _placeholder(context, 'Viral on TikTok', true),
-      gap: gap,
-    );
+    final rising = MusicApi.tracks(items('trending'));
+    final charts = join([
+      if (rising.isNotEmpty)
+        section(
+          _trendTitle(rising),
+          _Rail(
+            name: 'rising',
+            count: rising.length,
+            columns: 1,
+            rows: 5,
+            height: 56 * scale,
+            item: (i, w) => Tooltip(
+              message: '${rising[i]['rise']?['reason'] ?? 'Climbing the charts'}',
+              child: _song(api, rising[i], () => onPlay(rising[i], rising, i),
+                  end: _heart(rising[i], isLiked(rising[i]), () => onLike(rising[i]))),
+            ),
+          ),
+          tap: () => openShelf(byKind['trending']!),
+        ),
+      _viralPreview(context),
+    ]);
     if (artists.isNotEmpty) {
       final artistSection = section(
         'Artists to explore',
@@ -1259,13 +1336,14 @@ class DesktopHome extends StatelessWidget {
     );
   }
 
-  Widget _pick(BuildContext context, _Item raw) {
+  Widget _pick(BuildContext context, _Item raw, double size) {
     final item = normalizeTrack(raw);
-    final size = (_window(context) * .1).clamp(112.0, 174.0).toDouble();
     final row = rows.firstWhere((r) => r['kind'] == 'todays_pick');
     return ClipRRect(
+      key: const ValueKey('home-pick'),
       borderRadius: BorderRadius.circular(14),
       child: Stack(
+        alignment: Alignment.centerLeft,
         children: [
           Positioned.fill(
             child: ImageFiltered(
@@ -1352,13 +1430,9 @@ class DesktopHome extends StatelessWidget {
   }
 
   // Temporary illustrative charts, deliberately detached from every playback source.
-  Widget _placeholder(BuildContext context, String title, bool viral) {
+  Widget _viralPreview(BuildContext context) {
+    const title = 'Viral on TikTok';
     const samples = [
-      ('Midnight Drive', 'Moon Garden'),
-      ('Sunrise', 'June Echo'),
-      ('Daydream', 'Soft Focus'),
-      ('Paper Planes', 'After Hours'),
-      ('Coastline', 'East Bay'),
       ('Take Me Back', 'The Wilds'),
       ('Good Days', 'Aster'),
       ('Northern Lights', 'Blue Cinema'),
@@ -1366,11 +1440,6 @@ class DesktopHome extends StatelessWidget {
       ('Wide Awake', 'Haze'),
     ];
     const covers = [
-      'indie-rock',
-      'classic-rock',
-      'electronic',
-      'metal',
-      'pop',
       'rock',
       'trending',
       'alternative-rock',
@@ -1385,7 +1454,7 @@ class DesktopHome extends StatelessWidget {
         for (int n = 0; n < 5; n++)
           Builder(
             builder: (context) {
-              final i = n + (viral ? 5 : 0);
+              final i = n;
               return SizedBox(
                 height: 56 * _scale(context),
                 child: Row(

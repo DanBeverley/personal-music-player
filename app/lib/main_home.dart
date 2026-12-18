@@ -1314,7 +1314,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       );
     }
 
-    if (isLoading && recState.rows.isEmpty) {
+    final starting = isLoading && recState.rows.isEmpty;
+    if (starting && recentTracks.isEmpty && likedTracks.isEmpty && visibleFrequentTracks.isEmpty) {
       return AnimatedSwitcher(
         duration: const Duration(milliseconds: 260),
         switchInCurve: Curves.easeOutCubic,
@@ -1352,6 +1353,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             onSearch: widget.onOpenSearchTab ?? focusSearch,
             onProfile: widget.onOpenProfileTab ?? _openAssistant,
           ),
+          if (starting)
+            const LinearProgressIndicator(
+              minHeight: 2,
+              semanticsLabel: 'Preparing personalized recommendations',
+            ),
           if (recState.hasRows && _feedPreparationIsActive(recState))
             _buildFeedPreparationStatus(recState),
           NeatieFeaturedAlbumHero(
@@ -1420,6 +1426,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               onViewAll: () =>
                   unawaited(_openRecommendationRow(laneDiscoveryRow)),
             ),
+          if (selectedTab == NeatieHomeTab.all)
+            for (final row in recState.rows.where((r) => r.kind == 'guest_chart')) ...[
+              const SizedBox(height: 18),
+              NeatieTrackStrip(
+                title: row.title,
+                tracks: row.items,
+                onPrime: (track) => _warmTrack(extractTrackId(track)),
+                onPlay: (track) => playTrack(track, row.items, row.title),
+                onMenuDetails: (track) =>
+                    unawaited(_openTrackDetails(track, extractTrackId(track))),
+                onAddToPlaylist: _addTrackToPlaylistFromMenu,
+                onStartStation: _startTrackStationFromMenu,
+                onViewAll: () => unawaited(_openRecommendationRow(row)),
+              ),
+            ],
           if (selectedTab == NeatieHomeTab.all && madeForYou.isNotEmpty) ...[
             const SizedBox(height: 18),
             NeatieMadeForYouRow(

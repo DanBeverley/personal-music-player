@@ -33,7 +33,7 @@ import 'playback_diagnostics.dart';
 import 'ui_performance.dart';
 import 'artwork_image.dart';
 
-const webBuild = '2026-12-16-reliability24';
+const webBuild = '2026-12-18-queue18';
 
 PreparationPolicy _browserPreparationPolicy() {
   final connection = web.window.navigator.getProperty<JSObject?>('connection'.toJS);
@@ -761,24 +761,10 @@ class _PlayerPageState extends State<_PlayerPage> {
         identical(history, _listeningHistory);
     try {
       final catalog = CatalogApi(api);
-      for (final event in history.pendingPlays.take(16)) {
-        if (!current()) return;
-        try {
-          await catalog.recordPlay(
-            Map<String, dynamic>.from(event['track'] as Map),
-            scope: expectedScope,
-            occurredAt: (event['occurred_at'] as num).toDouble(),
-            playKey: '${event['key']}',
-          );
-        } catch (_) {
-          failed = true;
-          break;
-        }
-      }
-      if (!current()) return;
-      // Also confirm writes whose HTTP acknowledgement was lost. The history
-      // response and its acknowledgements come from the same event snapshot.
+      // Retry unconfirmed events with the same keys and timestamps. Retire
+      // them only when the matching committed history snapshot confirms them.
       final payload = await catalog.history(
+        pendingPlays: history.pendingPlays,
         pendingPlayKeys: history.pendingPlayKeys,
       );
       if (!current() || payload['user_scope_id'] != expectedScope) return;
@@ -943,6 +929,13 @@ class _PlayerPageState extends State<_PlayerPage> {
     final name = (widget.auth.displayName ?? '').trim();
     final initials = name.isEmpty ? widget.auth.initial :
         name.split(RegExp(r'\s+')).take(2).map((part) => part.characters.first).join().toUpperCase();
+    if (!NeatieDesign.desktopHome(context)) {
+      return MobileHomeHeader(
+        initials: initials,
+        onSearch: _openSearch,
+        onAccount: () => _navigate(2),
+      );
+    }
     return SizedBox(
       height: width <= 940 ? 76 : 94,
       child: Padding(
@@ -1310,7 +1303,20 @@ class _PlayerPageState extends State<_PlayerPage> {
     final homeScope = scope;
     final pageChildren = <Widget>[
       if (scope == 'guest')
-        GuestHome(onSignIn: _showAccount, onSearch: () => _navigate(1))
+        GuestHome(
+          key: ValueKey(_guestHome.scopeId),
+          api: api,
+          load: () => _catalog.home(),
+          recent: GuestHomeState.jumpBackIn(
+            _guestHome.snapshots, _guestHome.frequentSnapshots,
+          ),
+          onPlay: (track) {
+            api.clearSearchContext();
+            unawaited(player.start(track));
+          },
+          onSignIn: _showAccount,
+          onSearch: () => _navigate(1),
+        )
       else
         CatalogScreen(
           key: ValueKey('home:$scope'),
@@ -1345,6 +1351,8 @@ class _PlayerPageState extends State<_PlayerPage> {
           savedAlbums: _savedAlbums,
           onSaveAlbum: _toggleSavedAlbum,
           homeSignalsReady: library == null || !library!.loading,
+          likesReady: library == null ||
+              (!library!.loading && library!.error == null),
         ),
       CatalogScreen(
         key: ValueKey('search:$scope'),
@@ -1473,7 +1481,7 @@ class _PlayerPageState extends State<_PlayerPage> {
                       if (desktopShell) _desktopSidebar()
                       else if (wide) _sidebar(desktop: desktop),
                       Expanded(child: Column(children: [
-                        if (desktopShell && tab == 0) _homeHeader() else _header(wide),
+                        if (tab == 0 && (desktopShell || !wide)) _homeHeader() else _header(wide),
                         Expanded(child: pages),
                       ])),
                     ]),

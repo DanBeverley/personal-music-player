@@ -13,6 +13,7 @@ class PlaybackMetrics {
   String _kind = 'selection';
   Stopwatch? _startup;
   Stopwatch? _stall;
+  double _stallPosition = 0;
   int _stallNumber = 0;
   bool _started = false;
   bool _succeeded = false;
@@ -34,7 +35,9 @@ class PlaybackMetrics {
   }
 
   void observe(String event, double position,
-      {required bool playing,
+      {int? readyState,
+      double? bufferedAhead,
+      required bool playing,
       required bool paused,
       required bool wantsPlayback}) {
     if (_attempt == null) return;
@@ -50,8 +53,13 @@ class PlaybackMetrics {
         _startup = null;
       }
       if (_stall case final stall?) {
+        final advanced = position - _stallPosition;
         _emit('stall_end',
-            duration: stall.elapsedMilliseconds, sequence: _stallNumber);
+            duration: stall.elapsedMilliseconds,
+            sequence: _stallNumber,
+            advancedMs: advanced.isFinite
+                ? (advanced * 1000).round().clamp(0, 3600000).toInt()
+                : null);
         _stall = null;
       }
     }
@@ -63,7 +71,14 @@ class PlaybackMetrics {
         (event == 'waiting' || event == 'stalled')) {
       _stall = Stopwatch()..start();
       _stallNumber++;
-      _emit('stall', sequence: _stallNumber);
+      _stallPosition = position;
+      _emit('stall',
+          sequence: _stallNumber,
+          browserEvent: event,
+          readyState: readyState,
+          bufferedMs: bufferedAhead != null && bufferedAhead.isFinite
+              ? (bufferedAhead * 1000).round().clamp(0, 86400000).toInt()
+              : null);
     }
     if (!_succeeded &&
         _history.observe(event,
@@ -93,7 +108,13 @@ class PlaybackMetrics {
     _startup = _stall = null;
   }
 
-  void _emit(String event, {int? duration, int? sequence}) {
+  void _emit(String event,
+      {int? duration,
+      int? sequence,
+      String? browserEvent,
+      int? readyState,
+      int? bufferedMs,
+      int? advancedMs}) {
     final attempt = _attempt;
     if (attempt == null) return;
     send({
@@ -102,6 +123,10 @@ class PlaybackMetrics {
       'kind': _kind,
       if (duration != null) 'duration_ms': duration.clamp(0, 3600000),
       if (sequence != null) 'sequence': sequence,
+      if (browserEvent != null) 'browser_event': browserEvent,
+      if (readyState != null) 'ready_state': readyState,
+      if (bufferedMs != null) 'buffered_ms': bufferedMs,
+      if (advancedMs != null) 'advanced_ms': advancedMs,
     });
   }
 }

@@ -53,12 +53,12 @@ class _GuestHomeState extends State<GuestHome> {
     try {
       final result = await widget.load();
       if (!mounted) return;
-      final rows = (result['rows'] as List? ?? const [])
-          .whereType<Map>()
-          .where((row) => row['kind'] == 'guest_chart')
-          .map((row) => Map<String, dynamic>.from(row))
-          .where((row) => MusicApi.tracks(row['items']).isNotEmpty)
-          .toList();
+      final rows = <Map<String, dynamic>>[];
+      for (final card in (result['cards'] as List? ?? const []).whereType<Map>()) {
+        final tracks = MusicApi.tracks(card['tracks']);
+        if (tracks.isEmpty) continue;
+        rows.add({'title': card['title'] ?? 'Popular now', 'items': tracks});
+      }
       unavailable = rows.isEmpty;
       if (rows.isNotEmpty) charts = rows;
     } catch (_) {
@@ -77,7 +77,7 @@ class _GuestHomeState extends State<GuestHome> {
       if (recent.isNotEmpty) ('Jump back in', recent),
       for (final row in charts)
         ('${row['title']}', MusicApi.tracks(row['items'])
-            .where((track) => seen.add(extractTrackId(track))).toList()),
+            .where((track) => seen.add(extractTrackId(track))).take(10).toList()),
     ];
     return RefreshIndicator(
       onRefresh: _refresh,

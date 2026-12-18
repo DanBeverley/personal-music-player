@@ -1306,7 +1306,7 @@ class _PlayerPageState extends State<_PlayerPage> {
         GuestHome(
           key: ValueKey(_guestHome.scopeId),
           api: api,
-          load: () => _catalog.home(),
+          load: _catalog.homePublicCollections,
           recent: GuestHomeState.jumpBackIn(
             _guestHome.snapshots, _guestHome.frequentSnapshots,
           ),

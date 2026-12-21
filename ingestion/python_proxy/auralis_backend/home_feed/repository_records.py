@@ -80,11 +80,7 @@ def _canonical_json(value: Mapping[str, Any] | list[Any]) -> str:
 
 
 def _content_hash(value: Mapping[str, Any]) -> str:
-    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256()
-    for fragment in encoder.iterencode(value):
-        digest.update(fragment.encode("utf-8"))
-    return digest.hexdigest()
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
 def _scope(value: str) -> str:

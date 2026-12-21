@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Tuple
 import re
@@ -67,7 +68,7 @@ def _normalize_string(text: str) -> str:
 
 
 def normalize_text(value: Any) -> str:
-    return _normalize_string(str(value or ""))
+    return _normalize_string(str(value)) if value else ""
 
 
 def music_genre_label(value: Any) -> str:
@@ -92,14 +93,15 @@ def _token_pattern(phrase: str) -> re.Pattern[str]:
 
 @composition_value(maxsize=16384)
 def _matches_token_phrase(text: str, phrase: str) -> bool:
-    return _token_pattern(phrase).search(text) is not None
-
-
-def _contains_token_phrase(text: str, phrase: Any) -> bool:
+    # Repeated lane checks can reuse the result before normalizing either input.
     normalized_text = normalize_text(text)
     normalized_phrase = normalize_text(phrase)
     return bool(normalized_text and normalized_phrase
-                and _matches_token_phrase(normalized_text, normalized_phrase))
+                and _token_pattern(normalized_phrase).search(normalized_text))
+
+
+def _contains_token_phrase(text: str, phrase: Any) -> bool:
+    return bool(text and phrase and _matches_token_phrase(str(text), str(phrase)))
 
 
 def track_id(track: Dict[str, Any] | None) -> str:
@@ -484,6 +486,25 @@ def normalize_track(server: Any, raw: Any) -> Dict[str, Any] | None:
 
 
 
+def _profile_track_reader(server, transform):
+    """Reuse exact repeats within one profile pass. Each lane owns its output."""
+    records = {}
+
+    def read(raw):
+        key = track_id(raw) if isinstance(raw, dict) else None
+        if not key:
+            return transform(server, raw)
+        cached = records.get(key)
+        if cached is not None and cached[0] == raw:
+            return deepcopy(cached[1])
+        result = transform(server, raw)
+        if result and len(records) < 256:
+            records[key] = (raw, deepcopy(result))
+        return result
+
+    return read
+
+
 def _add_candidate(
     server: Any,
     pool: List[DiscoveryCandidate],
@@ -494,8 +515,9 @@ def _add_candidate(
     score: float,
     reason: str,
     item_metadata: Dict[str, Any] | None = None,
+    read_profile=None,
 ) -> None:
-    track = normalize_track(server, raw)
+    track = read_profile(raw) if read_profile else normalize_track(server, raw)
     if track and item_metadata:
         track.update(item_metadata)
     if track:
@@ -532,7 +554,7 @@ def _add_candidate(
     )
 
 
-def _history_pool(server: Any, taste: TasteProfile) -> List[DiscoveryCandidate]:
+def _history_pool(server: Any, taste: TasteProfile, read_profile=None) -> List[DiscoveryCandidate]:
     pool: List[DiscoveryCandidate] = []
     seen: set[str] = set()
     weighted_sources = (
@@ -549,6 +571,7 @@ def _history_pool(server: Any, taste: TasteProfile) -> List[DiscoveryCandidate]:
                 pool,
                 seen,
                 track,
+                read_profile=read_profile,
                 source="history",
                 score=max(base_score - (index * 0.035), 0.5),
                 reason=reason,
@@ -556,7 +579,7 @@ def _history_pool(server: Any, taste: TasteProfile) -> List[DiscoveryCandidate]:
     return pool
 
 
-def _profile_spine_pool(server: Any, taste: TasteProfile) -> List[DiscoveryCandidate]:
+def _profile_spine_pool(server: Any, taste: TasteProfile, read_profile=None) -> List[DiscoveryCandidate]:
     """Stable long-term candidate backbone.
 
     Cold launch should not be controlled by only the latest seed track. This
@@ -580,6 +603,7 @@ def _profile_spine_pool(server: Any, taste: TasteProfile) -> List[DiscoveryCandi
                 pool,
                 seen,
                 track,
+                read_profile=read_profile,
                 source="profile_spine",
                 score=max(base_score - (index * 0.025), 0.8),
                 reason=reason,
@@ -856,6 +880,7 @@ def _album_segment_pools(albums: Iterable[DiscoveryCandidate]) -> Dict[str, List
 
 
 def _enrich_taste_tracks(server: Any, taste: TasteProfile) -> None:
+    enrich = _profile_track_reader(server, _enrich_track_features)
     for field_name in (
         "recent_tracks",
         "top_tracks",
@@ -869,7 +894,7 @@ def _enrich_taste_tracks(server: Any, taste: TasteProfile) -> None:
             taste,
             field_name,
             [
-                _enrich_track_features(server, dict(track))
+                enrich(dict(track))
                 for track in tracks or []
                 if isinstance(track, dict)
             ],
@@ -983,11 +1008,12 @@ def build_candidate_pools(
 ) -> Tuple[Dict[str, List[DiscoveryCandidate]], Dict[str, int], Dict[str, int]]:
     provider_timings: Dict[str, int] = {}
     _enrich_taste_tracks(server, taste)
+    read_profile = _profile_track_reader(server, normalize_track)
     history_started = time.perf_counter()
-    history = _history_pool(server, taste)
+    history = _history_pool(server, taste, read_profile)
     provider_timings["history"] = int((time.perf_counter() - history_started) * 1000)
     profile_spine_started = time.perf_counter()
-    profile_spine = _profile_spine_pool(server, taste)
+    profile_spine = _profile_spine_pool(server, taste, read_profile)
     provider_timings["profile_spine"] = int((time.perf_counter() - profile_spine_started) * 1000)
 
     raw_pools = dict(materialized_supply.pools or {})

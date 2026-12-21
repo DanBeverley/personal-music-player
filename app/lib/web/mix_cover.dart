@@ -8,6 +8,39 @@ class MixCoverDesign {
   final String asset, heading;
   final String? number, caption;
 
+  // Existing shared R2 assets, independent of the tracks in this edition.
+  static const _covers = {
+    '2000s': 'c55bb3091fa9e7e45857779b4b9347e3',
+    'alternative rock': '24fe0730d862c0f21564217856beafce',
+    'classic rock': '5b24607831f7736cea7edb8e4b6caf27',
+    'electronic': '79824fc22b80092e10bbd63f8fc8db29',
+    'electropop': '23360ccc02888577276f57898f0157c5',
+    'k-pop': 'e2b83f8b717f7010233f765d4a3ff21e',
+    'pop': '38b07e404fd33c6d2af98019648a7850',
+    'progressive rock': 'b0c4e2fab0c8277fc2d47bf7d50b9686',
+    'r&b': 'fac80bfa2a00e394ed816eb0d7d7f5e0',
+    'rap': '9ba5dba1e84db0889e2f79c6a60c983b',
+    'rock': 'e7def0ac0c78cb2c8ecac3fe05ddc12b',
+  };
+
+  static String? sharedUrl(Map<String, dynamic> item) {
+    if ('${item['id']}'.startsWith('home-chart:')) return null;
+    for (final raw in [item['mix_theme_tag'], item['mix_theme'], item['title']]) {
+      if (raw is! String) continue;
+      final key = raw.trim().toLowerCase().replaceFirst(RegExp(r' mix$'), '');
+      final token = _covers[switch (key) {
+        'hip-hop' || 'hip hop' => 'rap',
+        'rnb' => 'r&b',
+        'in rotation' => 'electropop',
+        'discovery' => 'progressive rock',
+        'quiet picks' => 'electronic',
+        _ => key,
+      }];
+      if (token != null) return '/entity_artwork/$token?size=384';
+    }
+    return null;
+  }
+
   static const _genres = {
     'rock': 'rock',
     'electronic': 'electronic',

@@ -79,3 +79,31 @@ def remember_selected_query(server: Any, *, user_scope_id: str, query: str,
         return True
     finally:
         connection.close()
+
+
+def selected_index(server, scope, query, tracks):
+    """Find the latest explicit choice inside the current inventory only."""
+    key = _query_key(query)
+    if not scope or scope.startswith("guest") or scope == "anonymous" or len(key) < 3 or not tracks:
+        return None
+    from contextlib import closing
+    import sqlite3
+    try:
+        with closing(open_recommendation_store_connection(server)) as db:
+            row = db.execute(
+                """SELECT entity_key, json_extract(payload_json, '$.selected_id')
+                   FROM search_query_memory
+                   WHERE user_scope_id=? AND query_key=? AND entity_type='track'
+                     AND json_extract(payload_json, '$.source')=?
+                   ORDER BY updated_at DESC, entity_key LIMIT 1""",
+                (scope, key, SOURCE),
+            ).fetchone()
+    except (sqlite3.Error, OSError, AttributeError):
+        return None
+    if row:
+        identities = {str(v) for v in row if v}
+        for index, item in enumerate(tracks):
+            if identities.intersection(str(item[k]) for k in
+                    ("canonical_recording_id", "recording_id", "id", "track_key") if item.get(k)):
+                return index
+    return None

@@ -72,9 +72,9 @@ class CatalogApi {
       NewReleasesSnapshot.fromJson(await api.get('/new_releases?limit=120',
           timeout: const Duration(seconds: 12)));
 
-  Future<Map<String, dynamic>> homePublicCollections() =>
+  Future<Map<String, dynamic>> homePublicCollections({bool background = false}) =>
       api.get('/charts?home_collections=true&country=ALL',
-          timeout: const Duration(seconds: 6));
+          timeout: Duration(seconds: background ? 12 : 6));
 
   Future<Map<String, dynamic>> search(
     String query, {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:archive/archive.dart' show GZipEncoder, GZipDecoder;
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent, ScrollDirection;
@@ -108,6 +109,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
   final query = TextEditingController();
   final _inputFocus = FocusNode(debugLabel: 'Catalog search');
   final _catalogScroll = ScrollController();
+  // Never let nested rails read the vertical list's saved pixel offset.
+  final _shelfStorage = PageStorageBucket();
   FocusNode get _activeInputFocus => widget.searchFocus ?? _inputFocus;
   Map<String, dynamic> data = {}, pagination = {};
   final List<({String type, Map<String, dynamic> item})> extras = [];
@@ -146,7 +149,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
   List<VoidCallback>? _openingUpdates;
   List<Map<String, dynamic>> _savedLikes = const [];
   List<Map<String, dynamic>> get _homeLikes =>
-      widget.home && !widget.likesReady && widget.likedTracks.isEmpty
+      widget.home && (_openingUpdates != null || (!widget.likesReady && widget.likedTracks.isEmpty))
           ? _savedLikes
           : widget.likedTracks;
   List<Map<String, dynamic>> _publicCollections = const [];
@@ -156,6 +159,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
   int _quickPlayPage = 0;
   bool _showingQuickPreview = false;
   Set<String> _eligibleKnown = const {};
+  bool _checkedOlderPlays = false;
   DateTime? _familiarRequestedAt;
   Timer? _familiarRetry;
   bool _familiarPending = false;
@@ -231,17 +235,18 @@ class _CatalogScreenState extends State<CatalogScreen> {
   }
 
   Future<void> _openHome() async {
-    // Never block an empty screen on optional shelves. When an edition is
-    // already visible, swap the first set of responses together in one frame.
+    // Keep restored rows stable while the initial reads finish together.
     final scope = widget.api.homeRequestScopeId;
-    if (_homeSavedAt != null) _openingUpdates = [];
+    final batch = _openingUpdates = <VoidCallback>[];
+    // Each request has its own network timeout. A separate UI timeout used
+    // to split this batch and commit every late shelf independently.
     await Future.wait([
       load(),
       _loadPublicCollections(),
       _loadHomeFamiliar(),
       _loadCommunityPicks(),
     ]);
-    if (!mounted || scope != widget.api.homeRequestScopeId) return;
+    if (!mounted || scope != widget.api.homeRequestScopeId || !identical(batch, _openingUpdates)) return;
     final updates = _openingUpdates;
     _openingUpdates = null;
     if (updates == null) return;
@@ -268,7 +273,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     _publicCollectionsPending = true;
     var delay = const Duration(seconds: 45);
     try {
-      final result = await catalog.homePublicCollections();
+      final result = await catalog.homePublicCollections(background: _homeSavedAt != null);
       if (!mounted) return;
       if (result['country'] == 'ALL') {
         final cards = {for (final card in maps(result['cards'])) card['id']: card};
@@ -293,11 +298,28 @@ class _CatalogScreenState extends State<CatalogScreen> {
     }
   }
 
+  bool _completeHome(Map<String, dynamic> feed, List<Map<String, dynamic>> quick,
+      List<Map<String, dynamic>> charts, bool preview) {
+    if (preview || charts.isEmpty || feed['feed_action'] == 'served_public' ||
+        feed['feed_action'] == 'preparing_initial') return false;
+    final shelves = _visibleHomeRows(feed)
+        .where((row) => maps(row['items']).isNotEmpty)
+        .map((row) => row['kind']).toSet();
+    if (shelves.length < 2) return false;
+    final hasHistory = maps(feed['rows']).any((row) =>
+        (row['kind'] == 'last_played' || row['kind'] == 'frequently_listened') &&
+        maps(row['items']).isNotEmpty);
+    return quick.isNotEmpty || (!hasHistory && widget.api.knownTracks.isEmpty);
+  }
+
   void _restoreHome() {
     try {
       final stored = widget.homeStore?.read();
       if (stored == null) return;
-      final entry = jsonDecode(stored) as Map<String, dynamic>;
+      final raw = stored.startsWith('gzip:')
+          ? utf8.decode(GZipDecoder().decodeBytes(base64Decode(stored.substring(5))))
+          : stored;
+      final entry = jsonDecode(raw) as Map<String, dynamic>;
       if (entry['schema'] != 2 || entry['scope'] != widget.api.homeRequestScopeId) {
         return;
       }
@@ -311,6 +333,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
       final quick = maps(entry['quick']);
       final likes = maps(entry['likes']);
       final cards = maps(entry['collections']);
+      if (!_completeHome(feed, quick, cards, entry['preview'] == true)) return;
       final community = maps(entry['community']);
       final edition = entry['communityEdition'] as int?;
       data = feed;
@@ -351,20 +374,22 @@ class _CatalogScreenState extends State<CatalogScreen> {
   }) {
     final rows = _visibleHomeRows(feed);
     final history = maps(feed['rows']);
-    final live = widget.homeSignals?.call()['listening_history_available'] == true;
-    final recentTracks = live || (!_hasHomeRows(feed) && recent.isNotEmpty) ? recent : maps(history
+    final live = _openingUpdates == null && widget.homeSignals?.call()['listening_history_available'] == true;
+    final recentTracks = live || (_openingUpdates == null && !_hasHomeRows(feed) && recent.isNotEmpty) ? recent : maps(history
         .where((row) => row['kind'] == 'last_played').firstOrNull?['items']);
     final frequentTracks = live ? frequent : maps(history
         .where((row) => row['kind'] == 'frequently_listened').firstOrNull?['items']);
-    final tracks = GuestHomeState.jumpBackIn(recentTracks, frequentTracks);
+    final guest = widget.api.userScopeId == 'guest';
+    final tracks = guest ? GuestHomeState.jumpBackIn(recentTracks, frequentTracks)
+        : recentRecordings(recentTracks);
     if (tracks.isNotEmpty) {
       rows.add({'id': 'jump_back_in', 'kind': 'jump_back_in',
-        'title': 'Jump back in', 'items': tracks, 'item_type': 'track'});
+        'title': guest ? 'Jump back in' : 'Recently played', 'items': tracks, 'item_type': 'track'});
     }
     final occupied = tracks.map(GuestHomeState.recordingIdentity).toSet();
     final rediscovered = _rediscoverCandidates().where((track) =>
         _eligibleKnown.contains(extractTrackId(track)) &&
-        !occupied.contains(GuestHomeState.recordingIdentity(track))).take(8).toList();
+        !occupied.contains(GuestHomeState.recordingIdentity(track))).take(48).toList();
     if (rediscovered.length >= 3) {
       rows.add({'id': 'rediscover', 'kind': 'rediscover',
         'title': 'Rediscover', 'items': rediscovered, 'item_type': 'track'});
@@ -392,8 +417,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
     final now = widget.api.clock();
     // History and likes finish independently on the first entry. A broader
     // history can fill a shelf that the initial, smaller request could not.
-    final canFillEmptyShelf = (_quickPlay.isEmpty || _showingQuickPreview) &&
-        known.length > _lastKnownCount;
+    final old = _rediscoverCandidates().take(48).toList();
+    final canFillEmptyShelf = ((_quickPlay.isEmpty || _showingQuickPreview) &&
+        known.length > _lastKnownCount) || (!_checkedOlderPlays && old.isNotEmpty);
     if (_familiarRequestedAt case final previous?
         when !invalidate && !retry && !canFillEmptyShelf) {
       if (now.difference(previous) < const Duration(minutes: 10)) return;
@@ -406,34 +432,37 @@ class _CatalogScreenState extends State<CatalogScreen> {
     final scope = widget.api.userScopeId;
     bool current() =>
         mounted && request == _familiarRequest && scope == widget.api.userScopeId;
-    if (invalidate) {
+    if (invalidate && _homeSavedAt == null) {
       _quickPlay = const [];
       _showingQuickPreview = false;
       _eligibleKnown = const {};
     }
     // Reserve space for older favourites even when the recent list is full.
-    final old = _rediscoverCandidates().take(12).toList();
     final ids = <String?>{};
     final evidence = [
-      ...known.take(36), ...old, ...known.skip(36),
+      ...known.take(36), ...old.take(12), ...known.skip(36),
     ].where((track) => ids.add(extractTrackId(track))).take(48).toList();
-    if (!retry && _quickPlay.isEmpty) {
+    if (!retry && _quickPlay.isEmpty && widget.homeStore == null && !_hasHomeRows(data)) {
       unawaited(widget.api.familiar(known: evidence, limit: 8, quickPreview: true)
           .then<void>((preview) {
         if (!current() || !homeActive || _quickPlay.isNotEmpty ||
             preview.tracks.isEmpty) return;
-        setState(() {
-          _quickPlay = preview.tracks;
-          _showingQuickPreview = true;
-        });
+        // A non-persistent first visit may have no other playable content.
+        if (!_hasHomeRows(data)) {
+          setState(() {
+            _quickPlay = preview.tracks;
+            _showingQuickPreview = true;
+          });
+        }
         _scheduleSnapshot();
       }, onError: (Object _, StackTrace __) {}));
     }
     try {
-      final result = await widget.api.familiar(known: evidence, limit: 64);
+      final result = await widget.api.familiar(known: evidence, rediscover: old, limit: 64);
       if (!current()) return;
       _updateShelf(() {
         if (!current()) return;
+        _checkedOlderPlays = old.isNotEmpty;
         _eligibleKnown = result.eligibleKnown;
         if (result.tracks.isNotEmpty) {
           _quickPlay = result.tracks;
@@ -456,8 +485,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
     } finally {
       if (current()) {
         _familiarPending = false;
-        if ((_quickPlay.isEmpty || _showingQuickPreview) &&
-            widget.api.knownTracks.length > _lastKnownCount) {
+        if (((_quickPlay.isEmpty || _showingQuickPreview) &&
+            widget.api.knownTracks.length > _lastKnownCount) ||
+            (old.isEmpty && !_checkedOlderPlays && _rediscoverCandidates().isNotEmpty)) {
           unawaited(_loadHomeFamiliar());
         }
       }
@@ -670,6 +700,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
     // A public starter is useful on first launch. It must not displace an
     // already available personal edition while a fresh one is prepared.
     if (_homeSavedAt != null && feed['feed_action'] == 'served_public') return;
+    if (_completeHome(data, _quickPlay, _publicCollections, _showingQuickPreview) &&
+        !_completeHome(feed, _quickPlay, _publicCollections, _showingQuickPreview)) return;
     // Do not cache a partial starter over a complete, current edition.
     if (_homeSavedAt != null &&
         widget.api.clock().difference(_homeSavedAt!) < const Duration(hours: 24) &&
@@ -705,11 +737,18 @@ class _CatalogScreenState extends State<CatalogScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _snapshotScheduled = false;
       if (!mounted || scope != widget.api.homeRequestScopeId ||
-          _publicStarter || !_hasHomeRows(data)) return;
+          _openingUpdates != null || _publicStarter || !_hasHomeRows(data)) return;
       try {
         // The timestamp belongs to the feed. A chart refresh must not keep
         // yesterday's recommendations alive indefinitely. Never skip a row
         // to meet the size bound or replace the prior value on quota errors.
+        final signals = widget.homeSignals?.call();
+        final synced = signals?['listening_history_available'] == true;
+        final recent = maps(signals?['last_played_tracks'] ?? signals?['recent_track_snapshots']);
+        final frequent = maps(signals?['top_track_snapshots']);
+        if (!_completeHome(data, _quickPlay, _publicCollections, _showingQuickPreview) ||
+            (!widget.likesReady && _savedLikes.isEmpty) ||
+            ((recent.isNotEmpty || frequent.isNotEmpty) && _quickPlay.isEmpty)) return;
         final entry = jsonEncode({
           'schema': 2,
           'scope': scope,
@@ -719,9 +758,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
             'feed_version': _homeVersion(data),
             'rows': [
               ..._visibleHomeRows(data),
-              ...maps(data['rows']).where((row) =>
-                  row['kind'] == 'last_played' ||
-                  row['kind'] == 'frequently_listened'),
+              if (synced) ...[
+                {'kind': 'last_played', 'items': recent.take(32).toList()},
+                {'kind': 'frequently_listened', 'items': frequent.take(32).toList()},
+              ] else
+                ...maps(data['rows']).where((row) =>
+                    row['kind'] == 'last_played' ||
+                    row['kind'] == 'frequently_listened'),
             ],
           },
           'quick': _quickPlay,
@@ -732,7 +775,12 @@ class _CatalogScreenState extends State<CatalogScreen> {
           'community': _communityPicks,
           'communityEdition': _communityVisibleEdition,
         });
-        if (entry.length <= _homeStoreLimit) store.write(entry);
+        if (entry.length <= _homeStoreLimit) {
+          store.write(entry);
+        } else if (entry.length <= 8 * _homeStoreLimit) {
+          final packed = base64Encode(GZipEncoder().encode(utf8.encode(entry), level: 1));
+          if (packed.length <= _homeStoreLimit) store.write('gzip:$packed');
+        }
       } catch (_) {
         // A full or unavailable cache must not prevent Home from opening.
       }
@@ -963,7 +1011,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     super.didUpdateWidget(old);
     if (widget.home && widget.likesReady &&
         (!old.likesReady || !listEquals(widget.likedTracks, old.likedTracks))) {
-      _savedLikes = const [];
+      if (_openingUpdates == null) _savedLikes = const [];
       _scheduleSnapshot();
     }
     if (widget.home && homeActive && (!old.active || !old.foreground)) {
@@ -1125,7 +1173,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
 
   String _homeType(Map<String, dynamic> row) {
     final declared = '${row['item_type'] ?? ''}'.trim().toLowerCase();
-    if (const {'track', 'album', 'artist', 'mix', 'radio'}.contains(declared))
+    if (const {'track', 'album', 'artist', 'mix', 'radio', 'community'}.contains(declared))
       return declared;
     final kind = '${row['kind'] ?? row['id'] ?? ''}'.trim().toLowerCase();
     if (kind == 'featured_new_albums' || kind == 'recommended_albums')
@@ -1202,7 +1250,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       if ('${item['subtitle'] ?? ''}'.isNotEmpty) '${item['subtitle']}',
                       if (collection.isNotEmpty) '${collection.length} songs',
                     ].join(' · '),
-      onOpen: collection.isNotEmpty || _homeDetailId(item, kind).isNotEmpty
+      onOpen: kind == 'community' ? () => _openCommunityPlaylist(item)
+          : collection.isNotEmpty || _homeDetailId(item, kind).isNotEmpty
           ? () => _openHomeItem(kind, item)
           : null,
       onPlay: collection.isEmpty
@@ -1299,6 +1348,11 @@ class _CatalogScreenState extends State<CatalogScreen> {
 
   void _playHomeShelfTrack(Map<String, dynamic>? row,
       List<Map<String, dynamic>> tracks, int index, String title) {
+    if (row?['kind'] == 'quick_play') {
+      widget.api.clearSearchContext();
+      unawaited(widget.player.startFamiliar(tracks[index]));
+      return;
+    }
     if (const {
       'jump_back_in', 'rediscover', 'quiet_picks', 'because_you_played',
     }.contains(row?['kind'] ?? row?['id'])) {
@@ -1746,7 +1800,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
     } catch (_) {
       if (mounted && version == generation)
         setState(() {
-          error = 'Could not load ${widget.home ? 'Home' : 'search'}. Please retry.';
+          // Keep an intact edition on screen during a background retry.
+          error = widget.home && _homeSavedAt != null && _hasHomeRows(data)
+              ? null
+              : 'Could not load ${widget.home ? 'Home' : 'search'}. Please retry.';
           if (!widget.home && displayedQuery != submittedQuery) data = {};
         });
       if (widget.home) _scheduleHomeRetry(version);
@@ -2410,6 +2467,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
       initialPage: _quickPlayPage,
       onPageChanged: (page) => _quickPlayPage = page,
       onMenu: _trackOptions,
+      onExpand: () => _openHomeShelf({'kind':'quick_play','title':'Quick Play',
+          'items': _quickPlay, 'item_type':'track'}),
       onPlayAll: _showingQuickPreview ? null : () {
         widget.api.clearSearchContext();
         unawaited(widget.player.startQueue(
@@ -2953,9 +3012,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
       key: ValueKey((widget.api.userScopeId, row['id'], tracks.map(extractTrackId).join('|'))),
       api: widget.api,
       title: _moreLikeTitle,
+      onExpand: (items) => _openHomeShelf({...row,'items':items,'has_more':false}),
       tracks: tracks,
       anchors: [
         ...?widget.listeningHistory?.call(),
+        for (final history in maps(data['rows']))
+          if (const {'last_played', 'frequently_listened'}.contains(history['kind']))
+            ...MusicApi.tracks(history['items']),
         ...widget.api.knownTracks,
         ...widget.likedTracks,
       ],
@@ -3526,7 +3589,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                 ),
               if (widget.home) ...[
                 if (selectedLane == 'all')
-                  DesktopHome(
+                  PageStorage(bucket: _shelfStorage, child: DesktopHome(
                     api: widget.api,
                     rows: homeRows,
                     mobile: !desktopHome,
@@ -3546,7 +3609,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     shuffleLikes: likedShelf.onShuffle,
                     renderRow: homeRow,
                     openShelf: _openHomeShelf,
-                  ),
+                  )),
                 for (final row in rows.where((r) => r['kind'] == 'guest_chart'))
                   homeRow(row),
                 if (preparingFirst)

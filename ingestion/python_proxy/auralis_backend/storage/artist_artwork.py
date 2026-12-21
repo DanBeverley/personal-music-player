@@ -94,7 +94,7 @@ _ENTITY_PENDING_LOCK = threading.Lock()
 _TOKEN_RE = re.compile(r"^[a-f0-9]{32}$")
 _SOURCE_RETRY_SECONDS = 6 * 60 * 60
 _ENTITY_SOURCE_ATTEMPT_LIMIT = 4
-# SHA-256 of the inspected 174px/300px Last.fm star PNG responses.
+# SHA-256 of the inspected 174px/300px placeholder star PNG responses.
 _PLACEHOLDER_IMAGE_HASHES = {
     "2e751fc6de153bcb0070857465fdd1622aece7604496a4ebdef69b02bac5d8c9",
     "fad5bb8e6aadc987246977682d7b85fd841fc5ff048b955df4837189beacffcf",

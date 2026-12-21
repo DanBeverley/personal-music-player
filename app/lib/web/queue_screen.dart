@@ -32,8 +32,8 @@ class QueueScreen extends StatefulWidget {
     this.onExcludeRecommendation,
     this.isLiked,
     this.likesListenable,
+    this.indices,
     this.active = true,
-    this.filter = '',
   });
   final WebPlayer player;
   final Future<void> Function(Map<String, dynamic>) onLike;
@@ -42,8 +42,8 @@ class QueueScreen extends StatefulWidget {
   final void Function(Map<String, dynamic>, bool)? onExcludeRecommendation;
   final bool Function(Map<String, dynamic>)? isLiked;
   final Listenable? likesListenable;
+  final List<int>? indices;
   final bool active;
-  final String filter;
   @override
   State<QueueScreen> createState() => _QueueScreenState();
 }
@@ -86,9 +86,7 @@ class _QueueScreenState extends State<QueueScreen> {
       widget.player.addListener(_playerChanged);
     }
     _queueState = _stamp;
-    if (widget.filter != old.filter && _scroll.hasClients) {
-      _scroll.jumpTo(0);
-    } else if (widget.active && (!old.active || old.player != widget.player)) {
+    if (widget.active && (!old.active || old.player != widget.player)) {
       _focusCurrent();
     }
   }
@@ -101,12 +99,11 @@ class _QueueScreenState extends State<QueueScreen> {
   void _focusCurrent() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
-          widget.filter.isNotEmpty ||
           !widget.active ||
           !_scroll.hasClients ||
           widget.player.queue.isEmpty) return;
       final position = _scroll.position;
-      final offset = widget.player.index * _rowHeight(context);
+      final offset = (widget.indices?.indexOf(widget.player.index) ?? widget.player.index) * _rowHeight(context);
       _positioning = true;
       _scroll.jumpTo(offset.clamp(0.0, position.maxScrollExtent));
       _positioning = false;
@@ -134,9 +131,8 @@ class _QueueScreenState extends State<QueueScreen> {
       OverscrollNotification(:final overscroll) => overscroll,
       _ => 0.0,
     };
-    if (widget.active &&
+    if (widget.indices == null && widget.active &&
         !_positioning &&
-        widget.filter.isEmpty &&
         notification.depth == 0 &&
         _dragRevision == null &&
         advance > 0 &&
@@ -151,17 +147,6 @@ class _QueueScreenState extends State<QueueScreen> {
   @override
   Widget build(BuildContext context) {
     final player = widget.player, revision = player.queueRevision;
-    final query = widget.filter.trim().toLowerCase();
-    final matches = [
-      for (final (i, track) in player.queue.indexed)
-        if (query.isNotEmpty &&
-            [
-              track['title'],
-              track['artist'],
-              track['channel']
-            ].any((v) => v?.toString().toLowerCase().contains(query) ?? false))
-          i,
-    ];
     return ScrollConfiguration(
       behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
       child: NotificationListener<ScrollNotification>(
@@ -178,43 +163,33 @@ class _QueueScreenState extends State<QueueScreen> {
                   ),
                 ),
               )
-            else if (query.isNotEmpty)
-              if (matches.isEmpty)
-                const SliverToBoxAdapter(
-                    child: Text('No matching songs in this queue.'))
-              else
-                SliverFixedExtentList.builder(
-                    itemExtent: _rowHeight(context),
-                    itemCount: matches.length,
-                    itemBuilder: (_, i) =>
-                        _tile(matches[i], revision, drag: false))
             else
               SliverPadding(
                 padding: EdgeInsets.zero,
                 sliver: SliverReorderableList(
                   proxyDecorator: (child, _, __) =>
                       Material(elevation: 4, child: child),
-                  itemCount: player.queue.length,
+                  itemCount: widget.indices?.length ?? player.queue.length,
                   itemExtent: _rowHeight(context),
                   onReorderStart: (_) => _dragRevision = player.queueRevision,
                   onReorderItem: (from, to) {
                     if (from != to)
                       _edited(
                         player.moveQueueItem(
-                          from,
-                          to,
+                          widget.indices?[from] ?? from,
+                          widget.indices?[to] ?? to,
                           revision: _dragRevision ?? revision,
                         ),
                       );
                     _dragRevision = null;
                   },
-                  itemBuilder: (context, at) => _tile(at, revision, drag: true),
+                  itemBuilder: (context, at) => _tile(widget.indices?[at] ?? at, revision, at),
                 ),
               ),
             SliverToBoxAdapter(
               child: Column(
                 children: [
-                  _QueueSupplyStatus(player: player),
+                  if (widget.indices == null) _QueueSupplyStatus(player: player),
                   if (player.storageError != null)
                     Padding(
                       padding: const EdgeInsets.all(8),
@@ -229,7 +204,7 @@ class _QueueScreenState extends State<QueueScreen> {
     );
   }
 
-  Widget _tile(int at, int revision, {required bool drag}) {
+  Widget _tile(int at, int revision, int visibleIndex) {
     final player = widget.player, track = widget.player.queue[at];
     final active = at == player.index;
     final title = '${track['title'] ?? 'Untitled song'}';
@@ -277,13 +252,7 @@ class _QueueScreenState extends State<QueueScreen> {
                                           fontSize: 13,
                                           color: NeatieDesign.muted)))),
                     if (compact) const SizedBox(width: 6),
-                    if (drag && !active)
-                      Tooltip(
-                          message: 'Drag to reorder',
-                          child: ReorderableDelayedDragStartListener(
-                              index: at, child: cover))
-                    else
-                      cover,
+                    cover,
                     const SizedBox(width: 10),
                     Expanded(
                         child: Column(
@@ -322,6 +291,25 @@ class _QueueScreenState extends State<QueueScreen> {
                       onPressed: () => unawaited(widget.onLike(track)),
                     ),
                     if (!compact) const SizedBox(width: 8),
+                    SizedBox.square(
+                        dimension: 44,
+                        child: active
+                            ? (compact
+                                ? const Icon(Icons.graphic_eq_rounded,
+                                    size: 20, color: NeatieDesign.accent)
+                                : null)
+                            : Tooltip(
+                                message: 'Drag to reorder $title',
+                                child: MouseRegion(
+                                    cursor: SystemMouseCursors.grab,
+                                    child: ReorderableDragStartListener(
+                                        index: visibleIndex,
+                                        child: const ColoredBox(
+                                            color: Colors.transparent,
+                                            child: Icon(
+                                                Icons.drag_handle_rounded,
+                                                color: NeatieDesign.muted,
+                                                size: 21)))))),
                     PopupMenuButton<VoidCallback>(
                       tooltip: 'Queue options for $title',
                       icon: const Icon(Icons.more_horiz,

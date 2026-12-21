@@ -1,6 +1,14 @@
 import '../logic/track_metadata.dart';
 import 'guest_home_state.dart';
 
+List<Map<String, dynamic>> recentRecordings(Iterable<Map<String, dynamic>> tracks) {
+  final seen = <String>{};
+  final sources = <String>{};
+  return tracks.where((t) => extractTrackId(t) != null && t['playable'] != false &&
+      sources.add(extractTrackId(t)!) &&
+      seen.add(GuestHomeState.recordingIdentity(t))).take(30).toList();
+}
+
 List<Map<String, dynamic>> rediscoverTracks({
   required Iterable<Map<String, dynamic>> history,
   required Iterable<Map<String, dynamic>> likes,
@@ -19,7 +27,7 @@ List<Map<String, dynamic>> rediscoverTracks({
     }
   }
   final cutoff = now.subtract(const Duration(days: 30)).millisecondsSinceEpoch / 1000;
-  return newest.values.where((track) =>
+  final ranked = newest.values.where((track) =>
       lastPlayed(track) > 0 && lastPlayed(track) <= cutoff &&
       (liked.contains(GuestHomeState.recordingIdentity(track)) ||
           (track['play_count'] as num? ?? 0) >= 2)).toList()
@@ -28,6 +36,12 @@ List<Map<String, dynamic>> rediscoverTracks({
           .compareTo(a['play_count'] as num? ?? 0);
       return byPlays != 0 ? byPlays : lastPlayed(b).compareTo(lastPlayed(a));
     });
+  if (ranked.length < 2) return ranked;
+  // Advance a preview at a time. Use a smaller stride for short histories.
+  final day = now.toUtc().millisecondsSinceEpoch ~/ Duration.millisecondsPerDay;
+  final stride = ranked.length >= 8 ? 4 : 1;
+  final offset = day * stride % ranked.length;
+  return [...ranked.skip(offset), ...ranked.take(offset)];
 }
 
 /// Builds bounded Home evidence from the active account's library and the

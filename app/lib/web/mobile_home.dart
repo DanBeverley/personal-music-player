@@ -293,6 +293,10 @@ Widget _mobileSection(String title, Widget body,
                             child: FittedBox(
                                 fit: BoxFit.scaleDown,
                                 child: _phoneText(title, 18.1)))))),
+            if (open != null)
+              SizedBox.square(dimension: 32,child:IconButton(
+                tooltip: 'View all $title', onPressed: open, padding: EdgeInsets.zero,
+                icon: const Icon(Icons.arrow_forward_rounded,size:18))),
             if (action != null) action,
           ])),
       SizedBox(height: gap),
@@ -375,6 +379,7 @@ Widget _mobileQuick(BuildContext context, _QuickPlayShelfState state) {
   final w = state.widget;
   return _mobileSection(
       'Quick Play',
+      open: state._count > 1 ? w.onExpand : null,
       _mobilePages(context,
           count: w.tracks.length,
           controller: state._controller,
@@ -465,6 +470,7 @@ Widget _mobileMix(
   ]);
   return _mobileSection(
       w.title,
+      open: matches.length > 3 && w.onExpand != null ? () => w.onExpand!(matches) : null,
       action: actions,
       Column(children: [
         if (filters.isNotEmpty) ...[
@@ -486,11 +492,13 @@ Widget _mobileMix(
                           color: f == active
                               ? NeatieDesign.ink
                               : NeatieDesign.line),
-                      label: _phoneText(
-                          f == null ? 'All' : state._label(f), 11.7,
-                          color: f == active
-                              ? NeatieDesign.background
-                              : NeatieDesign.muted),
+                      label: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: _window(context) * .39),
+                        child: _phoneText(
+                            f == null ? 'All' : state._label(f), 11.7,
+                            color: f == active
+                                ? NeatieDesign.background
+                                : NeatieDesign.muted)),
                       onSelected: (_) => select(f)),
               ]))),
           const SizedBox(height: 13),
@@ -655,6 +663,9 @@ class _MobileHomeState extends State<_MobileHome> {
   Widget _collections(String title, List<_Item> items, String kind) =>
       _mobileSection(
           title,
+          open: items.length <= 4 ? null : () => home.openShelf({
+            'kind':kind,'item_type':kind,'items':items,'title':title,
+          }),
           _mobilePages(context,
               count: items.length,
               rows: 2,
@@ -678,19 +689,7 @@ class _MobileHomeState extends State<_MobileHome> {
                     child: Padding(
                         padding: const EdgeInsets.all(7),
                         child: Row(children: [
-                          if ((kind == 'mix'
-                                  ? MixCoverDesign.fromItem(item)
-                                  : null)
-                              case final design?)
-                            ClipRRect(
-                                borderRadius: BorderRadius.circular(6),
-                                child: Image.asset(
-                                    'assets/mix_covers/${design.asset}.webp',
-                                    width: 47,
-                                    height: 47,
-                                    fit: BoxFit.cover))
-                          else
-                            _art(home.api, item, 47, kind: kind),
+                          _art(home.api, item, 47, kind: kind),
                           const SizedBox(width: 9),
                           Expanded(
                               child: _identityText(item,
@@ -832,8 +831,7 @@ class _MobileHomeState extends State<_MobileHome> {
                         () => home.onPlay(row, tracks, i),
                         () => home.onMenu(tracks[i]),
                         rank: i + 1))),
-      if (MusicApi.tracks(rows['tiktok_trending']?['items']).isEmpty)
-        home._viralPreview(context),
+
       if (rows['recommended_artists'] case final row?)
         _catalog(row, artists: true),
       for (final row in home.rows)

@@ -28,6 +28,7 @@ _VIDEO_PROVIDERS = {"youtube", "youtube_daily"}
 _BATCH_SIZE = 20
 _REFRESH_SECONDS = 6 * 60 * 60
 _RETRY_SECONDS = 10 * 60
+_EMPTY_RETRY_SECONDS = 30 * 60
 _STALE_SECONDS = 3 * 24 * 60 * 60
 _LAST_GOOD_SECONDS = 14 * 24 * 60 * 60
 _MIN_TRACKS = 4
@@ -264,6 +265,7 @@ class HomeChartCollections:
             state = {
                 "rows": rows, "edition": edition, "source_count": source_count,
                 "cursor": 0, "refresh_at": refresh_at,
+                "empty_until": state.get("empty_until", {}) if same_edition else {},
                 "verified": state.get("verified", []) if same_edition else [],
                 "card": card, "next_at": now,
             }
@@ -272,9 +274,17 @@ class HomeChartCollections:
         working = {track["chart_rank"]: track for track in state.get("verified") or []}
         cursor = state["cursor"]
         batch = rows[cursor:cursor + _BATCH_SIZE]
-        pending = [row for row in batch if row["chart_rank"] not in working]
-        for track in self._verify(country, key, pending):
+        # Ranks are stable only while the edition and ordered rows match.
+        # Keep misses in the existing chart transaction, never in playback.
+        empty = {rank: until for rank, until in state.get("empty_until", {}).items()
+                 if until > now}
+        pending = [row for row in batch if row["chart_rank"] not in working
+                   and str(row["chart_rank"]) not in empty]
+        misses = set()
+        for track in self._verify(country, key, pending, empty_chart_ranks=misses):
             working[track["chart_rank"]] = track
+        empty.update({str(rank): now + _EMPTY_RETRY_SECONDS for rank in misses})
+        state["empty_until"] = empty
         self._fill_durations([working[row["chart_rank"]] for row in batch
                              if row["chart_rank"] in working])
         seen = set()
@@ -320,7 +330,7 @@ class HomeChartCollections:
                     raise
                 time.sleep(delay)
 
-    def _verify(self, country, key, rows):
+    def _verify(self, country, key, rows, *, empty_chart_ranks=None):
         if not rows:
             return []
         ranked_videos = {item["chart_rank"]: item.get("videoId") for item in rows}
@@ -334,6 +344,7 @@ class HomeChartCollections:
             # The chart commits verified sources with its progress. A second cache
             # write for every discovery wave can hold up publishing the whole card.
             hydrate_artist_artwork=False, persist_sources=False,
+            empty_chart_ranks=empty_chart_ranks,
         )
         entries = []
         for item in supply.pools.get("popularity", []):

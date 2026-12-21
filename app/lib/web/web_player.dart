@@ -34,10 +34,25 @@ bool matchesQueueArtist(Map<String, dynamic> track, QueueArtist artist) {
 }
 
 class WebPlayer extends ChangeNotifier {
+  bool _firstHiddenTransition = false;
+  bool _transitionWasFirst = false;
+  bool _transitionWasReady = false;
   late final PlaybackMetrics? _metrics =
       const bool.fromEnvironment('NEATIE_PLAYBACK_METRICS')
           ? PlaybackMetrics((event) {
-              unawaited(api.post('/playback/metrics', event)
+              if (event['kind'] == 'automatic' && event['event'] == 'attempt') {
+                _transitionWasFirst = !_visible && _firstHiddenTransition;
+                _firstHiddenTransition = false;
+              }
+              unawaited(api.post('/playback/metrics', {
+                ...event,
+                'android': audio.isAndroid,
+                'hidden': !_visible,
+                if (event['kind'] == 'automatic') ...{
+                  'first_hidden_transition': _transitionWasFirst,
+                  'staged_ready': _transitionWasReady,
+                },
+              })
                   .then<void>((_) {}, onError: (Object _, StackTrace __) {}));
             })
           : null;
@@ -185,6 +200,7 @@ class WebPlayer extends ChangeNotifier {
   int _windowSegment = 0;
   ({int operation, Uri uri, String? mimeType})? _lockedRelay;
   int? _automaticStartOperation;
+  ({int operation, String id})? _waitingForConnection;
   int _automaticSkips = 0;
   bool _failedResource = false;
   int? _lastStartupMs, _lastNextGapMs;
@@ -1100,13 +1116,19 @@ class WebPlayer extends ChangeNotifier {
     if (_nextBufferedId != null && id != _nextBufferedId) _clearNextBuffer();
     if (id == null) return;
     final horizon = '$_preparationScope:${extractTrackId(current)}:$id';
-    if (_deviceCopy(id) == null && _primedHorizon != horizon) {
+    final device = _deviceCopy(id);
+    if (device == null && _primedHorizon != horizon) {
       _primedHorizon = horizon;
       api.preloadCachedMedia([next], priority: true);
     }
     // Require listening progress even for short tracks and rapid skips.
     final runway = duration >= 1200 ? 30 : 15;
-    if (!_nearTrackEnd(runway) || position < 3) {
+    // Time updates can stop at lock. Only move an existing cache hit
+    // forward, never open a provider session early or fetch a second song.
+    final early = audio.isAndroid && (!_visible || _nextBufferedId == id) &&
+        (device != null ||
+            (api.preparedMedia(id)?.uri.queryParameters['cache_version'] ?? '').isNotEmpty);
+    if ((!early && !_nearTrackEnd(runway)) || position < 3) {
       if (_nextBufferedId != null) _clearNextBuffer();
       return;
     }
@@ -1187,7 +1209,11 @@ class WebPlayer extends ChangeNotifier {
       _windowSegment++;
     }
     if (from == _windowSegment) return;
-    if (_wantsPlayback && !audio.paused) _metrics?.begin('automatic');
+    if (_wantsPlayback && !audio.paused) {
+      // The browser already crossed the boundary inside the loaded window.
+      _transitionWasReady = true;
+      _metrics?.begin('automatic');
+    }
     index += _windowSegment - from;
     _listeningEpoch++;
     _knownDuration = _windowLength;
@@ -1801,6 +1827,9 @@ class WebPlayer extends ChangeNotifier {
     final successorBuffered = audio.isAndroid
         ? _hasReadySuccessor(target)
         : _nextBufferReady && _nextBufferedId == extractTrackId(queue[target]);
+    if (automaticAdvance && !recovery && !continueMetrics) {
+      _transitionWasReady = successorBuffered;
+    }
     final endedWithoutBuffer = automaticAdvance &&
         audio.phase == PlaybackPhase.ended &&
         !successorBuffered;
@@ -1842,6 +1871,7 @@ class WebPlayer extends ChangeNotifier {
     _wantsPlayback = true;
     _resuming = false;
     final operation = ++_operation;
+    _waitingForConnection = null;
     _automaticStartOperation = automaticAdvance ? operation : null;
     if (!automaticAdvance) _automaticSkips = 0;
     _lockedRelay = null;
@@ -1943,7 +1973,7 @@ class WebPlayer extends ChangeNotifier {
       if (e is PlaybackStartException &&
           e.kind == PlaybackStartFailure.failed &&
           e.cause != 'permission' &&
-          _skipFailedAutomaticStart('play-rejected')) return;
+          _handleFailedAutomaticStart('play-rejected')) return;
       _metrics?.fail();
       _resumeFailed(e is PlaybackStartException ? e.cause : 'start-failed');
       if (e is PlaybackStartException &&
@@ -2121,6 +2151,7 @@ class WebPlayer extends ChangeNotifier {
   }
 
   void pause() {
+    _waitingForConnection = null;
     _metrics?.end();
     _wantsPlayback = _resuming = false;
     _preparationScope++;
@@ -2153,8 +2184,14 @@ class WebPlayer extends ChangeNotifier {
 
   /// Records browser lifecycle evidence without changing the selected track.
   void lifecycle(String kind, {required bool visible}) {
+    final locking = _visible && !visible;
+    if (locking) _firstHiddenTransition = true;
     _visible = visible;
+    if (locking && demandDriven && audio.isAndroid && position >= 3) {
+      _primeNext();
+    }
     _queueCachePoll?.cancel();
+    if (visible && _resumeWaitingTrack()) return;
     if (visible) {
       _queueCacheCheckedAt = null;
       _primedHorizon = '';
@@ -2284,12 +2321,46 @@ class WebPlayer extends ChangeNotifier {
     return true;
   }
 
-  bool _skipFailedAutomaticStart(String reason) {
+  void networkRestored() {
+    _resumeWaitingTrack();
+  }
+
+  bool _resumeWaitingTrack() {
+    final pending = _waitingForConnection;
+    if (pending == null) return false;
+    _waitingForConnection = null;
+    if (_disposed || pending.operation != _operation || !_wantsPlayback ||
+        preparingSelection || pending.id != extractTrackId(current)) return false;
+    audio.record('locked-successor-resume');
+    // Consume the intent before loading. Duplicate online/pageshow events
+    // cannot start another retry, and this retry cannot skip a song.
+    unawaited(playIndex(index, resume: true, recovery: true, allowStaging: false));
+    return true;
+  }
+
+  bool _handleFailedAutomaticStart(String reason) {
     if (!audio.isAndroid || _automaticStartOperation != _operation ||
         !_wantsPlayback || !_awaitingFirstPlayback || audio.hasPlayableBuffer ||
-        audio.repeatOne || _automaticSkips >= 2 || index + 1 >= queue.length) {
-      return false;
+        audio.repeatOne) return false;
+    final id = extractTrackId(current);
+    if (!_visible && id != null && _loadedId == id &&
+        audio.sourceFailureCode == null) {
+      _waitingForConnection = (operation: ++_operation, id: id);
+      _loadedId = null;
+      _automaticStartOperation = null;
+      _lockedRelay = null;
+      loading = _awaitingFirstPlayback = false;
+      startupInterrupted = true;
+      error = 'Waiting for audio. Tap Play to retry.';
+      api.endPlaybackStartup(_startupPriority);
+      _startupPriority = null;
+      audio.record('locked-successor-wait', {'reason': reason});
+      audio.pause();
+      save();
+      _notify();
+      return true;
     }
+    if (_automaticSkips >= 2 || index + 1 >= queue.length) return false;
     _automaticSkips++;
     audio.record('automatic-start-skipped', {'reason': reason});
     _metrics?.fail();
@@ -2842,7 +2913,7 @@ class WebPlayer extends ChangeNotifier {
         _retryLockedRelay(event)) return;
     if (const {'media-source-error', 'media-network-error', 'error',
       'startup-stalled', 'hidden-startup-no-buffer'}.contains(event) &&
-        _skipFailedAutomaticStart(event)) return;
+        _handleFailedAutomaticStart(event)) return;
     if ((event == 'session-active' || event == 'canplay') &&
         _wantsPlayback &&
         startupInterrupted &&

@@ -42,6 +42,7 @@ _CLIENT_TRACK_FIELDS = {
     "thumbnails",
     "image",
     "year",
+    "genre", "genres", "discovery_genres",
     "release_year",
     "release_date",
     "recommendation_reason",

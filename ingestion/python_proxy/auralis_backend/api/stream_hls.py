@@ -93,6 +93,9 @@ def parse_playlist(url, data):
 
 def _load(server, video_id, background):
     info = sources.extract_hls_info(server, video_id, background)
+    trace = sources.playback_trace_context.get()
+    if trace is not None:
+        trace['extractionStage'] = 'playlist'
     url, headers = info['url'], info['headers']
     base, manifest = _fetch(server, url, headers, 16 << 20)
     durations, urls = parse_playlist(base, manifest)
@@ -236,7 +239,12 @@ def start(server, video_id, session, background, expected, mismatch, *, inline=F
                 if mismatch(expected, sum(item.durations)):
                     raise HTTPException(422, detail={'code': 'playback_duration_mismatch'})
                 item.capture = hls_capture.new_capture(server, video_id, item.durations)
+                trace = sources.playback_trace_context.get()
+                if trace is not None:
+                    trace['extractionStage'] = 'first_segment'
                 item.segment(server, 0, opening=True)
+                if trace is not None:
+                    trace['extractionStage'] = 'ready'
         except HTTPException:
             raise
         except Exception as exc:

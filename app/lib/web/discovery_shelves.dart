@@ -51,7 +51,6 @@ class _ExploreScreenState extends State<ExploreScreen> {
     'all': 'All charts',
     'youtube': 'YouTube Music',
     'listenbrainz': 'ListenBrainz',
-    'lastfm': 'Last.fm',
   };
 
   String view = 'charts', source = 'all', kind = 'album';

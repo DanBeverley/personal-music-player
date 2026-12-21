@@ -672,15 +672,25 @@ def record_youtube_background_failures(
                              reason="rate_limited" if limited else "source_blocked")
 
 
+_data_retry_at = 0.0
+
+
 def _youtube_api_get(server: Any, endpoint: str, params: Dict[str, Any], *, timeout_seconds: float = 8) -> Dict[str, Any]:
     key = configured_provider_value("YOUTUBE_DATA_API_KEY")
     if not key:
         return {}
+    global _data_retry_at
+    if time.monotonic() < _data_retry_at:
+        raise TimeoutError("YouTube metadata cooldown")
     response = server.upstream_http.get(
         f"https://www.googleapis.com/youtube/v3/{endpoint}",
         params={**params, "key": key},
         timeout=max(.05, min(8, timeout_seconds)),
     )
+    if getattr(response, "status_code", None) == 429:
+        delay = str(response.headers.get("Retry-After", ""))
+        seconds = int(delay) if delay.isdecimal() and len(delay) < 9 else 60
+        _data_retry_at = max(_data_retry_at, time.monotonic() + max(60, seconds))
     response.raise_for_status()
     payload = response.json()
     return dict(payload) if isinstance(payload, dict) else {}
@@ -899,7 +909,9 @@ def _ytmusic_song_source(server: Any, source_id: str) -> Dict[str, Any]:
     }
 
 
-def _enumerate_youtube_sources(server: Any, item: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _enumerate_youtube_sources(server: Any, item: Dict[str, Any], *,
+                               distinguish_failures: bool = False) -> List[Dict[str, Any]]:
+    lookup_failed = False
     recording = CanonicalRecording.from_item(item)
     if not recording.title or not recording.artist:
         return []
@@ -930,6 +942,7 @@ def _enumerate_youtube_sources(server: Any, item: Dict[str, Any]) -> List[Dict[s
     try:
         raw = server.ytmusic.search(query, filter="songs", limit=8) or []
     except Exception:
+        lookup_failed = True
         raw = []
     for row in raw:
         if not isinstance(row, dict):
@@ -986,6 +999,7 @@ def _enumerate_youtube_sources(server: Any, item: Dict[str, Any]) -> List[Dict[s
     try:
         youtube_metadata = _youtube_metadata(server, video_ids)
     except Exception:
+        lookup_failed = True
         youtube_metadata = []
     metadata_by_id = {
         _text(row.get("source_id")): dict(row)
@@ -1032,7 +1046,10 @@ def _enumerate_youtube_sources(server: Any, item: Dict[str, Any]) -> List[Dict[s
             metadata = _youtube_metadata(server, searched_ids)
             matched = [source for source in (_match_source(recording, row) for row in metadata) if source]
         except Exception:
+            lookup_failed = True
             matched = []
+    if distinguish_failures and lookup_failed and not matched:
+        raise SourcePreparationError("incomplete_catalog_lookup")
     matched.sort(key=_source_rank, reverse=True)
     return matched
 
@@ -1463,6 +1480,10 @@ def _shortlist(
                 queue.append((rank, key, item))
     for pool, queue in queues.items():
         queue.sort(key=lambda row: row[0])
+        if pool == "similarity" and metadata_discovery() and limit >= 40:
+            # Qualify one complete relationship mix before distributing
+            # remaining slots over other artists. Keep the rank within each group.
+            queue.sort(key=lambda row: not row[2].get("primary_radio"))
         if not pool.startswith("lane_"):
             continue
 
@@ -1616,6 +1637,10 @@ def _shortlist(
         # eight-item reserve stranded both pools just below completion.
         max(POPULAR_RADIO_CARD_TARGET_TRACKS, safe_limit // 6),
     )
+    if metadata_discovery() and safe_limit >= 40:
+        lead = [row for row in queues.get("similarity", []) if row[2].get("primary_radio")]
+        for _ in range(min(len(lead), 22)):
+            append_next("similarity")
     for _index in range(reserve_per_special):
         if len(output) >= safe_limit:
             break
@@ -1656,6 +1681,40 @@ def _adaptive_verification_limit(unresolved_count: int) -> int:
     )
 
 
+def _batch_catalog_sources(server, tasks):
+    """Verify known music catalog IDs in one videos request, preserving shortlist order."""
+    if not configured_provider_value("YOUTUBE_DATA_API_KEY"):
+        return {}
+    ids = {}
+    for _, key, item, rejected in tasks:
+        video = _text(item.get("videoId"))
+        if (video not in rejected and _YOUTUBE_ID_RE.fullmatch(video)
+                and _text(item.get("source_provenance")).endswith(":ytmusic")
+                and item.get("source_provider") == "ytmusic"):
+            ids[key] = video
+    if len(ids) < 2:
+        return {}
+    try:
+        metadata = {row["source_id"]: row for row in _youtube_metadata(server, ids.values())}
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    matches = {}
+    for _, key, item, rejected in tasks:
+        video = ids.get(key)
+        row = metadata.get(video)
+        if not row:
+            continue
+        if row.get("excluded"):
+            rejected.add(video)
+            continue
+        # Use independent channel/title evidence. Do not fill in the expected artist.
+        fact = {**row, "provider": "youtube", "ytmusic_catalog": True}
+        match = catalog_match([fact], item)
+        if match and match["artist_match_score"] >= .92 and match["title_match_score"] >= .95:
+            matches[key] = match
+    return matches
+
+
 def verify_materialized_supply(
     server: Any,
     supply: MaterializedCandidateSupply,
@@ -1666,6 +1725,8 @@ def verify_materialized_supply(
     time_budget_seconds: float | None = None,
     hydrate_artist_artwork: bool = True,
     persist_sources: bool = True,
+    empty_chart_ranks: set[int] | None = None,
+    catalog_pages: int = 0,
 ) -> MaterializedCandidateSupply:
     started = time.perf_counter()
     deadline = (
@@ -1725,6 +1786,9 @@ def verify_materialized_supply(
         else min(max(int(max_new_verifications), 0), unresolved_count)
     )
     scan_limit = min(unresolved_count, max(verification_limit * 2, verification_limit))
+    pages = min(max(catalog_pages, 0), 2) if metadata_only and deadline is None else 0
+    if pages and verification_limit:
+        scan_limit = min(unresolved_count, max(scan_limit, 50 * pages))
     preverification_rejections: Dict[str, int] = {}
     shortlist_now = time.time()
     shortlist = _shortlist(
@@ -1784,6 +1848,25 @@ def verify_materialized_supply(
                 lookup_tasks.append((pool, entity_key, item, rejected_ids))
 
         worker_count = max(1, min(int(max_workers), _MAX_VERIFICATION_WORKERS))
+        if pages and verification_limit:
+            # One Data API request can check up to 50 supplied IDs. Reserve
+            # individual searches for gaps instead of re-searching matched rows.
+            batch = {}
+            for start in range(0, min(len(lookup_tasks), pages * 50), 50):
+                batch.update(_batch_catalog_sources(server, lookup_tasks[start:start + 50]))
+            if batch:
+                if persist_sources:
+                    _store_sources(server, batch.items(), store_initialized=True)
+                for pool, key, item, _ in lookup_tasks:
+                    if key in batch:
+                        verified_by_key[key] = batch[key]
+                        matched_by_pool[pool] += 1
+                # Restrict individual discovery on top of batch work. Previously
+                # gaps could issue one metadata lookup per candidate.
+                verification_limit = min(4, max(0, verification_limit - len(batch)))
+                lookup_tasks = [task for task in lookup_tasks if task[1] not in batch]
+            else:
+                verification_limit = min(4, verification_limit)
         if lookup_tasks and verification_limit:
             executor = ThreadPoolExecutor(
                 max_workers=worker_count,
@@ -1809,7 +1892,10 @@ def verify_materialized_supply(
                     ]
                     lookup_cursor += len(wave)
                     lookup_futures = {
-                        executor.submit(_enumerate_youtube_sources, server, item): (
+                        executor.submit(
+                            _enumerate_youtube_sources, server, item,
+                            **({"distinguish_failures": True} if empty_chart_ranks is not None else {}),
+                        ): (
                             pool,
                             entity_key,
                             item,
@@ -1838,6 +1924,9 @@ def verify_materialized_supply(
                                 candidates = list(future.result() or [])
                             except Exception:
                                 candidates = []
+                            else:
+                                if empty_chart_ranks is not None and not candidates:
+                                    empty_chart_ranks.add(item["chart_rank"])
                             lookup_results[entity_key] = (
                                 pool,
                                 item,

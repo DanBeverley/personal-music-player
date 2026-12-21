@@ -606,8 +606,18 @@ class SearchService:
                 'containing_album':deepcopy(snapshot.get('containing_album')),'similar_artists':deepcopy(snapshot.get('similar_artists') or []),
                 'artist_tracks':[],'artist_albums':[],'related_albums':[],'similar_tracks':[],'pagination':{}}
         inventory=snapshot['inventory_id']
+        from .preferences import selected_index
         for name in _SURFACES:
             rows=snapshot.get(name) or []
+            if name == 'tracks' and surface in ('', 'all', 'tracks', 'mixed'):
+                index = selected_index(self._server, req.user_scope_id, req.query, rows)
+                if index is not None:
+                    # Reorder before slicing without changing a shared provider snapshot.
+                    rows = [rows[index], *rows[:index], *rows[index+1:]]
+                    if not offset:
+                        result['search_preference'] = {'query': req.query}
+                        if (result['top_result'] or {}).get('entity_type') in (None, 'track'):
+                            result['top_result'] = {'entity_type':'track','item':deepcopy(rows[0])}
             start=offset if surface==name else 0
             result[name]=deepcopy(rows[start:start+limit])
             next_offset=min(start+limit,len(rows))

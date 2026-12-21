@@ -128,6 +128,7 @@ class BrowserAudio extends PlaybackPort {
   double _hiddenPosition = 0;
   Timer? _diagnosticSave;
   String _expectedSource = '';
+  Uri? _manifestRequest;
   String? _sourceFailureCode;
   web.HTMLSourceElement? _typedSource;
   bool _sourceElementFailed = false;
@@ -401,7 +402,7 @@ class BrowserAudio extends PlaybackPort {
       if (direct.isNotEmpty)
         'mediaRoute': 'r2_direct'
       else if (source?.scheme == 'blob')
-        'mediaRoute': 'device_download'
+        'mediaRoute': _segmented && _managedHls(element) ? 'hls_mse' : 'device_download'
       else if (source?.path.startsWith('/playback/stream/') == true)
         'mediaRoute': versioned &&
                 source?.queryParameters['direct_cached'] != '1'
@@ -522,7 +523,9 @@ class BrowserAudio extends PlaybackPort {
   }
 
   Future<void> _readDelivery(String trace, String source, int epoch) async {
-    final uri = Uri.tryParse(source);
+    final uri = trace == _traceId && source == _expectedSource &&
+            source.startsWith('blob:') && _segmented && _managedHls(element)
+        ? _manifestRequest : Uri.tryParse(source);
     if (epoch != _diagnosticEpoch ||
         trace.isEmpty ||
         uri == null ||
@@ -872,6 +875,7 @@ class BrowserAudio extends PlaybackPort {
       }).toJS;
     } catch (_) {/* Audio Session is optional. */}
     for (final event in [
+      'neatie-denied',
       'playing',
       'pause',
       'ended',
@@ -903,6 +907,18 @@ class BrowserAudio extends PlaybackPort {
               'nativeEventDelayMs': _nativeEventDelay(nativeEvent),
             });
           }
+          return;
+        }
+        if (event == 'neatie-denied') {
+          final code = (nativeEvent as web.CustomEvent).detail.dartify();
+          if (code is! String || !_segmented || !_managedHls(element)) return;
+          _sourceFailureCode = code;
+          _renewSource = true;
+          _watchdog?.cancel();
+          _progress.stop(PlaybackPhase.failed);
+          record('source-failure', {'failureCode': code, 'failed': true});
+          _events.add('source-failure');
+          unawaited(_readDelivery(_traceId, _expectedSource, _diagnosticEpoch));
           return;
         }
         if (event == 'error' && element.error == null && _sourceElementFailed)
@@ -1164,8 +1180,10 @@ class BrowserAudio extends PlaybackPort {
         candidate.element.removeEventListener(event, candidate.canPlay!);
       }
     }
-    if (candidate.error != null)
+    if (candidate.error != null) {
       candidate.element.removeEventListener('error', candidate.error!);
+      candidate.element.removeEventListener('neatie-denied', candidate.error!);
+    }
     candidate.metadata = candidate.canPlay = candidate.error = null;
   }
 
@@ -1256,6 +1274,7 @@ class BrowserAudio extends PlaybackPort {
       audio.addEventListener(event, candidate.canPlay!);
     }
     audio.addEventListener('error', candidate.error!);
+    audio.addEventListener('neatie-denied', candidate.error!);
     candidate.timer = Timer(
         const Duration(seconds: 90),
         () => finish(const PlaybackStartException(
@@ -1515,6 +1534,7 @@ class BrowserAudio extends PlaybackPort {
       _declaredMediaType = _typedSource == null ? null : mimeType;
       _expectedSource = _typedSource?.src ?? element.src;
     }
+    _manifestRequest = _segmented && _managedHls(element) ? uri : null;
     _resourceAttempts[_traceId] =
         (source: _expectedSource, start: _performanceStart, end: null);
     _trimResourceAttempts();

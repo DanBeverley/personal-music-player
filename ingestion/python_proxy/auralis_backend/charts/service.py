@@ -15,7 +15,6 @@ from ..discovery.enrichment import MaterializedCandidateSupply
 from ..discovery.schema import TasteProfile
 from ..discovery.source_registry import verify_materialized_supply
 from ..discovery.structured_providers import (
-    LastFmClient,
     ListenBrainzClient,
 )
 from ..recommend.store_runtime import open_recommendation_store_connection
@@ -32,27 +31,8 @@ CHART_PROVIDER_RESERVE = 40
 CHART_PROVIDER_NEW_VERIFICATION_LIMIT = 40
 CHART_PUBLISH_LIMIT = 120
 _SUPPORTED_RANGES = {"week", "month", "quarter", "year", "all_time"}
-_SUPPORTED_SOURCES = {"all", "listenbrainz", "lastfm", "youtube"}
+_SUPPORTED_SOURCES = {"all", "listenbrainz", "youtube"}
 _YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
-_LASTFM_COUNTRY_NAMES = {
-    "AU": "Australia",
-    "BR": "Brazil",
-    "CA": "Canada",
-    "DE": "Germany",
-    "FR": "France",
-    "GB": "United Kingdom",
-    "IN": "India",
-    "JP": "Japan",
-    "KR": "Korea, Republic of",
-    "US": "United States",
-    # Last.fm follows the ISO display spelling and rejects "Vietnam".
-    "VN": "Viet Nam",
-}
-
-_LASTFM_PLACEHOLDER_ARTWORK_MARKERS = {
-    "2a96cbd8b46e442fc41c2b86b821562f",
-}
-
 
 def _text(value: Any) -> str:
     return " ".join(str(value or "").strip().split())
@@ -719,20 +699,6 @@ class ChartsService:
             row["chart_provider"] = "listenbrainz"
         return rows
 
-    def _lastfm(self, country: str) -> List[Dict[str, Any]]:
-        rows = LastFmClient(self._server).chart_tracks(
-            country=(
-                ""
-                if country == "GLOBAL"
-                else _LASTFM_COUNTRY_NAMES.get(country, country)
-            ),
-            limit=CHART_PROVIDER_LIMIT,
-        )
-        for row in rows:
-            thumbnail = _text(row.get("thumbnail"))
-            if any(marker in thumbnail.casefold() for marker in _LASTFM_PLACEHOLDER_ARTWORK_MARKERS):
-                row["thumbnail"] = ""
-        return rows
 
     def _youtube(self, country: str) -> List[Dict[str, Any]]:
         """Read YouTube Music's own global/regional chart playlist.
@@ -812,10 +778,6 @@ class ChartsService:
         # global list under every country made regional views appear identical.
         if country == "GLOBAL":
             jobs["listenbrainz"] = lambda: self._listenbrainz(range_key)
-        # Last.fm and YouTube expose a current chart, not historical ranges.
-        # Keep longer-range views honest by sourcing them from ListenBrainz.
-        if range_key == "week":
-            jobs["lastfm"] = lambda: self._lastfm(country)
         if range_key == "week":
             jobs["youtube"] = lambda: self._youtube(country)
         results: Dict[str, List[Dict[str, Any]]] = {}
@@ -856,7 +818,7 @@ class ChartsService:
             selected_keys.add(key)
             selected.append(item)
 
-        for provider in ("listenbrainz", "lastfm", "youtube"):
+        for provider in ("listenbrainz", "youtube"):
             provider_entries = [
                 item
                 for item in entries

@@ -90,7 +90,6 @@ jobs:
             AURALIS_R2_SECRET_ACCESS_KEY
             AURALIS_R2_ENDPOINT_URL
             YOUTUBE_DATA_API_KEY
-            LASTFM_API_KEY
           )
           for name in "${required[@]}"; do
             line="$(grep "^${name}=" "$env_file" | tail -n 1 || true)"

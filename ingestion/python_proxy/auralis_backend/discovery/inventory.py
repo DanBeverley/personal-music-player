@@ -11,7 +11,7 @@ import uuid
 from ..storage.session_store import get_session_store
 from ..storage.inventory_codec import InventoryStorageError, decode_inventory_payload, encode_inventory_payload
 from .candidates import build_candidate_pools, _album_segment_pools, _freshness_pool
-from .schema import DiscoveryCandidate, TasteProfile
+from .schema import DiscoveryCandidate, TasteProfile, composition_facts
 
 if TYPE_CHECKING:
     from .enrichment import MaterializedCandidateSupply
@@ -208,10 +208,10 @@ def candidate_inventory_content_hash(
         if discovery_evidence:
             contents.append(discovery_evidence)
         track_tags = {
-            _candidate_identity(candidate): candidate.item['lastfm_track_tags']
+            _candidate_identity(candidate): candidate.item['recording_tags']
             for candidates in inventory.pools.values()
             for candidate in candidates
-            if candidate.item.get('lastfm_track_tags')
+            if candidate.item.get('recording_tags')
         }
         if track_tags:
             contents.append(sorted(track_tags.items()))
@@ -930,6 +930,7 @@ def _candidate_is_retained(candidate: DiscoveryCandidate) -> bool:
     }
 
 
+@composition_facts()
 def candidate_inventory_coverage(
     pools: Dict[str, List[DiscoveryCandidate]],
     *,
@@ -1036,10 +1037,10 @@ def candidate_inventory_coverage(
     complete_personal_mixes = [
         mix
         for mix in personal_mixes
-        if len(mix.get("tracks") or mix.get("items") or []) >= 8
+        if len(mix.get("tracks") or mix.get("items") or []) >= 12
     ]
     reserved_personal_mix_tracks = sum(
-        min(len(mix.get("tracks") or mix.get("items") or []), 8)
+        len(mix.get("tracks") or mix.get("items") or [])
         for mix in complete_personal_mixes
     )
     artist_ids = {
@@ -1066,7 +1067,8 @@ def candidate_inventory_coverage(
     )
     minimums = {
         "todays_pick": 6,
-        "made_for_you_tracks": 40,
+        # Rotation publishes one relationship mix with at least 12 unique tracks.
+        "made_for_you_tracks": 12,
         "recommended_artists": 10,
         "quiet_picks": 20,
     }

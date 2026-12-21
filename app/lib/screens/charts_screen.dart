@@ -24,7 +24,6 @@ const Map<String, String> _chartRanges = <String, String>{
 const Map<String, String> _chartSources = <String, String>{
   'all': 'All sources',
   'listenbrainz': 'ListenBrainz',
-  'lastfm': 'Last.fm',
   'youtube': 'YouTube',
 };
 
@@ -356,8 +355,7 @@ class _ProviderCoverage extends StatelessWidget {
   Widget build(BuildContext context) {
     const labels = <String, String>{
       'listenbrainz': 'ListenBrainz',
-      'lastfm': 'Last.fm',
-      'youtube': 'YouTube Music',
+        'youtube': 'YouTube Music',
     };
     final providers = labels.entries.map((entry) {
       final raw = status[entry.key];

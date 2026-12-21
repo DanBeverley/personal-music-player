@@ -28,7 +28,6 @@ from ..discovery.inventory import (
     recommendation_track_identities,
 )
 from ..discovery.home_collections import build_optional_home_rows, fold_single_card_rows, mix_editorial_seed
-from ..discovery.home_mix_artwork import next_mix_cover_seed
 from ..discovery.home_hypotheses import enabled as hypotheses_enabled
 from ..discovery.ranking import admitted_artist_candidates, build_rows_from_pools, _album_identity_keys
 from ..discovery.schema import DiscoveryArtifact, DiscoveryRow
@@ -1094,8 +1093,7 @@ class HomeFeedComposer:
                     candidate_snapshot_id=candidate_record.snapshot_id,
                     radio_snapshot_id="",
                     reason="active_initialized",
-                    editorial_seed=next_mix_cover_seed(server, artifact.rows)
-                    or mix_editorial_seed(artifact.rows),
+                    editorial_seed=mix_editorial_seed(artifact.rows),
                 )
             self._repositories.state.append_ready(
                 scope,
@@ -1115,6 +1113,5 @@ class HomeFeedComposer:
             candidate_snapshot_id=candidate_record.snapshot_id,
             radio_snapshot_id="",
             reason="ready_appended",
-            editorial_seed=next_mix_cover_seed(server, artifact.rows)
-            or mix_editorial_seed(artifact.rows),
+            editorial_seed=mix_editorial_seed(artifact.rows),
         )

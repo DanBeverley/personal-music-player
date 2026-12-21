@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'proxy_runtime.dart';
 import 'track_metadata.dart';
 
-// Regions supported by the existing Last.fm/YouTube country adapters.
+// Regions supported by the existing YouTube country adapters.
 const chartCountries = <String, String>{
   'GLOBAL': 'Global',
   'US': 'United States',

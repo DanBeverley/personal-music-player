@@ -11,7 +11,6 @@ if (-not (Test-Path -LiteralPath $EnvPath -PathType Leaf)) {
 
 $allowedExact = @(
   "DATABASE_URL",
-  "LASTFM_API_KEY",
   "YOUTUBE_DATA_API_KEY",
   "AUDIUS_APP_NAME",
   "USE_LANGGRAPH_ASSISTANT"
@@ -45,8 +44,7 @@ $required = @(
   "AURALIS_R2_ACCESS_KEY_ID",
   "AURALIS_R2_SECRET_ACCESS_KEY",
   "AURALIS_R2_ENDPOINT_URL",
-  "YOUTUBE_DATA_API_KEY",
-  "LASTFM_API_KEY"
+  "YOUTUBE_DATA_API_KEY"
 )
 
 $selected = [ordered]@{}

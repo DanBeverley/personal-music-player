@@ -177,20 +177,9 @@ class PlaybackDock extends StatelessWidget {
                     builder: (context, bounds) => _desktop(context, bounds.maxWidth)),
               ),
             )
-          : Column(mainAxisSize: MainAxisSize.min, children: [
-              AnimatedBuilder(
-                animation: player.progress,
-                builder: (_, __) => LinearProgressIndicator(
-                  value: player.duration > 0
-                      ? (player.position / player.duration).clamp(0.0, 1.0)
-                      : 0,
-                  minHeight: 2,
-                  color: NeatieDesign.accent,
-                  backgroundColor: NeatieDesign.line,
-                ),
-              ),
+          : Stack(children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(14, 8, 6, 8),
+                padding: const EdgeInsets.fromLTRB(14, 10, 6, 8),
                 child: Row(children: [
                   Expanded(child: _trackButton(cover: 43)),
                   _action(liked ? 'Remove from likes' : 'Like current song',
@@ -200,9 +189,67 @@ class PlaybackDock extends StatelessWidget {
                   _action('Open queue', Icons.queue_music_rounded, _queue, mobile: true),
                 ]),
               ),
+              Positioned(top: 0, left: 0, right: 0,
+                child: _DockSeekBar(key: ValueKey(player.current), player: player)),
             ]),
     );
   }
+}
+
+class _DockSeekBar extends StatefulWidget {
+  const _DockSeekBar({super.key, required this.player});
+  final WebPlayer player;
+  @override
+  State<_DockSeekBar> createState() => _DockSeekBarState();
+}
+
+class _DockSeekBarState extends State<_DockSeekBar> {
+  double? preview;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, bounds) {
+    final player = widget.player;
+    void update(double x) {
+      if (player.duration > 0 && bounds.maxWidth > 0) {
+        setState(() => preview = (x / bounds.maxWidth).clamp(0.0, 1.0));
+      }
+    }
+    void finish(bool commit) {
+      final value = preview;
+      setState(() => preview = null);
+      if (commit && value != null && player.duration > 0) {
+        player.seek(value * player.duration);
+      }
+    }
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onLongPressStart: (d) => update(d.localPosition.dx),
+      onLongPressMoveUpdate: (d) => update(d.localPosition.dx),
+      onLongPressEnd: (_) => finish(true),
+      onLongPressCancel: () => finish(false),
+      child: SizedBox(height: 18, child: AnimatedBuilder(
+        animation: player.progress,
+        builder: (_, __) {
+          final value = preview ?? (player.duration > 0
+              ? (player.position / player.duration).clamp(0.0, 1.0) : 0.0);
+          return Semantics(
+            label: 'Seek', value: '${(value * 100).round()}%',
+            onIncrease: player.duration > 0 ? () => player.seek(math.min(player.duration, player.position + 10)) : null,
+            onDecrease: player.duration > 0 ? () => player.seek(math.max(0.0, player.position - 10)) : null,
+            child: Stack(children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                height: preview == null ? 2 : 6,
+                child: LinearProgressIndicator(value: value, minHeight: 2,
+                  color: NeatieDesign.accent, backgroundColor: NeatieDesign.line)),
+              if (preview != null) Positioned(
+                left: (bounds.maxWidth * value - 6).clamp(0.0, math.max(0.0, bounds.maxWidth - 12)),
+                child: const DecoratedBox(decoration: BoxDecoration(
+                  color: NeatieDesign.accent, shape: BoxShape.circle),
+                  child: SizedBox.square(dimension: 12))),
+            ]));
+        })));
+  });
 }
 
 class _DesktopVolume extends StatefulWidget {

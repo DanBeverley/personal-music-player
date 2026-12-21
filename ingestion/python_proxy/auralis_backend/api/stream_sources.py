@@ -57,9 +57,36 @@ _STREAM_RESOLUTION_EXPIRY_MARGIN_SECONDS = 90
 # Plugin discovery is serialized by Python's import lock.
 yt_dlp.plugins.load_all_plugins()
 
+def prime_local_extractors(server):
+    """Construct two reusable HLS clients without fetching media or sessions."""
+    from contextlib import ExitStack
+    if os.environ.get('NEATIE_DIRECT_POOL') != '1':
+        return False
+    token = _direct_client_override.set('default')
+    try:
+        with ExitStack() as stack:
+            for _ in range(2):
+                opts = _ytdlp_opts(server)
+                if opts.get('cookiefile') or os.getenv('NEATIE_HLS_POOL', '1') != '1':
+                    return False
+                opts.update(format='234', extractor_retries=0)
+                opts['extractor_args']['youtube']['skip'] = ['dash', 'translated_subs']
+                stack.enter_context(_ytdlp_extractor(opts))
+        return True
+    except Exception as error:
+        import logging
+        logging.getLogger(__name__).warning('Local extractor setup skipped (%s)', type(error).__name__)
+        return False
+    finally:
+        _direct_client_override.reset(token)
+
+
 def start_playback_tools(server):
     """One demand-gated refresh owner, sharing the bounded extractor pool."""
     global _startup_tools_thread
+    if os.environ.get('NEATIE_PRIME_LOCAL') == '1':
+        Thread(target=prime_local_extractors, args=(server,), daemon=True,
+               name='prime-local-extractors').start()
     if (os.environ.get('NEATIE_PLAYBACK_STARTUP', '0') != '1'
             or os.environ.get('NEATIE_DIRECT_POOL', '0') != '1'
             or not _ytdlp_opts(server).get('neatie_fast_acquisition')):
@@ -819,8 +846,24 @@ def extract_hls_info(server, video_id, background=False):
         opts = _ytdlp_opts(server)
         opts.update(format='234', extractor_retries=0)
         opts['extractor_args']['youtube']['skip'] = ['dash', 'translated_subs']
+        from ..catalog_activity import recent
+        trace = playback_trace_context.get()
+        if trace is not None:
+            trace.update(catalogPrevious60s=recent(), extractionStage='setup',
+                         extractionBackground=background)
         with _ytdlp_extractor(opts) as ydl:
+            if trace is not None:
+                trace.update(extractorReused=bool(getattr(ydl, '_neatie_extractor_reused', False)),
+                             extractionStage='player')
             info = ydl.extract_info(f'https://www.youtube.com/watch?v={video_id}', download=False)
+            logger = opts['logger']
+            record_resolution_metrics(trace, {
+                'extraction_stages_ms': logger.stages_ms,
+                'extraction_request_headers_ms': logger.request_headers_ms,
+                'extraction_request_body_ms': logger.request_body_ms,
+                'extraction_request_counts': logger.request_counts})
+            if trace is not None:
+                trace['extractionStage'] = 'format'
         if (info.get('id') != video_id or info.get('is_live') or info.get('format_id') != '234'
                 or info.get('protocol') not in ('m3u8_native', 'm3u8') or info.get('vcodec') != 'none'):
             raise ValueError('unexpected HLS source')

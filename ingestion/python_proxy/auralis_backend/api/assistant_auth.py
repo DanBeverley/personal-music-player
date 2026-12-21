@@ -46,25 +46,28 @@ def assistant_work(scope):
 
 def _verify_identity(base, key, authorization):
     headers = {'Authorization': authorization, 'apikey': key}
-    for timeout in ((2, 3), (.5, .75)):
+    for attempt, timeout in enumerate(((2, 3), (.5, .75))):
         try:
             response = requests.get(base + '/auth/v1/user', headers=headers,
                                     timeout=timeout, allow_redirects=False)
-            break
-        except requests.ReadTimeout:
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt:
+                raise
             continue
-    else:
-        raise requests.ReadTimeout()
-
-    with response as result:
-        if result.status_code in (401, 403):
-            return None
-        if result.status_code != 200:
-            raise ValueError('identity_service_unavailable')
-        owner = result.json().get('id')
-        if not isinstance(owner, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', owner) or owner == 'guest':
-            raise ValueError('invalid_user_identity')
-        return owner
+        with response as result:
+            if attempt == 0 and result.status_code in (502, 503, 504):
+                continue
+            if result.status_code in (401, 403):
+                return None
+            if result.status_code != 200:
+                raise ValueError('identity_service_unavailable')
+            owner = result.json().get('id')
+            if not isinstance(owner, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', owner) or owner == 'guest':
+                raise ValueError('invalid_user_identity')
+            return owner
+    raise requests.ReadTimeout()
 
 
 def _signed_in_scope(authorization: str, claimed: str, prefix: str) -> str:
@@ -107,7 +110,8 @@ def _signed_in_scope(authorization: str, claimed: str, prefix: str) -> str:
                     _verification_slots.release()
         try:
             owner = pending.result(timeout=6.5)
-        except (requests.RequestException, TimeoutError, ValueError, TypeError, AttributeError):
+        except (requests.RequestException, TimeoutError, ValueError, TypeError, AttributeError) as exc:
+            print(f"[EBB:identity] failed={type(exc).__name__} leader={leader}", flush=True)
             raise HTTPException(503, detail={'code': f'{prefix}_auth_unavailable'}) from None
         if owner is None:
             raise HTTPException(401, detail={'code': f'{prefix}_auth_required'})

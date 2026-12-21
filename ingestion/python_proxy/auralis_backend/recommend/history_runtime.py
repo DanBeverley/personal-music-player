@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any, Dict
 
 from ..contracts import RecommendationInteractionEventRequest
@@ -35,6 +36,18 @@ def _committed_history(server, scope, pending):
             store_ttl_cache(detail_result_cache, detail_result_cache_lock,
                             'committed_history', key, (stamp, seed), 30)
         return seed
+
+
+def older_plays(seed, now):
+    """Rotate a bounded window of older recordings from the same committed read."""
+    cutoff = now - 30 * 86400
+    pool = [item for item in seed.get("history_track_snapshots") or ()
+            if 0 < float(item.get("last_played_at") or 0) <= cutoff
+            and int(item.get("play_count") or 0) >= 2 and item.get("playable") is not False]
+    if len(pool) <= 48:
+        return pool
+    start = int(now // 86400) * 17 % len(pool)
+    return (pool[start:start + 48] + pool[:max(0, start + 48 - len(pool))])
 
 
 def history_seed(server: Any, req: Any) -> Dict[str, Any]:
@@ -81,6 +94,7 @@ def history_seed(server: Any, req: Any) -> Dict[str, Any]:
     return {
         "status": "success",
         "user_scope_id": normalized_scope,
+        "older_plays": older_plays(seed, time.time()),
         "recent_track_snapshots": recent_tracks,
         "top_track_snapshots": top_tracks,
         "last_played_tracks": last_played,

@@ -28,7 +28,9 @@ class _LyricsPanelState extends State<LyricsPanel> {
   bool loading = false, failed = false, follow = true;
   bool _scrollScheduled = false;
   List<GlobalKey> lineKeys = [];
-  List<Map<String, dynamic>> get lines => (data['lines'] as List? ?? [])
+  // Parse each answer once. Progress can tick many times during one line.
+  List<Map<String, dynamic>> lines = const [];
+  List<Map<String, dynamic>> _parseLines() => (data['lines'] as List? ?? [])
       .whereType<Map>()
       .map((value) => Map<String, dynamic>.from(value))
       .where((value) => '${value['text'] ?? ''}'.trim().isNotEmpty)
@@ -41,7 +43,7 @@ class _LyricsPanelState extends State<LyricsPanel> {
     super.initState();
     widget.player.addListener(_changed);
     widget.player.progress.addListener(_changed);
-    unawaited(_load());
+    if (widget.active) unawaited(_load());
   }
 
   void _changed() {
@@ -113,6 +115,7 @@ class _LyricsPanelState extends State<LyricsPanel> {
     selected = key;
     setState(() {
       data = ready ?? {};
+      lines = const [];
       active = -1;
       failed = false;
       loading = ready == null;
@@ -129,6 +132,7 @@ class _LyricsPanelState extends State<LyricsPanel> {
       if (!mounted || version != generation || key != currentKey) return;
       setState(() {
         data = result;
+        lines = _parseLines();
         loading = false;
         failed = result['lyrics_status'] == 'provider_error';
         lineKeys = List.generate(lines.length, (_) => GlobalKey());
@@ -155,6 +159,17 @@ class _LyricsPanelState extends State<LyricsPanel> {
     if (widget.active && (!old.active || old.player != widget.player)) {
       _changed();
       _scroll();
+    } else if (!widget.active &&
+        currentKey != selected &&
+        selected.isNotEmpty) {
+      // A stale answer must never appear while scrolling to a new song.
+      generation++;
+      selected = '';
+      data = {};
+      lines = const [];
+      lineKeys = [];
+      active = -1;
+      failed = loading = false;
     }
   }
 

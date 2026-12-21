@@ -1603,7 +1603,9 @@ def shutdown_recommendation_runtime():
 
 DOWNLOAD_DIR = os.path.join(os.getcwd(), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-ytmusic = YTMusic()
+from auralis_backend.catalog_activity import MusicSession, upstream_session
+
+ytmusic = YTMusic(requests_session=MusicSession())
 STREAM_INFO_TTL_SECONDS = 21600
 STREAM_FAILURE_COOLDOWN_SECONDS = int(os.environ.get("STREAM_FAILURE_COOLDOWN_SECONDS", "900"))
 AURALIS_YTDLP_COOKIES_PATH = os.environ.get("AURALIS_YTDLP_COOKIES_PATH", "").strip()
@@ -1908,7 +1910,7 @@ search_upstream_admission = BoundedSemaphore(SEARCH_UPSTREAM_WORKERS)
 recommendation_row_executor = ThreadPoolExecutor(
     max_workers=RECOMMENDATION_ROW_BUILD_WORKERS
 )
-upstream_http = requests.Session()
+upstream_http = upstream_session()
 ollama_http = requests.Session()
 assistant_memory_lock = Lock()
 

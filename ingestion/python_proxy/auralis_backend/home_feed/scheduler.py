@@ -240,7 +240,8 @@ class HomeJobScheduler:
             HomeJobType.COMPOSE_FEED,
             f"compose:slot:{epoch}:state:{max(int(getattr(state, 'revision', 0) or 0), 0)}",
             payload=payload,
-            priority=100,
+            # A usable first edition must outrank foreground reserve retries (110).
+            priority=115 if candidate_id and not state.active_version and not state.ready_artifact_ids else 100,
             max_attempts=4,
             run_after=run_after,
         )

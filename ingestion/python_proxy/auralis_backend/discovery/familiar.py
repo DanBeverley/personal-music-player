@@ -76,7 +76,7 @@ def _genres(item, *, queue=False):
     # Use musical styles only. Mood, decades and tags such as "seen live"
     # shouldn't make unrelated recordings count as close matches.
     weights = {}
-    for row in _list(item.get("lastfm_track_tags"))[:16]:
+    for row in _list(item.get("recording_tags"))[:16]:
         if not isinstance(row, dict) or not isinstance(row.get("name"), str):
             continue
         tag = row["name"].strip().casefold()
@@ -237,7 +237,7 @@ def _positive(item, field):
 def _popularity_fit(seed, item):
     rank = (_positive(item, "familiar_catalog_rank") or _positive(item, "chart_rank"))
     evidence = 1.3 / (1 + (rank - 1) / 5) if rank else 0
-    for key in ("lastfm_track_listeners", "listeners"):
+    for key in ("listeners",):
         a, b = _positive(seed, key), _positive(item, key)
         if a and b:
             return evidence + max(0, 1.25 - abs(math.log10(a) - math.log10(b)) * .6)
@@ -616,7 +616,7 @@ def familiar_tracks(server, request, scope, *, defer=None):
         "tracks": [item.track for item in selected],
         "has_more": supply_pending or any(not item.keys & occupied for item in choices),
         "supply_pending": supply_pending,
-        "eligible_known": [item.get("track_key") or item.get("id") for item in request.known
+        "eligible_known": [item.get("track_key") or item.get("id") for item in (*request.known, *getattr(request, "rediscover", ()))
                            if playable(item)],
         "diagnostics": {"candidate_count": len(choices), "catalog_ms": round(catalog_ms, 1),
                         "supply_ms": round(supply_ms, 1),

@@ -643,9 +643,7 @@ class MusicApi {
           resolved.host.isEmpty) {
         return null;
       }
-      if (const {'lastfm.freetls.fastly.net', 'lastfm-img.freetls.fastly.net'}
-              .contains(resolved.host.toLowerCase()) &&
-          resolved.pathSegments.isNotEmpty &&
+      if (resolved.pathSegments.isNotEmpty &&
           resolved.pathSegments.last.split('.').first.toLowerCase() ==
               '2a96cbd8b46e442fc41c2b86b821562f') return null;
       return resolved;
@@ -1299,6 +1297,7 @@ class MusicApi {
     Map<String, dynamic>? seed,
     Iterable<Map<String, dynamic>> avoid = const [],
     int limit = 24,
+    List<Map<String, dynamic>> rediscover = const [],
     bool quickPreview = false,
   }) async {
     if (known.isEmpty && seed == null && userScopeId == 'guest') {
@@ -1320,7 +1319,7 @@ class MusicApi {
         'canonical_entity_id', 'canonical_track_identity', 'isrc', 'duration',
         'thumbnail', 'videoId', 'playable', 'source_verified', 'play_count',
         'last_played_at', 'release_year', 'year', 'release_date', 'genre',
-        'subgenre', 'popularity', 'view_count', 'views', 'lastfm_track_listeners',
+        'subgenre', 'popularity', 'view_count', 'views', 'listeners',
       ])
         if (track[key] case final String value when value.length <= 1024)
           key: value
@@ -1340,8 +1339,8 @@ class MusicApi {
             for (final artist in artists.whereType<Map>().take(8))
               {'id': artist['id'] ?? artist['browseId'], 'name': artist['name']},
           ],
-      if (track['lastfm_track_tags'] case final List tags)
-        'lastfm_track_tags': [
+      if (track['recording_tags'] case final List tags)
+        'recording_tags': [
           for (final tag in tags.whereType<Map>().take(12))
             {'name': tag['name'], if (tag['weight'] is num) 'weight': tag['weight']},
         ],
@@ -1357,6 +1356,7 @@ class MusicApi {
     }
     final result = await post('/familiar_tracks', {
       'user_scope_id': userScopeId,
+      if (rediscover.isNotEmpty) 'rediscover': rediscover.take(48).map(metadata).toList(),
       'known': known.take(48).map(metadata).toList(),
       if (seed != null) 'seed': metadata(seed),
       'avoid_ids': excluded.take(256).toList(),

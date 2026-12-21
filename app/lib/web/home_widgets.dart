@@ -11,6 +11,7 @@ import 'design_system.dart';
 import 'browse_widgets.dart';
 import 'editorial_placeholder.dart';
 import 'mix_cover.dart';
+import 'guest_home_state.dart';
 
 part 'desktop_home.dart';
 part 'mobile_home.dart';
@@ -21,6 +22,7 @@ class GuestHome extends StatefulWidget {
     required this.api,
     required this.load,
     required this.recent,
+    this.history = const [],
     required this.onPlay,
     required this.onSignIn,
     required this.onSearch,
@@ -29,6 +31,7 @@ class GuestHome extends StatefulWidget {
   final MusicApi api;
   final Future<Map<String, dynamic>> Function() load;
   final List<Map<String, dynamic>> recent;
+  final List<Map<String, dynamic>> history;
   final ValueChanged<Map<String, dynamic>> onPlay;
   final VoidCallback onSignIn, onSearch;
 
@@ -72,12 +75,23 @@ class _GuestHomeState extends State<GuestHome> {
   Widget build(BuildContext context) {
     final mobile = NeatieDesign.isMobile(context);
     final recent = widget.recent;
-    final seen = recent.map(extractTrackId).toSet();
+    // Derive guest shelves locally. No history leaves the browser.
+    final seen = recent.map(GuestHomeState.recordingIdentity).toSet();
+    bool takeTrack(Map<String, dynamic> t) => extractTrackId(t) != null &&
+        t['playable'] != false && seen.add(GuestHomeState.recordingIdentity(t));
+    final older = widget.history.where(takeTrack).take(10).toList();
+    final artists = widget.history.map((t) => '${t['artist'] ?? ''}'.trim().toLowerCase())
+        .where((a) => a.isNotEmpty && a != 'unknown artist').toSet();
+    final related = charts.expand((row) => MusicApi.tracks(row['items']))
+        .where((t) => artists.contains('${t['artist'] ?? ''}'.trim().toLowerCase()))
+        .where(takeTrack).take(10).toList();
     final sections = <(String, List<Map<String, dynamic>>)>[
       if (recent.isNotEmpty) ('Jump back in', recent),
+      if (related.isNotEmpty) ('From artists you play', related),
+      if (older.isNotEmpty) ('Rediscover', older),
       for (final row in charts)
         ('${row['title']}', MusicApi.tracks(row['items'])
-            .where((track) => seen.add(extractTrackId(track))).take(10).toList()),
+            .where(takeTrack).take(10).toList()),
     ];
     return RefreshIndicator(
       onRefresh: _refresh,
@@ -270,6 +284,21 @@ class HomeArtwork extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final editorial = kind == 'mix' ? MixCoverDesign.fromItem(item) : null;
+    final url = kind == 'mix' ? api.artworkUri(item['mix_cover_url'] ?? MixCoverDesign.sharedUrl(item)) : null;
+    if (url != null) {
+      return ClipRRect(
+        borderRadius: NeatieDesign.thumbnailFrame,
+        child: ArtworkImage(
+          urls: [url.toString()],
+          width: size,
+          height: size,
+          cardKey: 'mix:$url',
+          placeholder: editorial == null ? null : EditorialMixCover(
+            design: editorial, size: size, fallback: _existingArtwork,
+          ),
+        ),
+      );
+    }
     if (editorial != null) {
       return EditorialMixCover(
         design: editorial,
@@ -281,9 +310,8 @@ class HomeArtwork extends StatelessWidget {
   }
 
   Widget _existingArtwork(BuildContext context) {
-    final generated = kind == 'mix' ? api.artworkUri(item['mix_cover_url']) : null;
     final design = item['mix_cover'];
-    if (generated == null && kind == 'mix' && design is Map) {
+    if (kind == 'mix' && design is Map) {
       final (shadow, highlight) = switch (design['palette']) {
         'indigo' => (const Color(0xff252247), const Color(0xff9899ef)),
         'ember' => (const Color(0xff482622), const Color(0xffe6a071)),
@@ -333,7 +361,7 @@ class HomeArtwork extends StatelessWidget {
       }
     }
     Widget cover;
-    if (generated == null && collage && images.length >= 2) {
+    if (collage && images.length >= 2) {
       final urls = images.take(4).toList();
       cover = Column(children: [
         for (var row = 0; row < (urls.length <= 2 ? 1 : 2); row++)
@@ -353,7 +381,6 @@ class HomeArtwork extends StatelessWidget {
     } else {
       cover = ArtworkImage(
           urls: [
-            if (generated != null) generated.toString(),
             ...images,
             ...api.artworkUrls(item, kind),
           ],
@@ -772,13 +799,21 @@ List<Map<String, dynamic>> groupRotationRows(List<Map<String, dynamic>> rows,
         if (previous == null ||
             (item['track_count'] as num? ?? 0) >
                 (previous['track_count'] as num? ?? 0)) {
-          cards[key] = item;
+          cards[key] = theme == null ? item : {...item, 'mix_theme': theme};
         }
       }
     }
   }
-  if (cards.isEmpty) {
+  // Keep the server's themed sets first. Only fill unused slots with
+  // personal selections that add enough different recordings.
+  if (cards.length < 6) {
+    final occupied = cards.values.expand((card) =>
+        MusicApi.tracks(card['tracks'] ?? card['items'])).map(extractTrackId).toSet();
     for (final mix in _personalMixes(rows, familiar)) {
+      if (cards.length >= 6) break;
+      final songs = MusicApi.tracks(mix['tracks']);
+      if (songs.where((t) => !occupied.contains(extractTrackId(t))).length < 5) continue;
+      occupied.addAll(songs.map(extractTrackId));
       cards[mix['id'] as String] = mix;
     }
   }
@@ -801,11 +836,6 @@ List<Map<String, dynamic>> groupRotationRows(List<Map<String, dynamic>> rows,
     if (anchor == null && cards.isNotEmpty) shelf,
     if (publicCards.isNotEmpty)
       {'kind': 'public_charts', 'id': 'public_charts', 'items': publicCards},
-    if (!rows.any((r) => r['kind'] == 'trending' && MusicApi.tracks(r['items']).isNotEmpty))
-      if (publicCards.where((c) => c['id'] == 'home-chart:youtube_daily:GLOBAL' &&
-          c['stale'] != true).firstOrNull case final daily?)
-        {'kind': 'trending', 'id': 'global-daily', 'title': 'Trending Now · Global',
-         'item_type': 'track', 'items': daily['tracks'], 'has_more': false},
   ];
 }
 
@@ -963,6 +993,7 @@ class QuickPlayShelf extends StatefulWidget {
     required this.tracks,
     required this.onPlay,
     required this.onMenu,
+    this.onExpand,
     this.onPlayAll,
     this.initialPage = 0,
     this.onPageChanged,
@@ -971,7 +1002,7 @@ class QuickPlayShelf extends StatefulWidget {
   final MusicApi api;
   final List<Map<String, dynamic>> tracks;
   final ValueChanged<Map<String, dynamic>> onPlay, onMenu;
-  final VoidCallback? onPlayAll;
+  final VoidCallback? onPlayAll, onExpand;
   final bool desktop, mobile;
   final int initialPage;
   final ValueChanged<int>? onPageChanged;
@@ -1035,6 +1066,9 @@ class _QuickPlayShelfState extends State<QuickPlayShelf> {
           SectionHeading(
             title: 'Quick Play',
             action: Row(mainAxisSize: MainAxisSize.min, children: [
+              if (widget.onExpand != null && _count > 1)
+                IconButton(tooltip: 'View all Quick Play', onPressed: widget.onExpand,
+                  icon: const Icon(Icons.arrow_forward_rounded, size: 18)),
               IconButton(
                 tooltip: 'Play all Quick Play songs',
                 onPressed: widget.onPlayAll,
@@ -1080,6 +1114,7 @@ class ListeningMixShelf extends StatefulWidget {
   const ListeningMixShelf({
     super.key,
     this.desktop = false,
+    this.onExpand,
     this.anchors = const [],
     required this.api,
     required this.title,
@@ -1095,6 +1130,7 @@ class ListeningMixShelf extends StatefulWidget {
   final String title;
   final List<Map<String, dynamic>> tracks;
   final bool desktop;
+  final ValueChanged<List<Map<String, dynamic>>>? onExpand;
   final List<Map<String, dynamic>> anchors;
   final ValueChanged<Map<String, dynamic>> onPlay;
   final ValueChanged<Map<String, dynamic>> onMenu;
@@ -1199,7 +1235,10 @@ class _ListeningMixShelfState extends State<ListeningMixShelf> {
   @override
   Widget build(BuildContext context) {
     if (widget.tracks.isEmpty) return const SizedBox.shrink();
-    final reasons = widget.tracks.map(widget.caption).toList();
+    String normalized(Object? value) => '${value ?? ''}'.toLowerCase()
+        .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), ' ').trim();
+    final reasons = <String?>[];
+    final recordings = <String, _Item>{};
     final seeds = <String, Map<String, dynamic>>{};
     final counts = <String, int>{};
     final byArtist = <String, Map<String, dynamic>>{};
@@ -1208,24 +1247,42 @@ class _ListeningMixShelfState extends State<ListeningMixShelf> {
       final id = extractTrackId(t);
       if (id == null || t['playable'] == false) continue;
       byId.putIfAbsent(id, () => t);
+      final title = normalized(t['title']);
+      final artist = normalized(t['artist'] ?? t['channel']);
+      if (title.isNotEmpty && artist.isNotEmpty) {
+        recordings.putIfAbsent('$title|$artist', () => t);
+      }
       final source = extractPlaybackSourceId(t);
       if (source != null) byId.putIfAbsent(source, () => t);
       byArtist.putIfAbsent('${t['artist'] ?? t['channel']}'.trim().toLowerCase(), () => t);
     }
-    for (var i = 0; i < reasons.length; i++) {
-      final reason = reasons[i];
+    for (final song in widget.tracks) {
+      final linked = song['related_to_track'];
+      var anchor = byId[linked];
+      if (linked is String && linked.startsWith('recording:')) {
+        final parts = linked.substring('recording:'.length).split('|');
+        if (parts.length == 2) {
+          anchor ??= recordings['${normalized(parts.first)}|${normalized(parts.last)}'];
+        }
+      }
+      final title = anchor?['title']?.toString().trim() ?? '';
+      final reason = title.isNotEmpty ? 'Similar to $title' : widget.caption(song);
+      reasons.add(reason);
       if (reason == null || reason.isEmpty) continue;
       counts.update(reason, (n) => n + 1, ifAbsent: () => 1);
-      final linked = widget.tracks[i]['related_to_track'];
       final seed = reason.startsWith('Similar to ')
-          ? byId[linked] ?? (linked is String && RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(linked)
+          ? anchor ?? (linked is String && RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(linked)
               ? <String, dynamic>{'track_key': linked, 'title': _label(reason)} : null)
           : byArtist[_label(reason).trim().toLowerCase()];
       if (seed != null) seeds[reason] = seed;
     }
     final ranked = counts.keys.where((r) => seeds.containsKey(r) || counts[r]! >= 4).toList()
       ..sort((a, b) => counts[b]!.compareTo(counts[a]!));
-    final filters = ranked.take(8).toList();
+    final filters = <String>{
+      ...ranked.where((s) => s.startsWith('Similar to ')).take(4),
+      ...ranked.where((s) => s.startsWith('Related to ')).take(4),
+      ...ranked,
+    }.take(8).toList();
     final active = filters.contains(_filter) ? _filter : null;
     final selected = seeds[active];
     final seedId = extractTrackId(selected);

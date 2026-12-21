@@ -149,6 +149,30 @@ def allocate_home_rows(
         "todays_pick": 1,
         "quiet_picks": 2,
     }
+    # Keep a full recommendation page. If its deeper pages would
+    # starve Quiet Picks, leave just enough shared titles for that row.
+    related = next((row for row in rows if row.kind == "because_you_played"), None)
+    quiet = next((row for row in rows if row.kind == "quiet_picks"), None)
+    if related and quiet and len(related.items) > 12:
+        other_ids = {_allocation_key(item) for row in rows if row.kind == "todays_pick"
+                     for item in row.items} - history_ids - {""}
+        # Today's Pick has only eight choices. Protect it when the larger
+        # recommendation row can still fill its entire first page.
+        related_ids = {_allocation_key(item) for item in related.items} - history_ids - {""}
+        if len(other_ids - related_ids) < 6 and len(related_ids - other_ids) >= 12:
+            related.items = [item for item in related.items if _allocation_key(item) not in other_ids]
+        eligible = {_allocation_key(item) for item in quiet.items} - history_ids - other_ids - {""}
+        needed = 20 - len(eligible - {_allocation_key(item) for item in related.items})
+        if needed > 0:
+            reserve = set()
+            for item in reversed(related.items[12:]):
+                key = _allocation_key(item)
+                if key in eligible:
+                    reserve.add(key)
+                    if len(reserve) >= needed:
+                        break
+            if len(reserve) >= needed:
+                related.items = [item for item in related.items if _allocation_key(item) not in reserve]
     ordered_rows = sorted(rows, key=lambda row: priority.get(row.kind, 3))
     for row in ordered_rows:
         if row.kind in HISTORY_ROWS:

@@ -65,6 +65,10 @@ Widget _head(
             child:
                 onOpen == null ? title : InkWell(onTap: onOpen, child: title),
           ),
+          if (onOpen != null)
+            SizedBox.square(dimension: 32, child: IconButton(tooltip: 'View all $text', onPressed: onOpen, padding: EdgeInsets.zero,
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.arrow_forward_rounded, size: 18))),
           if (action != null) action,
         ],
       ),
@@ -730,6 +734,8 @@ Widget _desktopMix(
           _head(
             context,
             widget.title,
+            onOpen: matches.length > columns && widget.onExpand != null
+                ? () => widget.onExpand!(matches) : null,
             action: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -891,6 +897,7 @@ Widget _desktopQuick(BuildContext context, _QuickPlayShelfState state) {
       _head(
         context,
         'Quick Play',
+        onOpen: state._count > 1 ? widget.onExpand : null,
         action: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1089,21 +1096,7 @@ class DesktopHome extends StatelessWidget {
                     padding: EdgeInsets.all(win <= 940 ? 7 : 9),
                     child: Row(
                       children: [
-                        if ((kind == 'mix'
-                                ? MixCoverDesign.fromItem(item)
-                                : null)
-                            case final design?)
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(6),
-                            child: Image.asset(
-                              'assets/mix_covers/${design.asset}.webp',
-                              width: artSize,
-                              height: artSize,
-                              fit: BoxFit.cover,
-                            ),
-                          )
-                        else
-                          _art(api, item, artSize, kind: kind),
+                        _art(api, item, artSize, kind: kind),
                         SizedBox(width: win < 1190 ? 8 : 14),
                         Expanded(
                           child: Column(
@@ -1132,6 +1125,9 @@ class DesktopHome extends StatelessWidget {
             );
           },
         ),
+        tap: data.length <= columns ? null : () => openShelf({
+          'kind': kind, 'item_type': kind, 'title': title, 'items': data,
+        }),
       );
     }
 

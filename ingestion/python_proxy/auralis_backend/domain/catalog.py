@@ -417,12 +417,10 @@ def verified_playback_source(item: Dict[str, Any]) -> Dict[str, str]:
 
 
 def is_placeholder_artwork_url(value: Any) -> bool:
-    """Last.fm's observed star image is a successful response, not artwork."""
+    """Ignore the known placeholder image across CDN hostnames."""
     try:
         parsed = urlparse(_text(value))
-        host = (parsed.hostname or "").casefold()
-        return (host in {"lastfm.freetls.fastly.net", "lastfm-img.freetls.fastly.net"}
-                and parsed.path.rsplit("/", 1)[-1].split(".", 1)[0].casefold()
+        return (parsed.path.rsplit("/", 1)[-1].split(".", 1)[0].casefold()
                 == "2a96cbd8b46e442fc41c2b86b821562f")
     except ValueError:
         return False

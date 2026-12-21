@@ -403,11 +403,16 @@ class HomeFeedWorker:
         )
 
     def _refresh_candidates(self, job: HomeJobRecord) -> Any:
+        reason = str((job.payload or {}).get("reason") or "candidate_refresh")
+        idle = reason == "idle_reserve_enrichment"
+        # Legacy guest jobs can survive a deployment. Guest Home consumes
+        # shared charts and browser history, never private idle reserves.
+        if idle and (job.user_scope_id == "guest" or job.user_scope_id.startswith("guest:")):
+            return None
         started = time.perf_counter()
         request = self._request(job)
         taste = build_taste_profile(self._server, request)
         taste = with_home_supply_profile(taste)
-        reason = str((job.payload or {}).get("reason") or "candidate_refresh")
         outcome = self._candidate_supply.refresh(
             taste,
             force=reason in {
@@ -432,7 +437,7 @@ class HomeFeedWorker:
             flush=True,
         )
         if not outcome.ready:
-            if job.attempts < job.max_attempts:
+            if not idle and job.attempts < job.max_attempts:
                 raise RetryableHomeJob(
                     outcome.reason,
                     delay_seconds=(
@@ -467,7 +472,7 @@ class HomeFeedWorker:
             # compose epochs, so do not restart radio/provider work here. A
             # bounded retry may continue deficient acquisition, after which
             # the idle scheduler owns the next check.
-            if outcome.expansion_needed and job.attempts < job.max_attempts:
+            if not idle and outcome.expansion_needed and job.attempts < job.max_attempts:
                 raise RetryableHomeJob(
                     "candidate_reserve_replenish",
                     delay_seconds=(
@@ -491,7 +496,7 @@ class HomeFeedWorker:
         # continues filling deficient reserve partitions. The final attempt
         # always completes so optional expansion can never become an infinite
         # feed-preparation loop.
-        if outcome.expansion_needed and job.attempts < job.max_attempts:
+        if not idle and outcome.expansion_needed and job.attempts < job.max_attempts:
             raise RetryableHomeJob(
                 "candidate_reserve_replenish",
                 delay_seconds=outcome.retry_after_seconds,
@@ -552,6 +557,12 @@ class HomeFeedWorker:
     ) -> None:
         """Keep deficient reserves warm without an unbounded request loop."""
 
+        # One optional follow-up per active refresh. A fresh generation key
+        # must never reset the retry budget for an idle job.
+        if (job.user_scope_id == "guest" or job.user_scope_id.startswith("guest:")
+                or (job.payload or {}).get("reason") == "idle_reserve_enrichment"
+                or getattr(outcome, "reason", "") == "no_scheduled_candidate_work"):
+            return
         made_progress = bool(getattr(outcome, "made_progress", False))
         delay = (
             SUPPLY_IDLE_PROGRESS_RECHECK_SECONDS
@@ -581,14 +592,8 @@ class HomeFeedWorker:
         )
 
     def _repair_artwork(self, job: HomeJobRecord) -> None:
-        cover = (job.payload or {}).get("mix_image")
-        if isinstance(cover, dict):
-            from ..discovery.home_mix_artwork import prepare_mix_cover
-
-            # An old queued cover cannot consume a later hour's allowance.
-            if job.generation_key == f"mix-image:{int(time.time() // 3600)}":
-                result = prepare_mix_cover(self._server, cover)
-                print(f"[EBB:home-worker] mix_image={result}", flush=True)
+        # Legacy generation jobs are obsolete. Home uses a shared cover library.
+        if (job.payload or {}).get("mix_image"):
             return
         editorial = (job.payload or {}).get("mix_editorial")
         if isinstance(editorial, dict):
@@ -762,13 +767,11 @@ class HomeFeedWorker:
             raise RetryableHomeJob(outcome.reason)
         if outcome.stored and outcome.editorial_seed:
             seed = outcome.editorial_seed
-            image = "styles" in seed
-            generation = (f"mix-image:{int(time.time() // 3600)}" if image else
-                          f"mix-editorial:{seed['key']}:{int(time.time() // 86400)}")
+            generation = f"mix-editorial:{seed['key']}:{int(time.time() // 86400)}"
             try:
                 self._repositories.jobs.enqueue_coalesced(
                     "shared-home-editorial", HomeJobType.REPAIR_ARTWORK,
-                    generation, payload={"mix_image" if image else "mix_editorial": seed},
+                    generation, payload={"mix_editorial": seed},
                     priority=12, max_attempts=1,
                 )
             except Exception as exc:

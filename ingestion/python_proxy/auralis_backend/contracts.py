@@ -187,6 +187,7 @@ class RelatedTracksRequest(BaseModel):
 
 class FamiliarTracksRequest(BaseModel):
     user_scope_id: str = Field(default="guest", max_length=128)
+    rediscover: List[Dict[str, Any]] = Field(default_factory=list, max_length=48)
     known: List[Dict[str, Any]] = Field(default_factory=list, max_length=48)
     seed: Dict[str, Any] = Field(default_factory=dict)
     avoid_ids: List[str] = Field(default_factory=list, max_length=256)

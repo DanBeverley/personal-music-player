@@ -90,6 +90,7 @@ class CatalogTrackSearch extends StatefulWidget {
       required this.isAdded,
       this.onPlay,
       this.active = true,
+      this.autofocus = false,
       this.bare = false,
       this.expanded = true,
       this.label = 'Find songs to add',
@@ -99,7 +100,7 @@ class CatalogTrackSearch extends StatefulWidget {
   final Future<void> Function(Map<String, dynamic>)? onPlay;
   final bool Function(Map<String, dynamic>) isAdded;
   final bool active;
-  final bool bare, expanded;
+  final bool bare, expanded, autofocus;
   final String label, actionLabel;
   @override
   State<CatalogTrackSearch> createState() => _CatalogTrackSearchState();
@@ -353,6 +354,7 @@ class _CatalogTrackSearchState extends State<CatalogTrackSearch>
       child: TextField(
           controller: _query,
           focusNode: _focus,
+          autofocus: widget.autofocus,
           maxLength: 200,
           onChanged: _changed,
           onSubmitted: (_) => unawaited(_search()),

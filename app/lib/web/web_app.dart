@@ -33,7 +33,7 @@ import 'playback_diagnostics.dart';
 import 'ui_performance.dart';
 import 'artwork_image.dart';
 
-const webBuild = '2026-12-18-queue18';
+const webBuild = '2026-12-21-history25';
 
 PreparationPolicy _browserPreparationPolicy() {
   final connection = web.window.navigator.getProperty<JSObject?>('connection'.toJS);
@@ -251,6 +251,7 @@ class _PlayerPageState extends State<_PlayerPage> {
         'kind': event.type,
         'online': web.window.navigator.onLine,
       });
+      if (event.type == 'online' && mounted) player.networkRestored();
       if (event.type == 'online' && mounted && _foreground) {
         setState(() => _homeForegroundRevision++);
         unawaited(_hydrateHistory(force: true));
@@ -771,6 +772,7 @@ class _PlayerPageState extends State<_PlayerPage> {
       if (payload['status'] != 'success')
         throw StateError('History is unavailable.');
       history.reconcileAccount(
+        older: MusicApi.tracks(payload['older_plays']),
         recent: MusicApi.tracks(payload['recent_track_snapshots']),
         frequent: MusicApi.tracks(payload['frequent_track_snapshots']),
         acknowledgedPlayKeys: (payload['acknowledged_play_keys'] as List? ?? [])
@@ -1307,6 +1309,7 @@ class _PlayerPageState extends State<_PlayerPage> {
           key: ValueKey(_guestHome.scopeId),
           api: api,
           load: _catalog.homePublicCollections,
+          history: [..._guestHome.snapshots.reversed, ..._guestHome.frequentSnapshots],
           recent: GuestHomeState.jumpBackIn(
             _guestHome.snapshots, _guestHome.frequentSnapshots,
           ),
@@ -1333,6 +1336,7 @@ class _PlayerPageState extends State<_PlayerPage> {
           onDownload: _saveDownload,
           homeSignals: _homeSignals,
           listeningHistory: () => [
+            ..._listeningHistory.olderPlays,
             ..._listeningHistory.snapshots,
             ..._listeningHistory.frequentSnapshots,
           ],

@@ -85,7 +85,7 @@ def _era(item):
 def _descriptors(item):
     activity, music = set(), {}
     weights = {str(row.get('name') or '').strip().casefold(): row['weight']
-               for row in item.get('lastfm_track_tags') or []
+               for row in item.get('recording_tags') or []
                if isinstance(row, dict) and isinstance(row.get('weight'), (int, float))}
     for value in recording_tags(item):
         tag = _TAG_ALIASES.get(value) or music_genre_label(value)

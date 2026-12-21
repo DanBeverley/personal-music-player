@@ -39,7 +39,7 @@ from ..discovery.home_collections import has_home_playback_proof, home_theme_sho
 from ..discovery.home_hypotheses import enabled as hypotheses_enabled
 from ..discovery.rotation_library import prepare_rotation_library
 from ..discovery.track_tags import (
-    TAG_LOOKUP_BUDGET, enrich_recording_tags, recording_tag_refresh_due,
+    enrich_recording_tags, recording_tag_refresh_due,
 )
 from .composer import current_feed_artifacts, rotation_exposure_taste
 from .contracts import (
@@ -240,7 +240,7 @@ def _album_artist_evidence(inventory, taste):
                     or not .6 <= strength <= 1):
                 continue
             record = {field: edge[field] for field in (
-                'musicbrainz_artist_id', 'related_to_artist',
+                'provider_artist_id', 'musicbrainz_artist_id', 'related_to_artist',
                 'relationship_provider', 'relationship_evidence') if edge.get(field)}
             record.update(artist=name, artist_graph_keys=[parent],
                           relation_strength=strength, album_relation_origin='artist_graph')
@@ -938,7 +938,6 @@ class CandidateSupplyService:
             print(f"[EBB:home-supply] chart_supply={type(exc).__name__}", flush=True)
             chart_supply = {}
 
-        remaining_tag_lookups = TAG_LOOKUP_BUDGET
         for _cycle in range(max(1, min(int(max_cycles or 1), 4))):
             plan = build_enrichment_plan(
                 taste,
@@ -990,6 +989,7 @@ class CandidateSupplyService:
                     supply,
                     taste,
                     max_new_verifications=16 - len(known_matches),
+                    catalog_pages=2 if first_feed else 1,
                     max_workers=4,
                     hydrate_artist_artwork=False,
                 )
@@ -1025,31 +1025,10 @@ class CandidateSupplyService:
                                                   **{kind: len(items) for kind, items in market.items()}})
             if not first_feed or targeted_themes:
                 tags_before = (built.acquisition_ledger.get("recording_tag_enrichment") or {}) if built else {}
-                tag_now = time.time()
-                tag_retry_at = tags_before.get("retry_at")
-                tag_budget = (0 if targeted_themes and tag_retry_at and tag_retry_at > tag_now
-                              else remaining_tag_lookups)
-                candidate, lookups = enrich_recording_tags(
-                    self._server, candidate, now=tag_now, budget=tag_budget,
-                    **({
-                        "include_charts": True,
-                        "taste": theme_taste,
-                        "previous": built,
-                        "priority_tags": (built.acquisition_ledger.get("theme_shortages") or {}) if built else (),
-                    } if targeted_themes else {}),
+                candidate = enrich_recording_tags(
+                    candidate, taste=theme_taste if targeted_themes else None,
                 )
-                remaining_tag_lookups -= lookups
                 tags_after = candidate.acquisition_ledger.get("recording_tag_enrichment") or {}
-                if targeted_themes and tag_budget == 0 and tags_after.get("retry_at") and tag_retry_at:
-                    tags_after["retry_at"] = min(tags_after["retry_at"], tag_retry_at)
-                if targeted_themes and tag_budget and (lookups or tags_after.get("cache_errors")):
-                    print("[EBB:home-tags] " + " ".join(
-                        f"{key}={tags_after.get(key, 0)}" for key in (
-                            "anchors", "tagged_anchors", "anchor_artists", "tagged_anchor_artists",
-                            "tagged_supply", "lookups",
-                            "not_found", "lookup_errors", "mbid_fallbacks", "cache_errors", "pending",
-                        )
-                    ), flush=True)
                 tag_progress = tag_progress or any(
                     tags_after.get(key, 0) > tags_before.get(key, 0)
                     for key in ("tagged_anchors", "tagged_supply")

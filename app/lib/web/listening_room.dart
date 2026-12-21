@@ -6,6 +6,7 @@ import 'artwork_image.dart';
 import 'catalog_api.dart';
 import 'design_system.dart';
 import 'queue_screen.dart';
+import 'queue_facets.dart';
 import 'collection_search.dart';
 import 'lyrics_panel.dart';
 import 'song_discussion.dart';
@@ -259,7 +260,6 @@ class _ListeningRoomState extends State<ListeningRoom> {
   ListeningRoomPane _pane = ListeningRoomPane.playing;
   int _navigation = 0;
   bool _moving = false;
-  final _filter = TextEditingController();
   WebPlayer get _player => widget.player;
 
   String _title(Map<String, dynamic> track) => '${track['title'] ?? ''}';
@@ -279,6 +279,8 @@ class _ListeningRoomState extends State<ListeningRoom> {
   void didUpdateWidget(covariant ListeningRoom oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.player != _player) {
+      _facetRevision = null;
+      _facet = null;
       oldWidget.player.removeListener(_resolvePlayingArtist);
       _player.addListener(_resolvePlayingArtist);
     }
@@ -300,7 +302,6 @@ class _ListeningRoomState extends State<ListeningRoom> {
   @override
   void dispose() {
     _player.removeListener(_resolvePlayingArtist);
-    _filter.dispose();
     _roomScroll.dispose();
     super.dispose();
   }
@@ -835,137 +836,129 @@ class _ListeningRoomState extends State<ListeningRoom> {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
       _Turntable(player: _player, width: w),
       SizedBox(height: phone ? 12 : 26),
-      SizedBox(
-          width: width * (phone ? .94 : .84),
-          child: Row(children: [
-            if (upcoming.isNotEmpty) ...[
-              SizedBox(
-                  height: side + 10,
-                  width: side * (1 + .66 * (upcoming.length - 1)),
-                  child: Stack(clipBehavior: Clip.none, children: [
-                    for (final (i, track) in upcoming.indexed)
-                      Positioned(
-                          left: i * side * .66,
-                          top: 5,
-                          child: _Sleeve(
-                              key: ObjectKey(track),
-                              index: i,
-                              side: side,
-                              title: _title(track),
-                              urls: _player.api.artworkUrls(track, 'track'),
-                              onTap: () {
-                                final at = _player.queue.indexOf(track);
-                                if (at >= 0) unawaited(_player.playIndex(at));
-                              })),
-                  ])),
-              const SizedBox(width: 16),
-            ],
-            Expanded(
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                  const Text('UP NEXT',
-                      style: TextStyle(
-                          color: NeatieDesign.accent,
-                          letterSpacing: 1.6,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w800)),
-                  const SizedBox(height: 4),
-                  Text(
-                      upcoming.isEmpty
-                          ? 'End of queue'
-                          : _title(upcoming.first),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          fontSize: phone ? 12 : 14)),
-                  if (upcoming.isNotEmpty)
-                    Text(_artist(upcoming.first),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: NeatieDesign.muted, fontSize: 12)),
-                ])),
-            if (!phone)
-              IconButton(
-                  tooltip: 'Go to queue',
-                  onPressed: () => _go(ListeningRoomPane.list),
-                  icon: const Icon(Icons.queue_music, size: 20))
-          ]))
+      _TrackChange(
+          trackId: extractTrackId(upcoming.firstOrNull),
+          child: SizedBox(
+              width: width * (phone ? .94 : .84),
+              child: Row(children: [
+                if (upcoming.isNotEmpty) ...[
+                  SizedBox(
+                      height: side + 10,
+                      width: side * (1 + .66 * (upcoming.length - 1)),
+                      child: Stack(clipBehavior: Clip.none, children: [
+                        for (final (i, track) in upcoming.indexed)
+                          Positioned(
+                              left: i * side * .66,
+                              top: 5,
+                              child: _Sleeve(
+                                  key: ObjectKey(track),
+                                  index: i,
+                                  side: side,
+                                  title: _title(track),
+                                  urls: _player.api.artworkUrls(track, 'track'),
+                                  onTap: () {
+                                    final at = _player.queue.indexOf(track);
+                                    if (at >= 0)
+                                      unawaited(_player.playIndex(at));
+                                  })),
+                      ])),
+                  const SizedBox(width: 16),
+                ],
+                Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                      const Text('UP NEXT',
+                          style: TextStyle(
+                              color: NeatieDesign.accent,
+                              letterSpacing: 1.6,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 4),
+                      Text(
+                          upcoming.isEmpty
+                              ? 'End of queue'
+                              : _title(upcoming.first),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: phone ? 12 : 14)),
+                      if (upcoming.isNotEmpty)
+                        Text(_artist(upcoming.first),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: NeatieDesign.muted, fontSize: 12)),
+                    ])),
+                if (!phone)
+                  IconButton(
+                      tooltip: 'Go to queue',
+                      onPressed: () => _go(ListeningRoomPane.list),
+                      icon: const Icon(Icons.queue_music, size: 20))
+              ])))
     ]));
   }
 
+  String? _facet;
+  int? _facetRevision;
+  Map<String, List<int>> _facets = const {};
+
   Widget _queue(double width) {
-    final tracks = _player.queue;
+    if (_facetRevision != _player.queueRevision) {
+      _facetRevision = _player.queueRevision;
+      _facets = queueFacets(_player.queue);
+      if (!_facets.containsKey(_facet)) _facet = null;
+    }
+    final indices = _facets[_facet];
+    final tracks = indices?.map((i) => _player.queue[i]).toList() ?? _player.queue;
     final duration =
         tracks.fold<int>(0, (total, t) => total + trackDurationSeconds(t));
     final search = SizedBox(
         width: width < 490 ? width : 163,
         height: 40,
-        child: TextField(
-            controller: _filter,
-            style: const TextStyle(fontSize: 13),
-            decoration: InputDecoration(
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(vertical: 11),
-                hintText: 'Search songs',
-                filled: true,
-                fillColor: Colors.white.withValues(alpha: .035),
-                prefixIconConstraints:
-                    const BoxConstraints.tightFor(width: 38, height: 38),
-                enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(22),
-                    borderSide: const BorderSide(color: NeatieDesign.line)),
-                border:
-                    OutlineInputBorder(borderRadius: BorderRadius.circular(22)),
-                prefixIcon: ValueListenableBuilder(
-                    valueListenable: _filter,
-                    builder: (_, value, child) => value.text.isEmpty
-                        ? child!
-                        : IconButton(
-                            tooltip: 'Clear search',
-                            onPressed: _filter.clear,
-                            icon: const Icon(Icons.close, size: 16)),
-                    child: IconButton(
-                      tooltip: 'Find songs in catalog',
-                      icon: const Icon(Icons.search, size: 17),
-                      onPressed: () => showModalBottomSheet<void>(
-                        context: context,
-                        isScrollControlled: true,
-                        useSafeArea: true,
-                        builder: (sheet) => FractionallySizedBox(
-                          heightFactor: .8,
-                          child: Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              16,
-                              16,
-                              16,
-                              MediaQuery.viewInsetsOf(sheet).bottom,
-                            ),
-                            child: SingleChildScrollView(
-                              child: CatalogTrackSearch(
-                                api: _player.api,
-                                label: 'Search songs',
-                                isAdded: (track) => _player.queue.any(
-                                  (item) =>
-                                      extractTrackId(item) ==
-                                      extractTrackId(track),
-                                ),
-                                onAdd: (track) async =>
-                                    _player.addToQueue(track),
-                                onPlay: (track) {
-                                  Navigator.pop(sheet);
-                                  return playQueueSearchResult(_player, track);
-                                },
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    )))));
-    final modes = Wrap(spacing: 6, runSpacing: 4, children: [
+        child: OutlinedButton.icon(
+          style: OutlinedButton.styleFrom(
+            side: const BorderSide(color: NeatieDesign.line),
+            foregroundColor: NeatieDesign.muted,
+            backgroundColor: Colors.white.withValues(alpha: .035),
+          ),
+          icon: const Icon(Icons.search, size: 17),
+          label: const Text('Search songs', style: TextStyle(fontSize: 13)),
+          onPressed: () => showModalBottomSheet<void>(
+            context: context,
+            isScrollControlled: true,
+            useSafeArea: true,
+            builder: (sheet) => FractionallySizedBox(
+              heightFactor: .8,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  16,
+                  16,
+                  MediaQuery.viewInsetsOf(sheet).bottom,
+                ),
+                child: SingleChildScrollView(
+                  child: CatalogTrackSearch(
+                    api: _player.api,
+                    autofocus: true,
+                    label: 'Search songs',
+                    isAdded: (track) => _player.queue.any(
+                      (item) => extractTrackId(item) == extractTrackId(track),
+                    ),
+                    onAdd: (track) async => _player.addToQueue(track),
+                    onPlay: (track) {
+                      Navigator.pop(sheet);
+                      return playQueueSearchResult(_player, track);
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ));
+    final modes = SingleChildScrollView(scrollDirection: Axis.horizontal, child: Row(spacing: 6, children: [
       if (_player.canChooseQueueMode)
         for (final mode in QueueMode.values)
           if (mode != QueueMode.artist ||
@@ -980,7 +973,7 @@ class _ListeningRoomState extends State<ListeningRoom> {
                   },
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis),
-              selected: mode == _player.queueMode,
+              selected: indices == null && mode == _player.queueMode,
               showCheckmark: false,
               shape: const StadiumBorder(),
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -990,19 +983,25 @@ class _ListeningRoomState extends State<ListeningRoom> {
               labelStyle: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w700,
-                  color: mode == _player.queueMode
+                  color: indices == null && mode == _player.queueMode
                       ? NeatieDesign.background
                       : NeatieDesign.muted),
               onSelected: _player.preparingSelection
                   ? null
                   : (selected) {
                       if (selected) {
-                        _filter.clear();
-                        unawaited(_player.selectQueueMode(mode));
+                        setState(() => _facet = null);
+                        if (mode != _player.queueMode) unawaited(_player.selectQueueMode(mode));
                       }
                     },
-            )
-    ]);
+            ),
+      for (final name in _facets.keys)
+        ChoiceChip(label: Text(name), selected: name == _facet,
+          showCheckmark: false, shape: const StadiumBorder(),
+          selectedColor: NeatieDesign.ink,
+          labelStyle: TextStyle(fontSize: 13, color: name == _facet ? NeatieDesign.background : NeatieDesign.muted),
+          onSelected: (value) => setState(() => _facet = value ? name : null))
+    ]));
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text('Play queue',
           style: NeatieDesign.display(width < 420 ? 24 : 33)
@@ -1019,19 +1018,18 @@ class _ListeningRoomState extends State<ListeningRoom> {
         Row(children: [Expanded(child: modes), search]),
       const SizedBox(height: 16),
       Expanded(
-          child: ValueListenableBuilder(
-              valueListenable: _filter,
-              builder: (_, value, __) => QueueScreen(
-                    player: _player,
-                    active: widget.active && _pane == ListeningRoomPane.list,
-                    filter: value.text,
-                    onLike: widget.onLike,
-                    onAddToPlaylist: widget.onAddToPlaylist,
-                    onDownload: widget.onDownload,
-                    onExcludeRecommendation: widget.onExcludeRecommendation,
-                    likesListenable: widget.likesListenable,
-                    isLiked: widget.isLiked,
-                  )))
+          child: QueueScreen(
+        key: ValueKey(_facet),
+        indices: indices,
+        player: _player,
+        active: widget.active && _pane == ListeningRoomPane.list,
+        onLike: widget.onLike,
+        onAddToPlaylist: widget.onAddToPlaylist,
+        onDownload: widget.onDownload,
+        onExcludeRecommendation: widget.onExcludeRecommendation,
+        likesListenable: widget.likesListenable,
+        isLiked: widget.isLiked,
+      ))
     ]);
   }
 
@@ -1133,7 +1131,14 @@ class _ListeningRoomState extends State<ListeningRoom> {
                     final narrow = screen.width <= 1000;
                     final right = phone ? w : w * (narrow ? .51 : .45);
                     final left = w * (narrow ? .45 : .49);
-                    final deck = _deck(phone ? w : left, h, phone);
+                    // The mobile deck scrolls away. The desktop deck stays
+                    // alongside lyrics and queue until the artist section.
+                    final deck = TickerMode(
+                        enabled: widget.active &&
+                            (phone
+                                ? _pane == ListeningRoomPane.playing
+                                : _pane != ListeningRoomPane.artist),
+                        child: _deck(phone ? w : left, h, phone));
                     final reserve = widget.onExit == null
                         ? 0.0
                         : phone
@@ -1182,7 +1187,8 @@ class _ListeningRoomState extends State<ListeningRoom> {
                               height: math.max(330.0, h - reserve - 110),
                               child: LyricsPanel(
                                   player: _player,
-                                  active: widget.active,
+                                  active: widget.active &&
+                                      _pane == ListeningRoomPane.lyrics,
                                   onAskLine: _ask))),
                       section(
                           ListeningRoomPane.list,
@@ -1523,6 +1529,54 @@ class _PlayingArtistPreviewState extends State<_PlayingArtistPreview> {
       );
 }
 
+/// Key motion to the recording, not transient buffering or metadata updates.
+class _TrackChange extends StatelessWidget {
+  const _TrackChange({required this.trackId, required this.child});
+  final String? trackId;
+  final Widget child;
+
+  static Widget _transition(Widget child, Animation<double> animation) =>
+      FadeTransition(
+        opacity: animation,
+        child: SlideTransition(
+          position:
+              Tween<Offset>(begin: const Offset(.06, .025), end: Offset.zero)
+                  .animate(animation),
+          child: child,
+        ),
+      );
+
+  static Widget _layout(Widget? current, List<Widget> previous) => Stack(
+        alignment: Alignment.center,
+        clipBehavior: Clip.none,
+        children: [
+          for (final outgoing in previous)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ExcludeSemantics(child: ExcludeFocus(child: outgoing)),
+              ),
+            ),
+          if (current != null) current,
+        ],
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final animate = TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
+    return AnimatedSwitcher(
+      duration: animate ? const Duration(milliseconds: 320) : Duration.zero,
+      reverseDuration:
+          animate ? const Duration(milliseconds: 180) : Duration.zero,
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: _transition,
+      layoutBuilder: _layout,
+      child: KeyedSubtree(key: ValueKey(trackId), child: child),
+    );
+  }
+}
+
 class _Turntable extends StatelessWidget {
   const _Turntable({required this.player, required this.width});
   final WebPlayer player;
@@ -1543,24 +1597,26 @@ class _Turntable extends StatelessWidget {
         child: GestureDetector(
           onTap: () =>
               player.canPause ? player.pause() : unawaited(player.play()),
-          child: Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(11),
-              boxShadow: const [
-                BoxShadow(
-                  color: Colors.black54,
-                  blurRadius: 34,
-                  offset: Offset(0, 14),
+          child: _TrackChange(
+              trackId: extractTrackId(player.current),
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(11),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Colors.black54,
+                      blurRadius: 34,
+                      offset: Offset(0, 14),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: ArtworkImage(
-              urls: player.api.artworkUrls(player.current!, 'track'),
-              width: w * .76,
-              height: w * .76,
-            ),
-          ),
+                clipBehavior: Clip.antiAlias,
+                child: ArtworkImage(
+                  urls: player.api.artworkUrls(player.current!, 'track'),
+                  width: w * .76,
+                  height: w * .76,
+                ),
+              )),
         ),
         builder: (context, t, cover) => Stack(
           clipBehavior: Clip.none,
@@ -1706,47 +1762,41 @@ class _RecordState extends State<_Record>
 
   @override
   Widget build(BuildContext context) {
+    final labelSize = widget.diameter * .34;
+    // The grooves are concentric, and reflected light is stationary.
+    // Animate just the label instead of compositing the entire platter.
     return ExcludeSemantics(
-      child: RotationTransition(
-        turns: _rotation,
-        child: RepaintBoundary(
-          child: SizedBox(
-            width: widget.diameter,
-            height: widget.diameter,
-            child: CustomPaint(
-              painter: const _RecordPainter(),
-              child: Center(
-                child: ClipOval(
-                  child: SizedBox(
-                    width: widget.diameter * .34,
-                    height: widget.diameter * .34,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        ArtworkImage(
-                          urls: widget.player.api.artworkUrls(
-                            widget.player.current!,
-                            'track',
-                          ),
-                          width: widget.diameter * .34,
-                          height: widget.diameter * .34,
-                        ),
-                        Container(
-                          width: 9,
-                          height: 9,
-                          decoration: const BoxDecoration(
-                            color: Color(0xff151714),
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                      ],
-                    ),
+      child: SizedBox.square(
+        dimension: widget.diameter,
+        child: Stack(alignment: Alignment.center, children: [
+          const Positioned.fill(
+            child:
+                RepaintBoundary(child: CustomPaint(painter: _RecordPainter())),
+          ),
+          RepaintBoundary(
+            child: RotationTransition(
+              turns: _rotation,
+              child: ClipOval(
+                child: _TrackChange(
+                  trackId: extractTrackId(widget.player.current),
+                  child: ArtworkImage(
+                    urls: widget.player.api
+                        .artworkUrls(widget.player.current!, 'track'),
+                    width: labelSize,
+                    height: labelSize,
                   ),
                 ),
               ),
             ),
           ),
-        ),
+          const SizedBox.square(
+            dimension: 9,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                  color: Color(0xff151714), shape: BoxShape.circle),
+            ),
+          ),
+        ]),
       ),
     );
   }

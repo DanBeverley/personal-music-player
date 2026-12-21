@@ -281,8 +281,8 @@ def _snapshot_from_event_payload(
                  if isinstance(row.get(field), str) and 0 < len(row[field]) <= 256}
                 for row in credits[:8] if isinstance(row, dict)
             ]
-    if isinstance(tags := payload.get("lastfm_track_tags"), list):
-        snapshot["lastfm_track_tags"] = [
+    if isinstance(tags := payload.get("recording_tags"), list):
+        snapshot["recording_tags"] = [
             {"name": row["name"], "weight": row.get("weight", 20)}
             for row in tags[:16] if isinstance(row, dict)
             and isinstance(row.get("name"), str) and 0 < len(row["name"]) <= 128

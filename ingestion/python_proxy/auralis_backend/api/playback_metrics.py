@@ -18,6 +18,15 @@ class PlaybackMetric(BaseModel):
     duration_ms: int | None = Field(default=None, ge=0, le=3600000)
     sequence: int | None = Field(default=None, ge=1, le=65535)
 
+    android: bool | None = None
+    hidden: bool | None = None
+    first_hidden_transition: bool | None = None
+    staged_ready: bool | None = None
+    browser_event: Literal["waiting", "stalled"] | None = None
+    ready_state: int | None = Field(default=None, ge=0, le=4)
+    buffered_ms: int | None = Field(default=None, ge=0, le=86400000)
+    advanced_ms: int | None = Field(default=None, ge=0, le=3600000)
+
     @model_validator(mode="after")
     def validate_fields(self):
         if (self.duration_ms is not None) != (self.event in {"start", "stall_end"}):

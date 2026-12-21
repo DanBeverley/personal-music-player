@@ -150,7 +150,7 @@ def _themes(item: dict[str, Any]) -> set[tuple[str, str]]:
     decade = int(release_year) // 10 * 10 if re.fullmatch(r"(19|20)\d{2}", release_year) else None
     weights = {
         str(row.get("name") or "").strip().casefold(): row["weight"]
-        for row in item.get("lastfm_track_tags") or []
+        for row in item.get("recording_tags") or []
         if isinstance(row, dict) and isinstance(row.get("weight"), (int, float))
     }
     genre_weights: dict[str, float] = {}
@@ -294,30 +294,22 @@ def _build_optional_home_rows(
 ) -> list[DiscoveryRow]:
     rows = []
     used: set[str] = set()
-    for kind in ("trending",):
-        items = {}
-        for candidate in pools.get(kind, []):
-            item = candidate.item
-            observed = item.get("recommendation_chart_observed_at")
-            if not isinstance(observed, (float, int)) or not 0 <= now - observed <= _CHART_MAX_AGE:
-                continue
-            if kind == "trending":
-                gain = item.get("recommendation_chart_rank_gain")
-                if not isinstance(gain, (float, int)) or gain < 5:
-                    continue
-            identity = canonical_item_identity(item)
-            if (identity and identity not in used and identity not in items and has_home_playback_proof(candidate, now)
-                    and _candidate_is_admitted(replace(candidate, item=dict(item)), taste, row_kind=kind)):
-                items[identity] = item
-        if len(items) >= HOME_CHART_ROW_MIN_TRACKS[kind]:
-            tracks = list(items.values())[:MARKET_MAX_TRACKS]
-            page_size = 8
-            used.update(list(items)[:MARKET_MAX_TRACKS])
-            rows.append(DiscoveryRow(
-                id=kind, title=kind.title(), kind=kind, item_type="track", items=tracks,
-                next_offset=min(page_size, len(tracks)), has_more=len(tracks) > page_size,
-                meta={"page_size": page_size, "prepared_count": len(tracks), "evidence": "saved_global_charts"},
-            ))
+    from .rising import rising_tracks
+
+    # Protect the visible portion of the other shelves. Deep pages can
+    # still include a song for a different listening reason.
+    reserved = set(reserved_tracks or ())
+    for row in visible_rows:
+        if row.item_type == "track":
+            reserved.update(track_id(item) for item in row.items[:8])
+    tracks = rising_tracks(pools, taste, now, has_home_playback_proof, reserved, MARKET_MAX_TRACKS)
+    if len(tracks) >= HOME_CHART_ROW_MIN_TRACKS["trending"]:
+        used.update(canonical_item_identity(item) for item in tracks)
+        rows.append(DiscoveryRow(
+            id="trending", title="Rising for You", kind="trending", item_type="track", items=tracks,
+            next_offset=len(tracks), has_more=False,
+            meta={"page_size": MARKET_MAX_TRACKS, "prepared_count": len(tracks), "evidence": "external_movement"},
+        ))
 
     used.update(reserved_tracks or ())
     if hypothesis_diagnostics is not None:

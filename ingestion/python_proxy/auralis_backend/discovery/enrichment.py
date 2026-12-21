@@ -13,13 +13,11 @@ import json
 import time
 
 from .schema import DiscoveryArtifact, DiscoveryCandidate, DiscoveryRow, TasteProfile
-from .config import HOME_THEME_SEEDS
 from .candidates import music_genre_label
 from .ranking import listening_album_ids
 from ..domain.catalog import normalize_artist_name
 from .structured_providers import (
     CanonicalRecording,
-    LastFmClient,
     ListenBrainzClient,
     _artist,
 )
@@ -878,8 +876,6 @@ def _request_signature(request: EnrichmentRequest) -> str:
     provider = _request_provider(request)
     if request.kind == 'album_catalog' and provider == 'ytmusic':
         return f'album_catalog:ytmusic:v2:{request.pool}:{request.key.casefold()}:{cursor}'
-    if request.kind == "lastfm_artist_similar":
-        return f"{request.kind}:{provider}:{request.pool}:{request.key.casefold()}:{cursor}:v2"
     return (
         f"{request.kind}:{provider}:{request.pool}:"
         f"{request.key.casefold()}:{cursor}"
@@ -894,8 +890,6 @@ def _request_progress_signature(request: EnrichmentRequest) -> str:
     counter and one artist can be paged forever.
     """
 
-    if request.kind == 'lastfm_theme_tracks' and request.metadata.get('rotation_refill_id'):
-        return f"lastfm_theme_tracks:refill:{request.metadata['rotation_refill_id']}"
     if request.kind == 'artist_catalog' and request.metadata.get('rotation_artist_refill'):
         return f'artist_catalog:rotation_refill:{request.key.casefold()}'
     if request.kind == 'album_catalog' and _request_provider(request) == 'ytmusic':
@@ -909,10 +903,10 @@ def _request_progress_signature(request: EnrichmentRequest) -> str:
 
 
 def rotation_refill_requests(ledger):
-    """Fill short mixes from their listening anchors before using genre pages."""
+    """Refill a short mix from an actual listening anchor."""
     progress = ledger.get('request_progress') or {}
     now = time.time()
-    anchors, started, waiting = [], [], []
+    anchors = []
     for refill in ledger.get('rotation_theme_refills') or ():
         if not isinstance(refill, dict) or not refill.get('id') or not refill.get('tag'):
             continue
@@ -925,7 +919,7 @@ def rotation_refill_requests(ledger):
             if not seed or not recording.title or not recording.artist:
                 continue
             related = EnrichmentRequest(
-                kind='lastfm_track_similar', key=seed, pool='similarity', relation='track_radio', limit=24,
+                kind='ytmusic_track_radio', key=seed, pool='similarity', relation='track_radio', limit=24,
                 metadata={'canonical_track': item, 'related_to_track': recording.track_key,
                           'related_to_artist': recording.artist, 'rotation_refill_id': refill['id'],
                           'structured_tag': refill['tag']},
@@ -938,25 +932,9 @@ def rotation_refill_requests(ledger):
             anchored = related
             break
         if anchored is not None:
-            anchors.append((False, 0, anchored))
+            anchors.append(anchored)
             continue
-        state = progress.get(f"lastfm_theme_tracks:refill:{refill['id']}") or {}
-        page = int(state.get('cursor') or 0)
-        if state.get('exhausted') or page >= 4:
-            continue
-        request = EnrichmentRequest(
-            kind='lastfm_theme_tracks', key=refill['tag'], pool='genre_mood',
-            relation='structured_tag', limit=36, metadata={
-                'structured_tag': refill['tag'], 'offset': page, 'rotation_refill_id': refill['id'],
-            },
-        )
-        entry = (float(state.get('retry_at') or 0) > now, page, request)
-        (started if page or state.get('attempts') else waiting).append(entry)
-    # Keep working on a few mixes across cycles. Otherwise every other idea
-    # would get its first page before any near-complete mix could get a second.
-    options = (anchors + started + waiting)[:3]
-    options.sort(key=lambda row: row[:2])
-    return [request for _, _, request in options]
+    return anchors[:3]
 
 
 def _provider_shared_retry_at(
@@ -1107,6 +1085,14 @@ def _select_scheduled_requests(
         _is_musicbrainz_request(request)
         for request in pending
     )
+    if limit >= 6 and not priority_pools and any(
+        r.metadata.get("primary_radio") for r in buckets.get("similarity", [])
+    ):
+        # Keep six jobs total. One extra radio page feeds discovery while
+        # retaining independent artist and album work.
+        first = pop_non_mb("similarity")
+        if first:
+            selected.append(first)
     while len(selected) < limit - (1 if mb_available else 0):
         added = False
         for pool in non_mb:
@@ -1146,28 +1132,8 @@ def _select_scheduled_requests(
 
 
 def _job_key(user_scope_id: str, request: EnrichmentRequest) -> str:
-    if request.kind == "lastfm_theme_tracks":
-        user_scope_id = "shared-home-theme"
     raw = f"{user_scope_id}|{_request_signature(request)}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
-
-
-def _profile_genres(taste: TasteProfile) -> List[str]:
-    values: List[str] = []
-    profile = dict(taste.source_profile or {})
-    for key in ("top_genres", "genres", "genre_hints", "preferred_genres"):
-        raw = profile.get(key)
-        if isinstance(raw, dict):
-            values.extend(str(value) for value in raw.keys())
-        elif isinstance(raw, list):
-            values.extend(str(value) for value in raw)
-    for track in [*taste.recent_tracks, *taste.top_tracks, *taste.anchor_tracks]:
-        raw = track.get("genre") or track.get("genres") or track.get("tags")
-        if isinstance(raw, list):
-            values.extend(str(value) for value in raw)
-        elif raw:
-            values.append(str(raw))
-    return _unique((label for value in values if (label := music_genre_label(value))), limit=6)
 
 
 def _artist_musicbrainz_ids(taste: TasteProfile) -> Dict[str, str]:
@@ -1289,13 +1255,11 @@ def profile_artist_demand(taste: TasteProfile, ledger: Dict[str, Any]) -> List[s
             state = (progress.get(_request_progress_signature(request))
                      or progress.get(_request_signature(request)) or {})
             return state.get('state') in {'resolved', 'exhausted'} or state.get('exhausted') is True
-        catalog = any(finished(EnrichmentRequest('artist_catalog', artist, 'profile_spine',
-            'same_artist_catalog', 16, provider=provider)) for provider in ('ytmusic', 'lastfm'))
-        related = finished(EnrichmentRequest('lastfm_artist_similar', ids.get(artist.casefold()) or artist,
-            'artist_graph', 'artist_neighbor', 8, metadata={'offset': 0}))
+        catalog = finished(EnrichmentRequest('artist_catalog', artist, 'profile_spine',
+            'same_artist_catalog', 16, provider='ytmusic'))
         albums = finished(EnrichmentRequest('album_catalog', artist, 'album',
             'artist_album_catalog', 3, provider='ytmusic'))
-        if not catalog or not related or not albums:
+        if not catalog or not albums:
             demand.append(artist)
     return demand
 
@@ -1384,7 +1348,7 @@ def build_enrichment_plan(
 
         def has_non_exhausted_radio_request(artist: str) -> bool:
             artist_mbid = _text(candidate_artist_ids.get(artist.casefold()))
-            for provider in ("ytmusic", "lastfm", "listenbrainz", "musicbrainz"):
+            for provider in ("ytmusic", "listenbrainz", "musicbrainz"):
                 if provider in {"listenbrainz", "musicbrainz"} and not artist_mbid:
                     continue
                 request = EnrichmentRequest(
@@ -1489,25 +1453,31 @@ def build_enrichment_plan(
                 },
             )
         )
+    radio_index = 0
     for track in anchor_tracks:
+        if not track_video_id(track):
+            continue
         recording = CanonicalRecording.from_item(track)
         if not recording.title or not recording.artist:
             continue
         requests.append(
             EnrichmentRequest(
-                kind="lastfm_track_similar",
+                kind="ytmusic_track_radio",
                 key=recording.recording_mbid or recording.track_key,
                 pool="similarity",
                 relation="track_radio",
                 limit=24,
                 metadata={
                     "canonical_track": dict(track),
+                    "primary_radio": radio_index == 0,
+                    "prefer_album_seed": radio_index < 3,
                     "related_to_track": recording.track_key,
                     "related_to_artist": recording.artist,
                     "user_scope_id": taste.user_scope_id,
                 },
             )
         )
+        radio_index += 1
     for artist in anchor_artists:
         artist_mbid = _text(artist_ids.get(artist.casefold()))
         metadata = {
@@ -1541,7 +1511,7 @@ def build_enrichment_plan(
         # Artist catalogue ownership is shared. Each provider publishes into
         # the same durable pool and fails independently; MusicBrainz is an
         # optional canonical contributor instead of a readiness gate.
-        for provider in ("ytmusic", "lastfm", "listenbrainz"):
+        for provider in ("ytmusic", "listenbrainz"):
             if provider == "listenbrainz" and not artist_mbid:
                 continue
             requests.append(
@@ -1556,7 +1526,7 @@ def build_enrichment_plan(
                 )
             )
         if radio_work_needed:
-            for provider in ("ytmusic", "lastfm", "listenbrainz", "musicbrainz"):
+            for provider in ("ytmusic", "listenbrainz", "musicbrainz"):
                 if provider in {"listenbrainz", "musicbrainz"} and not artist_mbid:
                     continue
                 requests.append(
@@ -1581,18 +1551,6 @@ def build_enrichment_plan(
                         },
                     )
                 )
-        requests.extend(
-            EnrichmentRequest(
-                kind="lastfm_artist_similar",
-                key=artist_mbid or artist,
-                pool="artist_graph",
-                relation="artist_neighbor",
-                limit=8,
-                metadata={**metadata, "offset": neighbor_offset},
-            )
-            for neighbor_offset in (0, 3)
-        )
-
     album_shortages = {
         str(key): int(value or 0)
         for key, value in dict(ledger.get("album_shelf_shortages") or {}).items()
@@ -1694,7 +1652,9 @@ def build_enrichment_plan(
                     key=artist,
                     pool="album",
                     relation="artist_album_catalog",
-                    limit=3,
+                    # Advance the existing cursor. Defer one detail per cold
+                    # artist until replenishment instead of blocking launch.
+                    limit=2 if not request_progress else 3,
                     metadata={**base_metadata, "provider": "ytmusic",
                               'provider_artist_id': yt_progress.get('provider_artist_id') or base_metadata.get('provider_artist_id') or '',
                               'offset': 0 if yt_progress.get('exhausted') else int(yt_progress.get('cursor') or 0)},
@@ -1751,36 +1711,12 @@ def build_enrichment_plan(
     from .home_hypotheses import enabled as hypotheses_enabled
 
     cycle = int(ledger.get("cycle") or 0)
-    theme_shortages = ledger.get("theme_shortages")
+    theme_pool = "similarity"
     refill_requests = rotation_refill_requests(ledger) if hypotheses_enabled() else []
-    seeds = HOME_THEME_SEEDS
-    if hypotheses_enabled():
-        seeds = tuple(("genre_mood", tag) for tag, count in (theme_shortages or {}).items()
-                      if isinstance(tag, str) and 0 < len(tag) <= 48 and count > 0)[:3]
-    cursor = cycle % max(len(seeds), 1)
-    theme_seeds = (*seeds[cursor:], *seeds[:cursor])
-    theme = next((
-        (pool, tag) for pool, tag in theme_seeds
-        if theme_shortages is None or theme_shortages.get(tag, 0) > 0
-    ), None)
     if refill_requests and include_home_themes and (not taste.is_cold_start or anchor_tracks):
         selected_refill = refill_requests[0]
         theme_pool = selected_refill.pool
         requests.insert(0, selected_refill)
-    elif ("rotation_theme_refills" not in ledger and theme and include_home_themes
-            and (not taste.is_cold_start or anchor_tracks)):
-        theme_pool, theme_tag = theme
-        # Keep one theme request in the existing job budget. Move past the
-        # same two popularity-ranked pages while the mix still has a deficit.
-        page = 1 + (cycle // len(seeds)) % (4 if hypotheses_enabled() else 2)
-        requests.append(EnrichmentRequest(
-            kind="lastfm_theme_tracks",
-            key=theme_tag,
-            pool=theme_pool,
-            relation="structured_tag",
-            limit=36,
-            metadata={"structured_tag": theme_tag, **({"offset": page - 1} if page > 1 else {})},
-        ))
     rotation_artists = [artist for artist in dict.fromkeys(ledger.get("rotation_artist_shortages") or ())
                         if isinstance(artist, str) and 0 < len(artist) <= 120]
     if include_home_themes and hypotheses_enabled() and rotation_artists:
@@ -1791,20 +1727,6 @@ def build_enrichment_plan(
             metadata={"provider": "ytmusic", "related_to_artist": artist,
                       "user_scope_id": taste.user_scope_id, "rotation_artist_refill": True},
         ))
-    for genre in _profile_genres(taste):
-        requests.append(
-            EnrichmentRequest(
-                kind="lastfm_tag_tracks",
-                key=genre,
-                pool="genre_mood",
-                relation="structured_tag",
-                limit=24,
-                metadata={
-                    "structured_tag": genre,
-                    "user_scope_id": taste.user_scope_id,
-                },
-            )
-        )
     username = _text(taste.listenbrainz_username)
     if username and taste.taste_mode in {"blended", "listenbrainz_first"}:
         requests.append(
@@ -1850,10 +1772,10 @@ def build_enrichment_plan(
         return any(int(reserve_shortages.get(domain) or 0) > 0 for domain in domains)
 
     def targets_shortage(request: EnrichmentRequest) -> bool:
-        if (request.kind == "lastfm_theme_tracks" or request.metadata.get("rotation_artist_refill")
+        if (request.metadata.get("rotation_artist_refill")
                 or request.metadata.get("rotation_refill_id")):
             return True
-        if ledger.get("listening_mix_shortage") and request.kind == "lastfm_track_similar":
+        if ledger.get("listening_mix_shortage") and request.kind == "ytmusic_track_radio":
             return True
         if not has_inventory_coverage:
             return True
@@ -1877,17 +1799,6 @@ def build_enrichment_plan(
         if request.kind == "artist_catalog" and request.pool == "radio_artist_catalog":
             return "popular_radio" in failed_domains or (
                 not failed_domains and radio_work_needed
-            )
-        if request.kind == "lastfm_artist_similar":
-            return bool(ledger.get("related_artist_track_deficit")) or bool(
-                album_shortages.get("featured_new_albums") or album_reserve_shortage
-            ) or bool(
-                failed_domains
-                & {"recommended_artists", "made_for_you_tracks", "quiet_picks"}
-            ) or needs_reserve(
-                "recommended_artists",
-                "made_for_you_tracks",
-                "quiet_picks",
             )
         if request.pool == "profile_spine":
             return bool(
@@ -1931,7 +1842,6 @@ def build_enrichment_plan(
             signature in seen
             or already_attempted_for_refresh
             or (progress.get("exhausted") is True and not refresh_request
-                and request.kind != "lastfm_theme_tracks"
                 and not (request.kind == 'album_catalog' and request.provider == 'ytmusic'
                          and float(progress.get('catalog_next_check_at') or float('inf')) <= time.time()))
             or not targets_shortage(request)
@@ -1959,7 +1869,7 @@ def build_enrichment_plan(
     )
     if ledger.get("related_artist_track_deficit"):
         priority_pools = ("artist_graph", *priority_pools)
-    if any(request.kind == "lastfm_theme_tracks" or request.metadata.get("rotation_refill_id")
+    if any(request.metadata.get("rotation_refill_id")
            for request in deduped):
         priority_pools = tuple(dict.fromkeys((*(priority_pools or ("similarity", "profile_spine")), theme_pool)))
     return CandidateEnrichmentPlan(
@@ -2136,10 +2046,6 @@ def _canonical_recording_rows(
     output: List[Dict[str, Any]] = []
     seen: set[str] = set()
     context = dict(request.metadata)
-    if request.kind == "lastfm_artist_similar":
-        # Request artist identifiers belong to the seed, not the neighbor.
-        context.pop("musicbrainz_artist_id", None)
-        context.pop("provider_artist_id", None)
     for raw in rows:
         if not isinstance(raw, dict):
             continue
@@ -2423,7 +2329,22 @@ def _ytmusic_artist_metadata(server: Any, artist: str) -> Dict[str, Any]:
         if thumbnail:
             thumbnails.append(thumbnail)
     thumbnails = list(dict.fromkeys(thumbnails))
+    # Read artist neighbors from a response we already requested. Keep their
+    # identities separate from song metadata and never treat them as plays.
+    edges = {}
+    related = detail.get("related")
+    if isinstance(related, dict):
+        for row in (related.get("results") or [])[:10]:
+            if not isinstance(row, dict):
+                continue
+            name, identity = _text(row.get("title")), _text(row.get("browseId"))
+            if (name and identity and identity != artist_id and
+                    normalize_artist_name(name) != normalize_artist_name(artist)):
+                edges[identity] = dict(artist=name, provider_artist_id=identity,
+                    related_to_artist=artist, relationship_score=.65,
+                    relationship_provider="ytmusic", relationship_evidence="related_artist")
     return {
+        "artist_edges": list(edges.values()),
         "name": _text(match.get("artist") or match.get("name") or artist),
         "provider_artist_id": artist_id,
         "canonical_artist_id": (
@@ -2445,6 +2366,7 @@ def _resolve_ytmusic_artist_catalog_rows(
     if client is None or not artist:
         return []
     artist_metadata = _ytmusic_artist_metadata(server, artist)
+    edges = artist_metadata.pop("artist_edges", [])
     rows = client.search(
         f"{artist} songs",
         filter="songs",
@@ -2498,7 +2420,8 @@ def _resolve_ytmusic_artist_catalog_rows(
         )
         if len(output) >= int(request.limit):
             break
-    return _canonical_recording_rows(server, output, request=request)
+    return ArtistGraphPage(_canonical_recording_rows(server, output, request=request),
+                           artist_edges=edges)
 
 
 class AlbumCatalogIdentityError(RuntimeError):
@@ -2588,6 +2511,18 @@ def _album_catalog_entries(server: Any, request: EnrichmentRequest):
     return artist_id, page, (0 if bounded else cursor), exhausted, bounded
 
 
+def _album_detail(server, browse_id):
+    request = EnrichmentRequest("album_detail", browse_id, "album", "album_tracks", 1, provider="ytmusic")
+    cached = _load_job(server, "catalog", request) or {}
+    if float(cached.get("expires_at") or 0) > time.time():
+        return cached.get("detail") or {}
+    detail = server.ytmusic.get_album(browse_id) or {}
+    if not detail.get("tracks"):
+        raise RuntimeError("album_catalog_detail_incomplete")
+    _store_job(server, "catalog", request, {"state": "resolved", "detail": detail})
+    return detail
+
+
 def _resolve_ytmusic_album_rows(
     server: Any,
     request: EnrichmentRequest,
@@ -2597,6 +2532,15 @@ def _resolve_ytmusic_album_rows(
     if client is None or not artist:
         return []
     artist_id, results, cursor, exhausted, bounded = _album_catalog_entries(server, request)
+    # Only overlap the two independent reads already selected for a cold page.
+    # Keep album order deterministic and avoid parallel reserve expansion.
+    details = {}
+    if request.limit == 2 and len(results) == 2:
+        ids = list(dict.fromkeys(_text(row.get("browseId") or row.get("id"))
+                   for row in results if isinstance(row, dict) and (row.get("title") or row.get("name"))))
+        if len(ids) == 2 and all(ids):
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="album-detail") as executor:
+                details = dict(zip(ids, executor.map(lambda key: _album_detail(server, key), ids)))
     output: List[Dict[str, Any]] = []
     for row in results:
         if not isinstance(row, dict):
@@ -2605,15 +2549,7 @@ def _resolve_ytmusic_album_rows(
         title = _text(row.get("title") or row.get("name"))
         if not browse_id or not title:
             continue
-        detail_request = EnrichmentRequest('album_detail', browse_id, 'album', 'album_tracks', 1, provider='ytmusic')
-        cached_detail = _load_job(server, 'catalog', detail_request) or {}
-        if float(cached_detail.get('expires_at') or 0) > time.time():
-            detail = cached_detail.get('detail') or {}
-        else:
-            detail = client.get_album(browse_id) or {}
-            if not detail.get('tracks'):
-                raise RuntimeError('album_catalog_detail_incomplete')
-            _store_job(server, 'catalog', detail_request, {'state':'resolved','detail':detail})
+        detail = details[browse_id] if browse_id in details else _album_detail(server, browse_id)
         raw_tracks = detail.get("tracks") or []
         tracks: List[Dict[str, Any]] = []
         for track in raw_tracks:
@@ -2703,19 +2639,6 @@ def _resolve_artist_catalog_rows(
     artist_mbid = _text(request.metadata.get("musicbrainz_artist_id"))
     if provider == "ytmusic":
         return _resolve_ytmusic_artist_catalog_rows(server, request)
-    if provider == "lastfm":
-        client = LastFmClient(server)
-        artist_metadata = client.artist_info(artist, artist_mbid=artist_mbid)
-        rows = client.top_tracks(
-            artist,
-            artist_mbid=artist_mbid,
-            limit=request.limit,
-        )
-        rows = [
-            {**row, **{key: value for key, value in artist_metadata.items() if value}}
-            for row in rows
-        ]
-        return _canonical_recording_rows(server, rows, request=request)
     if provider == "listenbrainz":
         if not artist_mbid:
             return []
@@ -2741,76 +2664,72 @@ def _resolve_album_catalog_rows(
     raise RuntimeError(f"unsupported_album_catalog_provider:{provider}")
 
 
+def _radio_page(server, request):
+    """A single radio page provides candidates, never playback authorization."""
+    import re
+    seed = request.metadata.get("canonical_track") or {}
+    video = track_video_id(seed)
+    if not video:
+        return []
+    # A music video seeds a video-heavy radio. Resolve up to three anchors
+    # to the matching album recording, without resolving any audio streams.
+    original = video
+    if (request.metadata.get("prefer_album_seed") and not seed.get("album_id")
+            and _artist(seed) and seed.get("title")):
+        from ..charts.rising_worker import recording
+        try:
+            song = recording(server, {**seed, "artist": _artist(seed)})
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            song = None
+        video = track_video_id(song or {}) or original
+    page = server.ytmusic.get_watch_playlist(videoId=video, radio=True, limit=request.limit)
+    rows = []
+    seen = {original, video}
+    counts = {}
+    for row in (page or {}).get("tracks") or []:
+        if not isinstance(row, dict) or row.get("isAvailable") is False:
+            continue
+        source = track_video_id(row)
+        title = _text(row.get("title"))
+        artist = next((v for v in row.get("artists") or [] if isinstance(v, dict) and v.get("name")), {})
+        name = _text(artist.get("name"))
+        key = normalize_artist_name(name)
+        if (not source or source in seen or not title or not key or counts.get(key, 0) >= 3
+                or re.search(r"(?i)\b(karaoke|reaction|tutorial|full album|live at)\b", title)):
+            continue
+        album = row.get("album") or {}
+        if not isinstance(album, dict):
+            album = {}
+        seen.add(source)
+        counts[key] = counts.get(key, 0) + 1
+        rows.append(dict(id=source, videoId=source, title=title, artist=name,
+            artists=row["artists"], artist_id=artist.get("id"), album=album.get("name"),
+            duration=row.get("length") or row.get("duration_seconds"),
+            album_id=album.get("id"), thumbnail=_provider_thumbnail(row),
+            source_provider="ytmusic", relationship_provider="ytmusic",
+            relationship_evidence="track_radio", related_to_artist=_artist(seed)))
+        if len(rows) >= request.limit:
+            break
+    return _canonical_recording_rows(server, rows, request=request)
+
+
+def track_video_id(item):
+    import re
+    for field in ("videoId", "video_id", "playable_source_id", "id"):
+        value = _text(item.get(field))
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", value):
+            return value
+    return ""
+
+
 def _fetch_request(server: Any, request: EnrichmentRequest) -> List[Dict[str, Any]]:
-    artist = _text(request.metadata.get("profile_seed_artist"))
-    artist_mbid_hint = _text(request.metadata.get("musicbrainz_artist_id"))
-    if request.kind == "lastfm_track_similar":
-        seed = CanonicalRecording.from_item(dict(request.metadata.get("canonical_track") or {}))
-        rows = LastFmClient(server).similar_tracks(seed, limit=request.limit)
-        return _canonical_recording_rows(server, rows, request=request)
+    if request.kind == "ytmusic_track_radio":
+        return _radio_page(server, request)
     if request.kind == "listenbrainz_sitewide_recordings":
         rows = ListenBrainzClient(server).sitewide_recordings(
             limit=request.limit,
             offset=int(request.metadata.get("offset") or 0),
         )
-        return _canonical_recording_rows(server, rows, request=request)
-    if request.kind == "lastfm_artist_similar":
-        neighbor_offset = max(int(request.metadata.get("offset") or 0), 0)
-        neighbor_batch_size = 3
-        lastfm = LastFmClient(server)
-        neighbors = lastfm.similar_artists(
-            artist,
-            artist_mbid=artist_mbid_hint,
-            limit=neighbor_offset + neighbor_batch_size,
-        )[neighbor_offset : neighbor_offset + neighbor_batch_size]
-        rows: List[Dict[str, Any]] = []
-        artist_edges = []
-        per_artist = max(2, min(6, (request.limit + max(len(neighbors), 1) - 1) // max(len(neighbors), 1)))
-        listenbrainz = ListenBrainzClient(server)
-        for neighbor in neighbors:
-            neighbor_name = _artist(neighbor)
-            if not neighbor_name:
-                continue
-            neighbor_mbid = _text(neighbor.get("musicbrainz_artist_id"))
-            artist_edges.append({
-                "artist": neighbor_name,
-                "musicbrainz_artist_id": neighbor_mbid,
-                "related_to_artist": artist,
-                "relationship_score": neighbor.get("relationship_score"),
-                "relationship_provider": "lastfm",
-                "relationship_evidence": "artist_similarity",
-            })
-            tracks = listenbrainz.top_recordings(neighbor_mbid, limit=per_artist) if neighbor_mbid else []
-            provider = "lastfm+listenbrainz"
-            if not tracks:
-                # A provider-confirmed artist edge does not require a
-                # MusicBrainz ID. Track identity still goes through verification.
-                tracks = lastfm.top_tracks(neighbor_name, artist_mbid=neighbor_mbid, limit=per_artist)
-                tracks = [
-                    row for row in tracks
-                    if normalize_artist_name(_artist(row)) == normalize_artist_name(neighbor_name)
-                ]
-                provider = "lastfm"
-            for row in tracks:
-                rows.append(
-                    {
-                        **row,
-                        "musicbrainz_artist_id": row.get("musicbrainz_artist_id") or neighbor_mbid,
-                        "related_to_artist": artist,
-                        "neighbor_artist": neighbor_name,
-                        "relationship_score": neighbor.get("relationship_score"),
-                        "relationship_provider": provider,
-                        "relationship_evidence": "artist_similarity_catalog",
-                    }
-                )
-        return ArtistGraphPage(
-            _canonical_recording_rows(server, rows, request=request),
-            artist_edges=artist_edges,
-        )
-    if request.kind in {"lastfm_tag_tracks", "lastfm_theme_tracks"}:
-        lastfm = LastFmClient(server)
-        page = 1 + int(request.metadata.get("offset") or 0) if request.kind == "lastfm_theme_tracks" else 1
-        rows = lastfm.tag_tracks(request.key, limit=request.limit, page=page)
         return _canonical_recording_rows(server, rows, request=request)
     if request.kind == "listenbrainz_user_recommendations":
         listenbrainz = ListenBrainzClient(server)
@@ -2905,7 +2824,7 @@ def materialize_enrichment_plan(
                 cached += 1
                 completed += 1
                 continue
-            if request.kind == 'lastfm_artist_similar' and state in {'resolved', 'exhausted'} and job.get('artist_edges'):
+            if request.kind == 'artist_catalog' and state in {'resolved', 'exhausted'} and job.get('artist_edges'):
                 progress_signature = _request_progress_signature(request)
                 request_progress[progress_signature] = {
                     **dict(request_progress.get(progress_signature) or {}),
@@ -3206,11 +3125,6 @@ def materialize_enrichment_plan(
                     request.metadata.get("release_group_limit")
                     or (request.limit if request.kind == "album_catalog" else 1)
                 )
-            elif request.kind == 'lastfm_theme_tracks' and request.metadata.get('rotation_refill_id'):
-                cursor_step = 1
-                new_to_mix = set(returned) - set(prior.get('returned_identities', ()))
-                no_new = 0 if new_to_mix else int(prior.get('consecutive_no_new') or 0) + 1
-                exhausted = not results or no_new >= 2
             else:
                 cursor_step = len(results)
             if request.metadata.get('rotation_artist_refill'):
@@ -3235,7 +3149,7 @@ def materialize_enrichment_plan(
             # A duplicate-only recheck can still refresh valid page metadata.
             _store_job(server, plan.user_scope_id, request, {
                 **progress,
-                "results": list(results) if request.kind in {"album_catalog", "lastfm_theme_tracks"}
+                "results": list(results) if request.kind == "album_catalog"
                            else unique_results,
             })
             if deadline is not None and time.perf_counter() >= deadline:

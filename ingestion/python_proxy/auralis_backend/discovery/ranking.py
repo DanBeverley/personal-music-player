@@ -11,7 +11,7 @@ from .admission import (
     TRUSTED_AUTHORITIES,
     candidate_profile_compatibility,
 )
-from .allocation import allocate_home_rows
+from .allocation import allocate_home_rows, _allocation_key, _history_ids as allocation_history_ids
 from .candidates import (
     _contains_token_phrase,
     album_name,
@@ -1035,7 +1035,12 @@ def rank_tracks(
     candidates = _collect_candidates(pools, candidate_sources, item_type="track")
     scored: List[Tuple[float, DiscoveryCandidate]] = []
     history_ids = _history_track_ids(taste)
+    # Alternate video IDs can represent the same recording. Apply the
+    # allocator's history exclusion before truncating the daily shortlist.
+    heard = allocation_history_ids(taste) if row.kind == "todays_pick" else set()
     for candidate in candidates:
+        if heard and _allocation_key(candidate.item) in heard:
+            continue
         if not _item_lane_positive_match(candidate.item, lane_id):
             continue
         if (row.kind in DISCOVERY_ROWS and row.kind != "because_you_played"

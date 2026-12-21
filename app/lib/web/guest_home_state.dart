@@ -16,6 +16,7 @@ class GuestHomeState {
   final List<Map<String, dynamic>> _snapshots;
   final List<Map<String, dynamic>> _serverFrequent = [];
   final List<Map<String, dynamic>> _pendingPlays = [];
+  List<Map<String, dynamic>> olderPlays = const [];
   bool _accountHydrated = false;
   bool get hasHistorySnapshot => _accountHydrated || _snapshots.isNotEmpty;
   static const maxPendingPlays = 512;
@@ -153,7 +154,9 @@ class GuestHomeState {
   void reconcileAccount(
       {required Iterable<Map<String, dynamic>> recent,
       required Iterable<Map<String, dynamic>> frequent,
+      Iterable<Map<String, dynamic>> older = const [],
       required Iterable<String> acknowledgedPlayKeys}) {
+    olderPlays = older.take(48).toList();
     final confirmed = acknowledgedPlayKeys.toSet();
     _pendingPlays.removeWhere((event) => confirmed.contains(event['key']));
     _snapshots
@@ -217,8 +220,8 @@ class GuestHomeState {
           for (final artist in artists.whereType<Map>().take(8))
             {'id': artist['id'] ?? artist['browseId'], 'name': artist['name']},
         ],
-      if (normalized['lastfm_track_tags'] case final List tags)
-        'lastfm_track_tags': [
+      if (normalized['recording_tags'] case final List tags)
+        'recording_tags': [
           for (final tag in tags.whereType<Map>().take(12)) {'name': tag['name']},
         ],
       if (normalized['playback'] is Map)
@@ -240,6 +243,7 @@ class GuestHomeState {
         'version': 1,
         'scope_id': scopeId,
         'snapshots': _snapshots,
+        if (olderPlays.isNotEmpty) 'older': olderPlays,
         if (_accountHydrated) 'account_hydrated': true,
         if (_serverFrequent.isNotEmpty) 'frequent': _serverFrequent,
         if (_pendingPlays.isNotEmpty) 'pending_plays': _pendingPlays,
@@ -294,6 +298,8 @@ class GuestHomeState {
         : const <Map<String, dynamic>>[];
     final state = GuestHomeState(scopeId: scope, snapshots: snapshots);
     if (expectedScope != null && !scope.startsWith('guest:')) {
+      state.olderPlays = (value['older'] as List? ?? []).whereType<Map>().take(48)
+          .map((item) => Map<String, dynamic>.from(item)).toList();
       state._accountHydrated = value['account_hydrated'] == true;
       state._serverFrequent.addAll(_bounded((value['frequent'] as List? ?? [])
           .whereType<Map>()

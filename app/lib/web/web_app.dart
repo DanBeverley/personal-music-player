@@ -33,7 +33,7 @@ import 'playback_diagnostics.dart';
 import 'ui_performance.dart';
 import 'artwork_image.dart';
 
-const webBuild = '2026-12-21-history25';
+const webBuild = '2026-12-22-diversity28';
 
 PreparationPolicy _browserPreparationPolicy() {
   final connection = web.window.navigator.getProperty<JSObject?>('connection'.toJS);

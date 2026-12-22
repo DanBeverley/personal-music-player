@@ -40,14 +40,25 @@ def _committed_history(server, scope, pending):
 
 def older_plays(seed, now):
     """Rotate a bounded window of older recordings from the same committed read."""
-    cutoff = now - 30 * 86400
-    pool = [item for item in seed.get("history_track_snapshots") or ()
-            if 0 < float(item.get("last_played_at") or 0) <= cutoff
-            and int(item.get("play_count") or 0) >= 2 and item.get("playable") is not False]
-    if len(pool) <= 48:
-        return pool
-    start = int(now // 86400) * 17 % len(pool)
-    return (pool[start:start + 48] + pool[:max(0, start + 48 - len(pool))])
+    # The seed is newest first and already grouped by recording. Skip the
+    # Recently Played window before budgeting older songs. Likes are client-side.
+    played = [item for item in seed.get("history_track_snapshots") or ()
+              if item.get("playable") is not False and (item.get("play_count") or 0) > 0
+              and 0 < (item.get("last_played_at") or 0) <= now]
+    older = [item for item in played[30:] if item["last_played_at"] <= now - 7 * 86400]
+    regular = [item for item in older if item["play_count"] >= 2]
+    occasional = [item for item in older if item["play_count"] == 1]
+    day = int(now // 86400)
+
+    def rotate(items):
+        if not items:
+            return []
+        start = day * (17 if len(items) > 48 else 1) % len(items)
+        return items[start:] + items[:start]
+
+    # Leave room for one-play likes and discoveries even on repeat-heavy accounts.
+    repeats = rotate(regular)
+    return (repeats[:32] + rotate(occasional) + repeats[32:])[:48]
 
 
 def history_seed(server: Any, req: Any) -> Dict[str, Any]:

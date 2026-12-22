@@ -634,6 +634,8 @@ def radio_candidates(server, watch, avoid):
             "thumbnail": server.extract_thumbnail(entry),
             "album": album.get("title") or album.get("name") or "",
             "album_id": album.get("id") or album.get("browseId") or "",
+            **{k: entry[k] for k in ("year", "release_year", "release_date", "releaseDate",
+                                      "genre", "genres", "recording_tags") if entry.get(k)},
             "playback": {
                 "provider": "youtube",
                 "source_id": video_id,
@@ -708,6 +710,7 @@ def _radio_page(server, source_id, depth):
 
 def get_related_tracks(server: Any, req: Any, *, defer=None):
     """Read one bounded radio page, expanding only if the listener needs more."""
+    from ..discovery.track_tags import queue_metadata
     from ..discovery.candidates import is_recommendation_excluded
     from ..discovery.inventory import recommendation_track_identities
     from ..home_feed.repositories import HomeRepositorySet
@@ -830,7 +833,7 @@ def get_related_tracks(server: Any, req: Any, *, defer=None):
         "status": "ready" if page else (
             "temporarily_unavailable" if partial else "exhausted"
         ),
-        "tracks": page,
+        "tracks": page if preview else queue_metadata(page),
         "next_cursor": str(next_offset),
         "has_more": len(candidates) > next_offset or partial,
         "source_id": source_id,

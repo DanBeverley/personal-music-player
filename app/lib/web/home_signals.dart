@@ -26,22 +26,32 @@ List<Map<String, dynamic>> rediscoverTracks({
       newest[id] = track;
     }
   }
-  final cutoff = now.subtract(const Duration(days: 30)).millisecondsSinceEpoch / 1000;
-  final ranked = newest.values.where((track) =>
-      lastPlayed(track) > 0 && lastPlayed(track) <= cutoff &&
-      (liked.contains(GuestHomeState.recordingIdentity(track)) ||
-          (track['play_count'] as num? ?? 0) >= 2)).toList()
-    ..sort((a, b) {
-      final byPlays = (b['play_count'] as num? ?? 0)
-          .compareTo(a['play_count'] as num? ?? 0);
-      return byPlays != 0 ? byPlays : lastPlayed(b).compareTo(lastPlayed(a));
-    });
-  if (ranked.length < 2) return ranked;
-  // Advance a preview at a time. Use a smaller stride for short histories.
+  final today = now.millisecondsSinceEpoch / 1000;
+  final regular = <Map<String, dynamic>>[];
+  final deeper = <Map<String, dynamic>>[];
+  for (final track in newest.values) {
+    final age = (today - lastPlayed(track)) / 86400;
+    if (lastPlayed(track) <= 0 || age < 7) continue;
+    final familiar = liked.contains(GuestHomeState.recordingIdentity(track)) ||
+        (track['play_count'] as num? ?? 0) >= 2;
+    if (familiar && age >= 14) {
+      regular.add(track);
+    } else if (familiar || age >= 14) {
+      deeper.add(track);
+    }
+  }
   final day = now.toUtc().millisecondsSinceEpoch ~/ Duration.millisecondsPerDay;
-  final stride = ranked.length >= 8 ? 4 : 1;
-  final offset = day * stride % ranked.length;
-  return [...ranked.skip(offset), ...ranked.take(offset)];
+  Iterable<Map<String, dynamic>> rotate(List<Map<String, dynamic>> pool) sync* {
+    if (pool.isEmpty) return;
+    pool.sort((a, b) => lastPlayed(b).compareTo(lastPlayed(a)));
+    final stride = pool.length >= 12 ? 4 : pool.length >= 5 ? 3 : 1;
+    final offset = day * stride % pool.length;
+    yield* pool.skip(offset);
+    yield* pool.take(offset);
+  }
+  final primary = rotate(regular).toList();
+  final extra = rotate(deeper).toList();
+  return [...primary.take(3), ...extra.take(1), ...primary.skip(3), ...extra.skip(1)];
 }
 
 /// Builds bounded Home evidence from the active account's library and the

@@ -612,8 +612,12 @@ def familiar_tracks(server, request, scope, *, defer=None):
                 record_queue_exposure(ledger, scope, entries, now)
             else:
                 defer(record_queue_exposure, ledger, scope, entries, now)
+    tracks = [item.track for item in selected]
+    if not quick:
+        from .track_tags import queue_metadata
+        tracks = queue_metadata(tracks)
     return {
-        "tracks": [item.track for item in selected],
+        "tracks": tracks,
         "has_more": supply_pending or any(not item.keys & occupied for item in choices),
         "supply_pending": supply_pending,
         "eligible_known": [item.get("track_key") or item.get("id") for item in (*request.known, *getattr(request, "rediscover", ()))

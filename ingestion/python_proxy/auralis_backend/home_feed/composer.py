@@ -30,7 +30,7 @@ from ..discovery.inventory import (
 from ..discovery.home_collections import build_optional_home_rows, fold_single_card_rows, mix_editorial_seed
 from ..discovery.home_hypotheses import enabled as hypotheses_enabled
 from ..discovery.ranking import admitted_artist_candidates, build_rows_from_pools, _album_identity_keys
-from ..discovery.schema import DiscoveryArtifact, DiscoveryRow
+from ..discovery.schema import DiscoveryArtifact, DiscoveryRow, composition_facts
 from ..search.intelligence import load_catalog_artist_records, normalize_artist_name
 from ..storage.artist_artwork import attach_persisted_artist_artwork
 from .listening_mix import listening_mix_ready, prepare_listening_mix
@@ -127,6 +127,7 @@ def _stable_artist_ids(value: Mapping[str, Any]) -> set[tuple[str, str]]:
     return identities
 
 
+@composition_facts()
 def candidate_artist_artwork_repairs(
     candidate: CandidateInventory,
     server: Any,
@@ -137,7 +138,7 @@ def candidate_artist_artwork_repairs(
     """Return bounded artist-only candidates without verified persisted art."""
     artists: list[dict[str, Any]] = []
     seen: set[tuple[tuple[str, str], ...]] = set()
-    pools = ({"admitted": list(admitted_artist_candidates(candidate.pools, taste))}
+    pools = ({"admitted": admitted_artist_candidates(candidate.pools, taste)}
              if taste is not None else candidate.pools)
     for pool in (pools or {}).values():
         for entry in pool or []:

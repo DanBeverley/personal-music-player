@@ -903,10 +903,12 @@ class _ListeningRoomState extends State<ListeningRoom> {
 
   String? _facet;
   int? _facetRevision;
+  List<Map<String, dynamic>>? _facetQueue;
   Map<String, List<int>> _facets = const {};
 
   Widget _queue(double width) {
-    if (_facetRevision != _player.queueRevision) {
+    if (_facetRevision != _player.queueRevision || !identical(_facetQueue, _player.queue)) {
+      _facetQueue = _player.queue;
       _facetRevision = _player.queueRevision;
       _facets = queueFacets(_player.queue);
       if (!_facets.containsKey(_facet)) _facet = null;

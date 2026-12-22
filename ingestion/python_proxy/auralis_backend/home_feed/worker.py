@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 
+from ..domain.catalog import catalog_text_cache
 from ..contracts import SearchRequest
 from ..discovery.signals import build_taste_profile
 from ..discovery.inventory import candidate_inventory_from_payload
@@ -405,6 +406,7 @@ class HomeFeedWorker:
             candidate_snapshot_id=candidate.snapshot_id,
         )
 
+    @catalog_text_cache()
     def _refresh_candidates(self, job: HomeJobRecord) -> Any:
         reason = str((job.payload or {}).get("reason") or "candidate_refresh")
         idle = reason == "idle_reserve_enrichment"
@@ -630,6 +632,7 @@ class HomeFeedWorker:
                 candidate_snapshot_id=candidate.snapshot_id,
             )
 
+    @catalog_text_cache()
     def _compose_feed(self, job: HomeJobRecord) -> Any:
         started = time.perf_counter()
         # The composer repeats this check at commit time. This cheap guard

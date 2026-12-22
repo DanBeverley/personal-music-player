@@ -896,6 +896,8 @@ def _score_candidate(
     if artist_key and artist_key in _taste_artist_keys(taste):
         score += 0.25 if row.kind in {"quiet_picks", "personal_mix_slice"} else 0.7
     if row.kind in DISCOVERY_ROWS and feedback_penalty <= 0:
+        from .track_tags import recent_bonus
+        score += recent_bonus(candidate.item, taste)
         favorites = _favorite_artists(taste)
         if artist_key in favorites or normalize_text(candidate.item.get("related_to_artist")) in favorites:
             score += 0.85
@@ -1242,6 +1244,8 @@ def rank_albums(
                 item["album_relation_reason"] = "history_track_album"
                 relation_reason = "history_track_album"
                 score += 1.0
+            from .track_tags import recent_bonus
+            score += recent_bonus(item, taste)
             if artist in favorite_artists:
                 score += 2.0
             if row.kind == "featured_new_albums" and not taste.is_cold_start:

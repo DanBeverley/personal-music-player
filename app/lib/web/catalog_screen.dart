@@ -159,7 +159,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
   int _quickPlayPage = 0;
   bool _showingQuickPreview = false;
   Set<String> _eligibleKnown = const {};
-  bool _checkedOlderPlays = false;
+  Set<String> _checkedOlderPlays = const {};
   DateTime? _familiarRequestedAt;
   Timer? _familiarRetry;
   bool _familiarPending = false;
@@ -387,9 +387,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
         'title': guest ? 'Jump back in' : 'Recently played', 'items': tracks, 'item_type': 'track'});
     }
     final occupied = tracks.map(GuestHomeState.recordingIdentity).toSet();
-    final rediscovered = _rediscoverCandidates().where((track) =>
-        _eligibleKnown.contains(extractTrackId(track)) &&
-        !occupied.contains(GuestHomeState.recordingIdentity(track))).take(48).toList();
+    final rediscovered = _rediscoverCandidates(occupied).where((track) =>
+        _eligibleKnown.contains(extractTrackId(track))).take(48).toList();
     if (rediscovered.length >= 3) {
       rows.add({'id': 'rediscover', 'kind': 'rediscover',
         'title': 'Rediscover', 'items': rediscovered, 'item_type': 'track'});
@@ -400,11 +399,21 @@ class _CatalogScreenState extends State<CatalogScreen> {
                 .compareTo(_homeRowOrder[b['kind']] ?? 12));
   }
 
-  List<Map<String, dynamic>> _rediscoverCandidates() => rediscoverTracks(
-    history: widget.listeningHistory?.call() ?? const [],
-    likes: _homeLikes,
-    now: widget.api.clock(),
-  );
+  List<Map<String, dynamic>> _rediscoverCandidates([Set<String>? recentIds]) {
+    final occupied = recentIds ?? _recentRecordingIds();
+    return rediscoverTracks(
+      history: widget.listeningHistory?.call() ?? const [],
+      likes: _homeLikes,
+      now: widget.api.clock(),
+    ).where((track) => !occupied.contains(GuestHomeState.recordingIdentity(track))).toList();
+  }
+
+  Set<String> _recentRecordingIds() {
+    final signals = widget.homeSignals?.call() ?? const {};
+    return recentRecordings(maps(
+        signals['last_played_tracks'] ?? signals['recent_track_snapshots']))
+        .map(GuestHomeState.recordingIdentity).toSet();
+  }
 
   Future<void> _loadHomeFamiliar({
     bool invalidate = false,
@@ -418,8 +427,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
     // History and likes finish independently on the first entry. A broader
     // history can fill a shelf that the initial, smaller request could not.
     final old = _rediscoverCandidates().take(48).toList();
+    final requestedOlder = old.map(extractTrackId).whereType<String>().toSet();
     final canFillEmptyShelf = ((_quickPlay.isEmpty || _showingQuickPreview) &&
-        known.length > _lastKnownCount) || (!_checkedOlderPlays && old.isNotEmpty);
+        known.length > _lastKnownCount) || !_checkedOlderPlays.containsAll(requestedOlder);
     if (_familiarRequestedAt case final previous?
         when !invalidate && !retry && !canFillEmptyShelf) {
       if (now.difference(previous) < const Duration(minutes: 10)) return;
@@ -462,7 +472,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
       if (!current()) return;
       _updateShelf(() {
         if (!current()) return;
-        _checkedOlderPlays = old.isNotEmpty;
+        _checkedOlderPlays = requestedOlder;
         _eligibleKnown = result.eligibleKnown;
         if (result.tracks.isNotEmpty) {
           _quickPlay = result.tracks;
@@ -487,7 +497,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
         _familiarPending = false;
         if (((_quickPlay.isEmpty || _showingQuickPreview) &&
             widget.api.knownTracks.length > _lastKnownCount) ||
-            (old.isEmpty && !_checkedOlderPlays && _rediscoverCandidates().isNotEmpty)) {
+            !requestedOlder.containsAll(_rediscoverCandidates()
+                .take(48).map(extractTrackId).whereType<String>())) {
           unawaited(_loadHomeFamiliar());
         }
       }

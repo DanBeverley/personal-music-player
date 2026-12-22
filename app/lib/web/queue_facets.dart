@@ -28,26 +28,36 @@ Map<String, List<int>> queueFacets(List<Map<String, dynamic>> tracks) {
     for (final name in genres) name.toLowerCase(): name,
     'rock n roll': 'Rock & Roll',
     'rock and roll': 'Rock & Roll',
+    'drum & bass': 'Drum and Bass',
+    'hiphop': 'Hip Hop',
+    'alternative metal': 'Metal',
     'dnb': 'Drum and Bass'
   };
   for (final (i, track) in tracks.indexed) {
-    for (final field in ['genres', 'genre', 'discovery_genres', 'tags']) {
+    for (final field in ['genres', 'genre', 'subgenre', 'discovery_genres', 'tags',
+      'recording_tags', 'queue_artist_styles']) {
       final raw = track[field];
       for (final value in raw is List ? raw : [raw]) {
+        if (value is Map && value['weight'] is num && value['weight'] < 20) continue;
         final tag = value is Map ? value['name'] : value;
         if (tag is! String) continue;
         final label = labels[tag.trim().toLowerCase().replaceAll('-', ' ')];
-        if (label != null) (groups[label] ??= {}).add(i);
+        if (label == null) continue;
+        (groups[label] ??= {}).add(i);
+        if (const {'Grunge', 'Alternative Rock', 'Hard Rock', 'Classic Rock',
+          'Indie Rock', 'Rock & Roll', 'Punk Rock'}.contains(label)) {
+          (groups['Rock'] ??= {}).add(i);
+        }
+        if (label == 'Grunge') (groups['Alternative Rock'] ??= {}).add(i);
       }
     }
-    final date = track['release_year'] ??
-        track['year'] ??
-        track['release_date'] ??
-        track['releaseDate'];
-    final year = int.tryParse(
-        RegExp(r'^([0-9]{4})(?:-|$)').firstMatch('$date')?.group(1) ?? '');
-    if (year != null && year >= 1900 && year <= DateTime.now().year) {
+    for (final field in ['release_year', 'year', 'release_date', 'releaseDate', 'date']) {
+      final date = track[field];
+      final year = int.tryParse(
+          RegExp(r'^([0-9]{4})(?:-|$)').firstMatch('$date')?.group(1) ?? '');
+      if (year == null || year < 1900 || year > DateTime.now().year) continue;
       (groups['${year ~/ 10 * 10}s'] ??= {}).add(i);
+      break;
     }
   }
   final result = <String, List<int>>{};

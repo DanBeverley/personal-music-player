@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 import unicodedata
 import math
 from urllib.parse import urlparse
@@ -170,8 +173,31 @@ def _number(value: Any, default: float = 0.0) -> float:
     return parse_compact_number(value, default)
 
 
+_catalog_normalizer = ContextVar("catalog_normalizer", default=None)
+
+
+@contextmanager
+def catalog_text_cache():
+    """Reuse repeated credits only for the lifetime of one Home job."""
+    cached = lru_cache(maxsize=4096)(_normalize_catalog_string)
+    token = _catalog_normalizer.set(cached)
+    try:
+        yield
+    finally:
+        _catalog_normalizer.reset(token)
+        cached.cache_clear()
+
+
 def normalize_catalog_text(value: Any) -> str:
-    text = unicodedata.normalize("NFKC", _text(value)).lower()
+    text = _text(value)
+    cached = _catalog_normalizer.get()
+    if cached is not None and len(text) <= 256:
+        return cached(text)
+    return _normalize_catalog_string(text)
+
+
+def _normalize_catalog_string(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).lower()
     text = text.replace("&", " and ")
     text = _SEPARATOR_RE.sub(" ", text)
     text = _PUNCT_RE.sub(" ", text)

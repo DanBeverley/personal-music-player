@@ -43,6 +43,10 @@ def _write(path, key, now, items):
         public = {k: item.get(k) for k in (
             "id", "videoId", "title", "artist", "channel", "duration", "album", "album_id",
         )}
+        for field in ("year", "release_year", "release_date", "releaseDate", "genre"):
+            value = item.get(field)
+            if isinstance(value, (int, str)) and len(str(value)) <= 64:
+                public[field] = value
         public["artists"] = [{"name": a.get("name"), "id": a.get("id")}
                              for a in item.get("artists", []) if isinstance(a, dict)]
         # Only recording identities and public credits cross account boundaries.

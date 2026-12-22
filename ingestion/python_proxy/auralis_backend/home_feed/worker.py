@@ -305,6 +305,9 @@ class HomeFeedWorker:
             scope,
             profile_fingerprint=profile,
         )
+        if candidate is not None and fresh_candidate is None:
+            _logger.warning("Home using expired supply snapshot=%s age_seconds=%d",
+                            candidate.snapshot_id, max(0, time.time() - candidate.generated_at))
         candidate_inventory = (
             candidate_inventory_from_payload(dict(candidate.payload or {}))
             if candidate is not None
@@ -432,7 +435,7 @@ class HomeFeedWorker:
             f"type=candidates scope={job.user_scope_id} ready={outcome.ready} "
             f"candidates={outcome.candidate_count} scheduled={outcome.scheduled_requests} "
             f"progress={outcome.made_progress} expansion={outcome.expansion_needed} "
-            f"outcome={outcome.reason} "
+            f"snapshot={outcome.snapshot_id or '-'} outcome={outcome.reason} "
             f"elapsed_ms={int((time.perf_counter() - started) * 1000)}",
             flush=True,
         )

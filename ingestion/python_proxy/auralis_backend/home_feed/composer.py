@@ -410,6 +410,22 @@ def rotation_exposure_taste(
         key for value in [*exposure_ids, *(exposure_times or {})]
         if (key := str(value or "").strip().casefold())
     }
+    # Prepared successors have not entered the activation ledger yet.
+    album_times = dict(taste.source_profile.get("album_exposure_at") or {})
+    for artifact in prior_artifacts:
+        for row in artifact.rows:
+            if row.kind not in {"featured_new_albums", "recommended_albums"}:
+                continue
+            for item in row.items[:ROW_RECIPES[row.kind].page_size]:
+                for key in _album_identity_keys(item):
+                    album_times[key] = max(album_times.get(key, 0), artifact.generated_at)
+    # If both shelves together cover the entire catalog, recency alone
+    # gives them identical timestamps. Rotate the lead shelf independently.
+    last_featured = next((
+        [_album_identity_keys(item) for item in row.items]
+        for artifact in reversed(prior_artifacts) for row in artifact.rows
+        if row.kind == "featured_new_albums" and row.items
+    ), [])
     visible = _visible_track_ids(prior_artifacts)
     selection_taste = replace(
         taste,
@@ -419,6 +435,8 @@ def rotation_exposure_taste(
             artifact for artifact in prior_artifacts if active_artifact_id and artifact.session_id == active_artifact_id
         ),
         source_profile={**taste.source_profile,
+                        'album_exposure_at': album_times,
+                        'last_featured_keys': sorted(set().union(*last_featured)),
                         'recommendation_exposure_at': dict(exposure_times or {}),
                         'recommendation_exposure_clock': now},
     )
@@ -733,7 +751,7 @@ def compose_snapshot_artifact(
     ]
     rows, preserved = _preserve_complete_optional_rows(
         rows, parent, now=generated_at,
-        exclude={'made_for_you'} if hypothesis_diagnostics is not None else (),
+        exclude={'made_for_you'},
     )
     mix_parent = next((
         prior for prior in reversed(prior_artifacts)
@@ -991,8 +1009,13 @@ class HomeFeedComposer:
         if existing_pair is not None:
             return self._attach_materialized(existing_pair, state=state)
         prior_artifacts = current_feed_artifacts(self._repositories, state)
+        album_times = self._repositories.exposures.recent_exposures(
+            scope, since=time.time() - 7 * 86400, item_kind="album",
+        )
         artifact = compose_snapshot_artifact(
-            taste=composition_taste,
+            taste=replace(composition_taste, source_profile={
+                **composition_taste.source_profile, "album_exposure_at": album_times,
+            }),
             candidate=candidate,
             prior_artifacts=prior_artifacts,
             active_artifact_id=state.active_artifact_id,

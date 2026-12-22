@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -410,9 +411,24 @@ def _build_optional_home_rows(
         if len(selected_themes) == len(ADAPTIVE_HOME_ROW_KINDS):
             break
 
-    for slot, (family, title, selected, played_choices) in zip(ADAPTIVE_HOME_ROW_KINDS, selected_themes):
-        theme_id = hashlib.sha256(f"{family}:{title.casefold()}".encode()).hexdigest()[:16]
-        mixes = [_mix_card(theme_id, title, _add_familiar_tracks(selected, played_choices, used), server)]
+    rows.extend(_theme_rows(selected_themes, used, server))
+    return rows
+
+
+def _theme_rows(selected_themes, used, server):
+    rows = []
+    for family, title, selected, played_choices in selected_themes:
+        # A rejected card must not consume a slot or reserve familiar songs.
+        reserved = used.copy()
+        try:
+            theme_id = hashlib.sha256(f"{family}:{title.casefold()}".encode()).hexdigest()[:16]
+            tracks = _add_familiar_tracks(selected, played_choices, reserved)
+            mixes = [_mix_card(theme_id, title, tracks, server)]
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            logging.getLogger(__name__).exception("Skipping invalid Home theme card")
+            continue
+        used.update(reserved)
+        slot = ADAPTIVE_HOME_ROW_KINDS[len(rows)]
         rows.append(DiscoveryRow(
             id=f"theme-{theme_id}", kind=slot, title=title, item_type="mix", items=mixes,
             row_style="mix_cards", next_offset=len(mixes),
@@ -422,7 +438,12 @@ def _build_optional_home_rows(
 
 
 def build_rotation_mixes(pools: dict[str, list[DiscoveryCandidate]], taste: TasteProfile):
-    mixes, diagnostics = ranking.build_personal_mixes(pools, taste, relationship_only=True)
+    try:
+        mixes, diagnostics = ranking.build_personal_mixes(pools, taste, relationship_only=True)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        # Bad optional mix metadata must not suppress healthy independent rows.
+        logging.getLogger(__name__).exception("Skipping invalid relationship mix")
+        return [], {"mix_count": 0, "mix_error": type(exc).__name__}
     selected = [mix for mix in mixes if mix.get("mix_relationship_anchor")][:1]
     return selected, {**diagnostics, "mix_count": len(selected)}
 

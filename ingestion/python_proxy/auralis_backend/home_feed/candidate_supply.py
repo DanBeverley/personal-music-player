@@ -954,7 +954,16 @@ class CandidateSupplyService:
                 known_verified = verify_materialized_supply(
                     self._server, MaterializedCandidateSupply(pools={'genre_mood': list(known_matches.values())}),
                     taste, max_new_verifications=len(known_matches), max_workers=4, hydrate_artist_artwork=False,
+                    catalog_pages=1,
                 )
+            # Four independent recording radios and two artist pages give the
+            # first edition broad coverage. Discographies remain reserve work.
+            radios = [r for r in plan.requests if r.kind == "ytmusic_track_radio"]
+            cold_start = first_feed and built is None and len(radios) >= 3
+            if cold_start:
+                artists = [r for r in plan.requests if r.kind == "artist_catalog"
+                           and r.provider == "ytmusic" and r.pool == "profile_spine"]
+                plan = replace(plan, requests=radios[:4] + artists[:2])
             supply = materialize_enrichment_plan(
                 self._server,
                 plan,
@@ -990,6 +999,7 @@ class CandidateSupplyService:
                     taste,
                     max_new_verifications=16 - len(known_matches),
                     catalog_pages=2 if first_feed else 1,
+                    batch_only=bool(built and built.ready_for_home(first_feed=first_feed) and not refresh_required),
                     max_workers=4,
                     hydrate_artist_artwork=False,
                 )

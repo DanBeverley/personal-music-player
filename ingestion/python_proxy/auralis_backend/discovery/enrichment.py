@@ -1191,30 +1191,24 @@ def _diverse_history_anchors(taste: TasteProfile, cursor: int) -> tuple[List[Dic
             album_counts[album_key] = album_counts.get(album_key, 0) + 1
         return True
 
-    frequent = sorted(
-        list(taste.frequent_tracks or taste.top_tracks),
-        key=lambda track: (
-            int(track.get("play_count") or 0),
-            float(track.get("last_played_at") or 0),
-        ),
-        reverse=True,
-    )
-    older = sorted(
-        history,
-        key=lambda track: float(track.get("last_played_at") or 0),
-    )
-    saved = [
-        track
-        for track in history
-        if track.get("is_favorite") is True
-        or track.get("in_library") is True
-        or track.get("saved") is True
-    ]
+    clock = float(taste.source_profile.get("recommendation_exposure_clock") or time.time())
+
+    def sustained(track):
+        last = float(track.get("last_played_at") or 0)
+        days = max(0, clock - last) / 86400 if last else 60
+        return min(12, int(track.get("play_count") or 1)) * 2 ** (-days / 21)
+
+    frequent = sorted(taste.frequent_tracks or taste.top_tracks, key=sustained, reverse=True)
+    favorites = [t for t in [*taste.anchor_tracks, *history] if t.get("is_favorite") is True]
+    # Rotate the exploration portion instead of always selecting the oldest records.
+    offset = cursor % max(len(history), 1)
+    rotated = [*history[offset:], *history[:offset]]
     for group, quota in (
-        (list(taste.recent_tracks), 6),
-        (frequent, 6),
-        (older, 4),
-        (saved, 4),
+        (favorites, 8),
+        (taste.recent_tracks, 6),
+        (frequent, 5),
+        (rotated, 4),
+        (reversed(rotated), 1),
     ):
         added = 0
         for track in group:
@@ -1223,7 +1217,6 @@ def _diverse_history_anchors(taste: TasteProfile, cursor: int) -> tuple[List[Dic
             if added >= quota:
                 break
     if history:
-        rotated = [*history[cursor:], *history[:cursor]]
         for track in rotated:
             if len(output) >= 24:
                 break
@@ -1232,6 +1225,13 @@ def _diverse_history_anchors(taste: TasteProfile, cursor: int) -> tuple[List[Dic
             if len(output) >= 24:
                 break
             add(track, diverse=False)
+    # The first few radio positions receive most of the cold request budget.
+    # Avoid spending all of them on favorites before reaching recent listens.
+    liked = {_artist(t).casefold() for t in favorites}
+    if liked:
+        preferred = [t for t in output if _artist(t).casefold() in liked]
+        other = [t for t in output if _artist(t).casefold() not in liked]
+        output = preferred[:1] + other[:1] + preferred[1:2] + other[1:2] + preferred[2:] + other[2:]
     next_cursor = (cursor + max(len(output), 1)) % max(len(history), 1)
     return output, next_cursor
 
@@ -1246,7 +1246,8 @@ def profile_artist_demand(taste: TasteProfile, ledger: Dict[str, Any]) -> List[s
     progress = dict(ledger.get('request_progress') or {})
     ids = {**dict(ledger.get('canonical_artist_ids') or {}), **_artist_musicbrainz_ids(taste)}
     artists = _unique([_artist(track) for track in
-        [*taste.recent_tracks, *taste.last_played_tracks][:64]], limit=32)
+        [*(t for t in taste.anchor_tracks if t.get("is_favorite") is True),
+         *taste.recent_tracks, *taste.last_played_tracks][:64]], limit=32)
     demand = []
     for artist in artists:
         if normalize_artist_name(artist) in {'', 'unknown', 'unknown artist'}:

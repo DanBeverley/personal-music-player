@@ -126,6 +126,10 @@ def warm_cached_object_prefix(server, video_id, cache, metadata, target_bytes=65
     # Larger indexes extend adaptively below, with a strict 256-KiB ceiling.
     target = min(max(target_bytes, 131072) if aac else min(65536, target_bytes),
                  262144 if aac else 65536, total)
+    # A cold upstream read or an obsolete ETag must not stall or fail a
+    # foreground request for an already cached, versioned object.
+    flight = (video_id, key)
+    deadline = time.monotonic() + 30
     while True:
         existing = get_cached_stream_chunk(server, video_id)
         if existing and float(existing.get('object_proven_until') or 0) <= time.time():
@@ -134,15 +138,23 @@ def warm_cached_object_prefix(server, video_id, cache, metadata, target_bytes=65
                 and (not aac or existing.get('startup_ready'))):
             return existing
         with server.stream_chunk_inflight_lock:
-            pending = server.stream_chunk_inflight.get(video_id)
+            pending = server.stream_chunk_inflight.get(flight)
             owner = pending is None
             if owner:
                 pending = Future()
-                server.stream_chunk_inflight[video_id] = pending
+                server.stream_chunk_inflight[flight] = pending
         if not owner:
-            pending.result(timeout=30)
+            shared = pending.result(timeout=max(0, deadline - time.monotonic()))
+            if len(shared["bytes"]) >= target:
+                return shared
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Cached audio startup timed out")
             continue
         try:
+            # Another owner may have completed between the lookup and lock.
+            existing = get_cached_stream_chunk(server, video_id)
+            if existing and float(existing.get("object_proven_until") or 0) <= time.time():
+                existing = None
             data = (existing['bytes'] if existing and existing.get('representation_key') == key else b'')
             if len(data) < target:
                 extra = b''.join(cache.iter_object(video_id, start=len(data), end=target-1, expected=metadata))
@@ -178,8 +190,8 @@ def warm_cached_object_prefix(server, video_id, cache, metadata, target_bytes=65
             raise
         finally:
             with server.stream_chunk_inflight_lock:
-                if server.stream_chunk_inflight.get(video_id) is pending:
-                    server.stream_chunk_inflight.pop(video_id, None)
+                if server.stream_chunk_inflight.get(flight) is pending:
+                    server.stream_chunk_inflight.pop(flight, None)
 
 
 def prepared_cached_object(server, video_id, variant=''):

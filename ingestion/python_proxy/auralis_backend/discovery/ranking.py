@@ -307,6 +307,12 @@ def _collect_candidates(
 
 
 @composition_fact
+def _favorite_artists(taste: TasteProfile) -> Set[str]:
+    return {normalize_text(artist_name(t)) for t in taste.anchor_tracks
+            if t.get("is_favorite") is True} - {""}
+
+
+@composition_fact
 def _taste_artist_keys(taste: TasteProfile) -> Set[str]:
     artists = set()
     for artist in (taste.artist_hints + taste.top_artists + taste.listened_artists):
@@ -889,6 +895,10 @@ def _score_candidate(
     artist_key = normalize_text(artist_name(candidate.item))
     if artist_key and artist_key in _taste_artist_keys(taste):
         score += 0.25 if row.kind in {"quiet_picks", "personal_mix_slice"} else 0.7
+    if row.kind in DISCOVERY_ROWS and feedback_penalty <= 0:
+        favorites = _favorite_artists(taste)
+        if artist_key in favorites or normalize_text(candidate.item.get("related_to_artist")) in favorites:
+            score += 0.85
     item_id = track_id(candidate.item)
     in_history = item_id and item_id in _history_track_ids(taste)
     if row.kind in DISCOVERY_ROWS and in_history:
@@ -1161,6 +1171,10 @@ def rank_albums(
     avoid_identities = _avoid_ids(taste)
     _, listened_album_exact = _listened_album_keys(taste)
     heard_album_ids = listening_album_ids(taste)
+    favorite_artists = _favorite_artists(taste)
+    album_times = {**(taste.source_profile.get("recommendation_exposure_at") or {}),
+                   **(taste.source_profile.get("album_exposure_at") or {})}
+    clock = _number(taste.source_profile.get("recommendation_exposure_clock")) or time.time()
     other_shelf_artists = set(other_shelf_artists or ())
     familiar_artists = {normalize_text(value) for value in [*taste.listened_artists, *taste.top_artists]} | {
         normalize_text(artist_name(track)) for track in
@@ -1227,7 +1241,9 @@ def rank_albums(
                 item["home_from_listening"] = True
                 item["album_relation_reason"] = "history_track_album"
                 relation_reason = "history_track_album"
-                score += 3.0
+                score += 1.0
+            if artist in favorite_artists:
+                score += 2.0
             if row.kind == "featured_new_albums" and not taste.is_cold_start:
                 strong_featured_relations = {
                     "known_artist",
@@ -1265,7 +1281,6 @@ def rank_albums(
                 # equally and endlessly recycling the highest base scores.
                 exposure = taste.source_profile.get('recommendation_exposure_at') or {}
                 last_seen = max((_number(exposure.get(key)) for key in identity_keys), default=0)
-                clock = _number(taste.source_profile.get('recommendation_exposure_clock'))
                 age = max(0, clock - last_seen) if last_seen and clock else 0
                 score -= 4.5 * max(0.1, 1 - age / (7 * 24 * 60 * 60))
             if (
@@ -1311,7 +1326,6 @@ def rank_albums(
     # All entries have passed relation/admission and playable supply checks.
     # Acquisition scores use different scales; compare them within familiar /
     # discovery groups, rather than letting a high catalog score erase discovery.
-    # Exposure already has an age-based penalty above, not a second hard tier.
     scored = balance_exposure(scored, familiar, relevance_margin=None)
     # Prefer other qualified artists before reusing the first shelf's artists.
     # Reuse remains possible when the available inventory is shallow.
@@ -1323,6 +1337,20 @@ def rank_albums(
             lambda candidate: candidate.item.get("home_from_listening") is not True,
             relevance_margin=None,
         )
+    prior_featured = (set(taste.source_profile.get("last_featured_keys") or ())
+                      if row.kind == "featured_new_albums" else set())
+    if (album_times or prior_featured) and lane_id == "all":
+        # Stable sort keeps personal relevance within rested releases. For
+        # small catalogs reuse the least recently presented releases first.
+        def last_exposure(entry):
+            album = entry[1].item
+            keys = _album_identity_keys(album) | {
+                str(album.get("id") or "").casefold(),
+                f"{normalize_text(album.get('title'))}|{normalize_text(artist_name(album))}",
+            }
+            stamp = max((_number(album_times.get(key)) for key in keys if key), default=0)
+            return bool(keys & prior_featured), stamp if stamp > clock - 7 * 86400 else 0
+        scored.sort(key=last_exposure)
     output: List[Dict[str, Any]] = []
     artist_counts: Dict[str, int] = defaultdict(int)
     max_per_artist = 1 if row.kind == "featured_new_albums" else 2
@@ -1336,7 +1364,76 @@ def rank_albums(
             artist_counts[artist_key] += 1
         if len(output) >= row.max_items:
             break
+    if favorite_artists and lane_id == "all":
+        # Mix favorites and adjacent artists in the lead positions, preserving
+        # ranking within each group and backfilling when a group runs out.
+        preferred = [a for a in output if normalize_text(artist_name(a)) in favorite_artists]
+        other = [a for a in output if normalize_text(artist_name(a)) not in favorite_artists]
+        pairs = min(len(preferred), len(other), 2)
+        output = [a for pair in zip(preferred[:pairs], other[:pairs]) for a in pair] + [
+            a for a in output if a not in preferred[:pairs] and a not in other[:pairs]]
     return output, has_release_metadata
+
+
+def catalog_release_cards(pools, taste):
+    """Browsable releases from matched radio tracks, separate from verified album inventory."""
+    from .home_collections import has_home_playback_proof
+    import re
+
+    now = taste.source_profile.get("recommendation_exposure_clock") or time.time()
+    known = _taste_artist_keys(taste)
+    seen = set()
+    for pool in ("similarity", "profile_spine"):
+        for candidate in pools.get(pool, ()):
+            track = candidate.item
+            release = str(track.get("album_id") or "")
+            if release in seen or not re.fullmatch(r"MPRE[A-Za-z0-9_-]{6,80}", release):
+                continue
+            title = track.get("album_title") or track.get("album")
+            artist = artist_name(track)
+            anchor = normalize_text(track.get("related_to_artist"))
+            if (not artist or not isinstance(title, str) or not title.strip()
+                    or not track.get("thumbnail") or not has_home_playback_proof(candidate, now)
+                    or not str(track.get("source_provenance") or "").endswith(":ytmusic")
+                    or (normalize_text(artist) not in known and anchor not in known)
+                    or normalize_text(title) == normalize_text(track.get("title"))
+                    or _negative_feedback_penalty(track, taste)[1]):
+                continue
+            seen.add(release)
+            yield DiscoveryCandidate({
+                "id": f"ytmusic:album:{release}", "browseId": release, "album_id": release,
+                "canonical_album_identity": f"ytmusic:album:{release}", "title": title,
+                "artist": artist, "artist_graph_keys": [anchor] if anchor else [],
+                "thumbnail": track["thumbnail"], "source": "ytmusic",
+                "album_source": "track_catalog", "catalog_detail_required": True,
+            }, "album", score=1.0, item_type="album")
+
+
+def allocate_album_shelves(pools, taste):
+    """Reserve two complete shelves when possible, using the same policy in coverage and composition."""
+    featured = ROW_RECIPES["featured_new_albums"]
+    recommended = ROW_RECIPES["recommended_albums"]
+    first, first_dates = rank_albums(pools, taste, featured)
+    if len(first) < featured.min_items:
+        first = []
+    keys = {key for album in first for key in _album_identity_keys(album)}
+    second, second_dates = rank_albums(
+        pools, taste, recommended, exclude_album_keys=keys,
+        other_shelf_artists={normalize_text(artist_name(i)) for i in first},
+    )
+    missing = recommended.min_items - len(second)
+    if 0 < missing <= len(first) - featured.min_items:
+        # Retry only on shallow supply. Keep the recommended row's own
+        # admission rules, including its artist cap and release aliases.
+        kept = first[:featured.min_items]
+        reserved = {key for album in kept for key in _album_identity_keys(album)}
+        retry, dates = rank_albums(
+            pools, taste, recommended, exclude_album_keys=reserved,
+            other_shelf_artists={normalize_text(artist_name(i)) for i in kept},
+        )
+        if len(retry) >= recommended.min_items:
+            first, second, second_dates = kept, retry, dates
+    return {featured.kind: (first, first_dates), recommended.kind: (second, second_dates)}
 
 
 def admitted_artist_candidates(
@@ -1618,13 +1715,47 @@ def build_personal_mixes(
         candidate_sources=("history", "profile_spine", "similarity"),
         max_items=96,
     )
+    taste_artist_keys = _taste_artist_keys(taste)
+
+    def relationship_keys(track):
+        values = track.get("artist_graph_keys")
+        keys = {normalize_text(v) for v in values} if isinstance(values, (list, tuple, set)) else set()
+        anchor = normalize_text(track.get("related_to_artist"))
+        path = track.get("recommendation_path")
+        if anchor in taste_artist_keys and (
+            (path == "artist_neighbor" and track.get("relationship_evidence"))
+            or (path == "track_radio" and track.get("related_to_track"))
+        ):
+            keys.add(anchor)
+        return keys - {""}
+
+    if relationship_only:
+        # Filter before the ranking caps. A thousand unrelated high scorers
+        # should not crowd out a smaller, coherent and playable neighborhood.
+        now = taste.source_profile.get("recommendation_exposure_clock") or time.time()
+        eligible = defaultdict(list)
+        support = defaultdict(set)
+        for source in dict.fromkeys((*discovery_recipe.candidate_sources, *definitions[0][1])):
+            for candidate in pools.get(source, ()):
+                keys = relationship_keys(candidate.item)
+                if not keys or not has_home_playback_proof(candidate, now):
+                    continue
+                eligible[source].append((candidate, keys))
+                if is_familiar(candidate.item):
+                    continue
+                for anchor in keys:
+                    support[anchor].add(track_id(candidate.item))
+        viable = {k for k, ids in support.items() if len(ids) >= min_tracks}
+        pools = {source: [c for c, keys in items if keys & viable]
+                 for source, items in eligible.items()}
+
     global_discovery = rank_tracks(pools, taste, discovery_recipe, limit=discovery_reserve)
-    global_replay = rank_tracks(pools, taste, replay_recipe, limit=96)
+    global_replay = [] if relationship_only else rank_tracks(pools, taste, replay_recipe, limit=96)
     history_recipe = replace(
         replay_recipe,
         candidate_sources=("history",),
     )
-    replay_history = rank_tracks(pools, taste, history_recipe, limit=48)
+    replay_history = [] if relationship_only else rank_tracks(pools, taste, history_recipe, limit=48)
 
     candidate_overrides: Dict[str, List[Dict[str, Any]]] = {}
     mix_genres: Dict[str, str] = {}
@@ -1654,7 +1785,7 @@ def build_personal_mixes(
         }
 
     genre_candidates: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for track in global_discovery:
+    for track in ([] if relationship_only else global_discovery):
         for genre in sorted(structured_genres(track)):
             genre_candidates[genre].append(track)
 
@@ -1718,7 +1849,6 @@ def build_personal_mixes(
 
     candidate_lists: Dict[str, List[Dict[str, Any]]] = {}
     mix_themes: Dict[str, Dict[Tuple[str, str], List[Dict[str, Any]]]] = {}
-    taste_artist_keys = _taste_artist_keys(taste)
     selected: Dict[str, List[Dict[str, Any]]] = {
         mix_id: [] for mix_id, _sources, _discovery in definitions
     }
@@ -1770,18 +1900,7 @@ def build_personal_mixes(
                 if not relationship_only:
                     for genre in sorted(structured_genres(track)):
                         themes[("genre", genre)].append(track)
-                graph_values = track.get("artist_graph_keys")
-                graph_keys = {
-                    normalize_text(value) for value in graph_values
-                } if isinstance(graph_values, (list, tuple, set)) else set()
-                anchor = normalize_text(track.get("related_to_artist"))
-                path = track.get("recommendation_path")
-                if anchor in taste_artist_keys and (
-                    (path == "artist_neighbor" and track.get("relationship_evidence"))
-                    or (path == "track_radio" and track.get("related_to_track"))
-                ):
-                    graph_keys.add(anchor)
-                for key in sorted(graph_keys - {""}):
+                for key in sorted(relationship_keys(track)):
                     themes[("artist_graph", key)].append(track)
             named_genre = mix_genres.get(mix_id)
             mix_themes[mix_id] = {
@@ -2191,8 +2310,11 @@ def _build_rows_from_pools(
     rows: List[DiscoveryRow] = []
     row_status: Dict[str, Dict[str, Any]] = {}
     selected_recent_ids: Set[str] = set()
-    featured_album_keys: Set[str] = set()
-    featured_artists: Set[str] = set()
+    # Never count browse cards as complete in the worker's supply ledger.
+    albums = list(pools.get("album", []))
+    if len(albums) < 22:
+        albums.extend(catalog_release_cards(pools, taste))
+    album_shelves = allocate_album_shelves({**pools, "album": albums}, taste)
 
     home_lanes, home_tab_diagnostics = build_home_lanes(pools, taste)
 
@@ -2219,16 +2341,7 @@ def _build_rows_from_pools(
             }
             continue
         if row.item_type == "album":
-            excluded_album_keys = (
-                featured_album_keys if row.kind == "recommended_albums" else set()
-            )
-            items, has_release_metadata = rank_albums(
-                pools,
-                taste,
-                row,
-                exclude_album_keys=excluded_album_keys,
-                other_shelf_artists=featured_artists if row.kind == 'recommended_albums' else set(),
-            )
+            items, has_release_metadata = album_shelves[row.kind]
             title = ("Featured new albums" if row.kind == "featured_new_albums"
                      and has_release_metadata
                      and not any(item.get("home_from_listening") for item in items)
@@ -2236,15 +2349,10 @@ def _build_rows_from_pools(
             if len(items) < row.min_items:
                 row_status[row_kind] = {"status": "filtered_out", "reason": "below_min_items", "count": len(items)}
                 continue
-            if row.kind == "featured_new_albums":
-                featured_artists.update(normalize_text(artist_name(item)) for item in items)
-                for item in items:
-                    featured_album_keys.update(_album_identity_keys(item))
-                featured_album_keys.discard("")
             meta = {
                 "has_release_metadata": has_release_metadata,
                 "excluded_featured_album_count": (
-                    len(featured_album_keys)
+                    len(album_shelves["featured_new_albums"][0])
                     if row.kind == "recommended_albums"
                     else 0
                 ),

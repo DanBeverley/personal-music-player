@@ -910,7 +910,8 @@ def _ytmusic_song_source(server: Any, source_id: str) -> Dict[str, Any]:
 
 
 def _enumerate_youtube_sources(server: Any, item: Dict[str, Any], *,
-                               distinguish_failures: bool = False) -> List[Dict[str, Any]]:
+                               distinguish_failures: bool = False,
+                               allow_video_search: bool = True) -> List[Dict[str, Any]]:
     lookup_failed = False
     recording = CanonicalRecording.from_item(item)
     if not recording.title or not recording.artist:
@@ -1025,7 +1026,7 @@ def _enumerate_youtube_sources(server: Any, item: Dict[str, Any], *,
         and not metadata_by_id.get(source_id, {}).get("excluded")
     ]
     matched = [source for source in (_match_source(recording, row) for row in metadata) if source]
-    if not matched and configured_provider_value("YOUTUBE_DATA_API_KEY"):
+    if not matched and allow_video_search and configured_provider_value("YOUTUBE_DATA_API_KEY"):
         try:
             search_payload = _youtube_api_get(
                 server,
@@ -1681,6 +1682,23 @@ def _adaptive_verification_limit(unresolved_count: int) -> int:
     )
 
 
+def _catalog_video_credit(item, row):
+    """Recognise an exact Artist - Title credit on a matching channel only."""
+    title = _text(row.get("title"))
+    split = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
+    if len(split) != 2:
+        return row
+    artist = normalize_artist_name(_artist(item))
+    channel = normalize_artist_name(row.get("channel")).replace(" ", "")
+    duration = _duration(item.get("duration_seconds") or item.get("duration"))
+    if (not artist or artist != normalize_artist_name(split[0])
+            or channel not in {artist.replace(" ", ""), artist.replace(" ", "") + "vevo"}
+            or not duration or abs(duration - _duration(row.get("duration"))) > 5
+            or normalize_track_title(split[1]) != normalize_track_title(item.get("title"))):
+        return row
+    return {**row, "source_display_title": title, "title": split[1]}
+
+
 def _batch_catalog_sources(server, tasks):
     """Verify known music catalog IDs in one videos request, preserving shortlist order."""
     if not configured_provider_value("YOUTUBE_DATA_API_KEY"):
@@ -1708,7 +1726,7 @@ def _batch_catalog_sources(server, tasks):
             rejected.add(video)
             continue
         # Use independent channel/title evidence. Do not fill in the expected artist.
-        fact = {**row, "provider": "youtube", "ytmusic_catalog": True}
+        fact = {**_catalog_video_credit(item, row), "provider": "youtube", "ytmusic_catalog": True}
         match = catalog_match([fact], item)
         if match and match["artist_match_score"] >= .92 and match["title_match_score"] >= .95:
             matches[key] = match
@@ -1727,6 +1745,7 @@ def verify_materialized_supply(
     persist_sources: bool = True,
     empty_chart_ranks: set[int] | None = None,
     catalog_pages: int = 0,
+    batch_only: bool = False,
 ) -> MaterializedCandidateSupply:
     started = time.perf_counter()
     deadline = (
@@ -1867,6 +1886,13 @@ def verify_materialized_supply(
                 lookup_tasks = [task for task in lookup_tasks if task[1] not in batch]
             else:
                 verification_limit = min(4, verification_limit)
+            # A usable Home already exists. Leave individual search gaps
+            # for foreground demand or a later, deficient generation.
+            if batch_only and configured_provider_value("YOUTUBE_DATA_API_KEY"):
+                verification_limit = 0
+            elif configured_provider_value("YOUTUBE_DATA_API_KEY"):
+                # Budget attempts, including misses, rather than only successes.
+                lookup_tasks = lookup_tasks[:verification_limit]
         if lookup_tasks and verification_limit:
             executor = ThreadPoolExecutor(
                 max_workers=worker_count,
@@ -1894,6 +1920,7 @@ def verify_materialized_supply(
                     lookup_futures = {
                         executor.submit(
                             _enumerate_youtube_sources, server, item,
+                            **({"allow_video_search": False} if pages else {}),
                             **({"distinguish_failures": True} if empty_chart_ranks is not None else {}),
                         ): (
                             pool,
@@ -1956,6 +1983,8 @@ def verify_materialized_supply(
                             _rejected,
                             candidates,
                         ) in lookup_results.items()
+                        # A partial background lookup cannot declare a global miss.
+                        if candidates or not pages
                     )
                     if persist_sources:
                         _store_sources(server, discovered_sources, store_initialized=True)

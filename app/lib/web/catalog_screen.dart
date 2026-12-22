@@ -1272,19 +1272,45 @@ class _CatalogScreenState extends State<CatalogScreen> {
     }
   }
 
-  void _playHomeAlbum(Map<String, dynamic> album) {
-    final tracks = _collectionTracks(album);
+  int _albumPlayRequest = 0;
+
+  Future<void> _playHomeAlbum(Map<String, dynamic> album) async {
+    final request = ++_albumPlayRequest;
+    var tracks = _collectionTracks(album);
     if (tracks.isEmpty) {
-      _openHomeItem('album', album);
-      return;
+      final id = _homeDetailId(album, 'album');
+      if (id.isEmpty) return;
+      final scope = widget.api.userScopeId;
+      final player = widget.player;
+      final revision = player.queueRevision;
+      final current = player.current;
+      bool stillSelected() =>
+          mounted &&
+          request == _albumPlayRequest &&
+          homeActive &&
+          detail == null &&
+          widget.api.userScopeId == scope &&
+          widget.player == player &&
+          player.queueRevision == revision &&
+          player.current == current &&
+          !player.preparingSelection;
+
+      try {
+        final release = await catalog.album(id);
+        if (!stillSelected()) return;
+        tracks = _collectionTracks(release);
+      } catch (_) {
+        if (!stillSelected()) return;
+      }
+      if (tracks.isEmpty) {
+        _openHomeItem('album', album);
+        return;
+      }
     }
-    // Embedded previews start inside the gesture; otherwise open persisted detail.
-    unawaited(
-      widget.player.startQueue(
-        tracks,
-        0,
-        '${album['title'] ?? album['name'] ?? 'Album'}',
-      ),
+    await widget.player.startQueue(
+      tracks,
+      0,
+      '${album['title'] ?? album['name'] ?? 'Album'}',
     );
   }
 

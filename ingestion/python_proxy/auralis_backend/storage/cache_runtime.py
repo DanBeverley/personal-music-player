@@ -13,7 +13,7 @@ stream_failure_cache: dict[str, Any] = {}
 stream_failure_lock = Lock()
 stream_chunk_cache: dict[str, Any] = {}
 stream_chunk_lock = Lock()
-stream_chunk_inflight: dict[str, Any] = {}
+stream_chunk_inflight: dict[str | tuple[str, str], Any] = {}
 stream_chunk_inflight_lock = Lock()
 
 home_candidates_cache = {"expires_at": 0.0, "results": []}

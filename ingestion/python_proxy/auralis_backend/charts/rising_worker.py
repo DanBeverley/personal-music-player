@@ -85,6 +85,11 @@ _FAMILIES = (
 )
 
 
+def _family(item):
+    styles = set(item.get("artist_styles") or [])
+    return next((name for name, tags in _FAMILIES if tags & styles), None)
+
+
 def interleave(signals):
     # One entry per artist before offering additional tracks. Rotate markets.
     groups = defaultdict(list)
@@ -93,8 +98,7 @@ def interleave(signals):
         # Give sustained weekly gains a turn alongside daily spikes.
         # A broad global audience can crowd out entire styles before the
         # catalog matching budget is reached. Share slots across music families.
-        styles = set(item.get("artist_styles") or [])
-        family = next((name for name, tags in _FAMILIES if tags & styles), None)
+        family = _family(item)
         groups[(rise["source"], rise.get("market"), rise.get("days"), family)].append(item)
     for group in groups.values():
         group.sort(key=lambda i: -(i.get("recommendation_chart_rank_gain") or
@@ -125,8 +129,23 @@ def publish(server, folder, signals, budget, now, sources):
     # Do not spend consecutive refresh budgets on the same unmatched recordings.
     misses = {key(i): i["miss_at"] for i in old if isinstance(i.get("miss_at"), (float, int))
               and 0 <= now - i["miss_at"] < 86400}
+    # Reserve at most one initial lookup for each verified style family,
+    # starting with those least represented among still-current matches.
+    ordered = list(interleave(signals))
+    coverage = defaultdict(set)
+    first = {}
+    for item in ordered:
+        family = _family(item)
+        identity = key(item)
+        if not family:
+            continue
+        if identity in matched:
+            coverage[family].add(identity)
+        elif identity not in misses:
+            first.setdefault(family, item)
+    priority = sorted(first, key=lambda family: len(coverage[family]))[:budget]
     selected = {}
-    for item in interleave(signals):
+    for item in [*(first[family] for family in priority), *ordered]:
         identity = key(item)
         if identity in selected:
             continue

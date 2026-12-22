@@ -36,7 +36,6 @@ COLD_START_MIN_UNPLAYED_TRACKS = 20
 # modest post-ranking reserve instead of stopping at the visible minimum.
 QUALIFIED_ALBUM_RESERVE_TARGET = 32
 ROW_RESERVE_TARGETS = {
-    "made_for_you_tracks": 80,
     "because_you_played": 48,
     "recommended_artists": 30,
     "quiet_picks": 160,
@@ -121,15 +120,8 @@ class CandidateInventory:
         return self.coverage.get("ready") is True
 
     def ready_for_home(self, *, first_feed: bool) -> bool:
-        from .home_hypotheses import enabled as hypotheses_enabled
-
-        if hypotheses_enabled() and self.coverage.get("failed_contracts") == ["made_for_you_tracks"]:
-            return True
-        return self.is_ready or (
-            first_feed
-            and self.coverage.get("failed_contracts") == ["made_for_you_tracks"]
-            and ((self.coverage.get("actual") or {}).get("made_for_you_mix_count") or 0) >= 1
-        )
+        # Legacy snapshots included a composition-only row in the supply gate.
+        return self.is_ready or self.coverage.get("failed_contracts") == ["made_for_you_tracks"]
 
 
 def candidate_inventory_track_identities(
@@ -1013,36 +1005,15 @@ def candidate_inventory_coverage(
     # published rows. Raw album identities previously reported 147 available
     # while both visible shelves admitted zero.
     from .config import ROW_RECIPES
-    from .home_collections import build_rotation_mixes
-    from .home_hypotheses import enabled as hypotheses_enabled
-    from .ranking import admitted_artist_candidates, rank_albums, _album_identity_keys
+    from .ranking import admitted_artist_candidates, allocate_album_shelves
+    from .schema import composition_facts
 
-    featured_albums, _ = rank_albums(
-        pools,
-        taste,
-        ROW_RECIPES["featured_new_albums"],
-    )
-    featured_album_keys = {key for item in featured_albums for key in _album_identity_keys(item)}
-    featured_album_keys.discard("")
-    recommended_albums, _ = rank_albums(
-        pools,
-        taste,
-        ROW_RECIPES["recommended_albums"],
-        exclude_album_keys=featured_album_keys,
-    )
-    use_hypotheses = hypotheses_enabled()
-    personal_mixes, personal_mix_diagnostics = (
-        ([], {}) if use_hypotheses else build_rotation_mixes(pools, taste)
-    )
-    complete_personal_mixes = [
-        mix
-        for mix in personal_mixes
-        if len(mix.get("tracks") or mix.get("items") or []) >= 12
-    ]
-    reserved_personal_mix_tracks = sum(
-        len(mix.get("tracks") or mix.get("items") or [])
-        for mix in complete_personal_mixes
-    )
+    with composition_facts():
+        albums = allocate_album_shelves(pools, taste)
+    featured_albums, _ = albums["featured_new_albums"]
+    recommended_albums, _ = albums["recommended_albums"]
+    # Rotation mixes need per-edition exposure and playback evidence. Build
+    # them once during composition, never as a prerequisite for fresh supply.
     artist_ids = {
         str(candidate.item.get("id") or candidate.item.get("name") or "")
         for candidate in admitted_artist_candidates(pools, taste)
@@ -1067,20 +1038,14 @@ def candidate_inventory_coverage(
     )
     minimums = {
         "todays_pick": 6,
-        # Rotation publishes one relationship mix with at least 12 unique tracks.
-        "made_for_you_tracks": 12,
         "recommended_artists": 10,
         "quiet_picks": 20,
     }
-    if use_hypotheses:
-        minimums.pop("made_for_you_tracks")
     actual = {
         "unique_tracks": len(all_track_ids),
         "unplayed_tracks": len(unplayed_ids),
         "todays_pick": union_count("similarity", "artist_graph", "genre_mood", "profile_spine", "popularity", unplayed=True),
         "featured_new_albums": len(featured_albums),
-        "made_for_you_tracks": reserved_personal_mix_tracks,
-        "made_for_you_mix_count": len(complete_personal_mixes),
         "because_you_played": union_count("similarity", "artist_graph", "profile_spine", unplayed=True),
         "popular_radio": radio_card_count,
         "recommended_albums": len(recommended_albums),
@@ -1110,7 +1075,6 @@ def candidate_inventory_coverage(
         "minimums": minimums,
         "failed_contracts": failed,
         "admission_rejections": rejected,
-        "made_for_you_diagnostics": personal_mix_diagnostics,
     }
 
 

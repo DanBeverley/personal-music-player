@@ -485,6 +485,7 @@ def _build_scope_history_seed_from_events(
             metadata_by_track[track_id]["canonical_entity_id"] = snapshot["canonical_entity_id"]
     recent_track_ids: List[str] = []
     top_track_scores: Dict[str, float] = defaultdict(float)
+    daily_plays = defaultdict(int)
     library_track_ids: List[str] = []
     artist_hints: List[str] = []
     track_payload_by_id: Dict[str, Dict[str, Any]] = {}
@@ -516,7 +517,14 @@ def _build_scope_history_seed_from_events(
             acknowledged_play_keys.add(play_key)
         occurred_at = float(row["occurred_at"] or 0.0)
         age_days = max(0.0, (now - occurred_at) / 86400.0) if now > 0.0 else float(index) / 18.0
-        recency_bonus = max(0.35, 1.45 - (age_days * 0.08))
+        # Count every play for history, but discount same-day loops for taste.
+        recency_bonus = 1.45 * 2 ** (-age_days / 14.0)
+        if event_type == "play":
+            bucket = (track_id, int(occurred_at // 86400))
+            daily_plays[bucket] += 1
+            recency_bonus /= daily_plays[bucket] ** 2
+            if payload.get("autoplay") is True or payload.get("is_autoplay") is True:
+                recency_bonus *= 0.4
         try:
             base_weight = float(row["weight"] or 0.0)
         except Exception:
@@ -1034,6 +1042,15 @@ def _build_state_snapshot(legacy_req, *, server: Any | None = None) -> UserState
             for track in frequent_track_snapshots
             if trim_text(track.get("id")) not in negative_ids
         ]
+    # Project only explicit, current likes onto request-local copies. Library
+    # membership and an old save event do not establish a current favorite.
+    favorites = [t for t in anchor_track_snapshots if t.get("is_favorite") is True]
+    if favorites:
+        favorite_ids = {t["id"] for t in favorites if t.get("id")}
+        recordings = {_history_recording_identity(t) for t in favorites} - {""}
+        for track in [*history_track_snapshots, *frequent_track_snapshots]:
+            if track.get("id") in favorite_ids or (recordings and _history_recording_identity(track) in recordings):
+                track["is_favorite"] = True
     anchor_artist_hints = unique_strings(
         [
             *(legacy_req.anchor_artist_hints or []),

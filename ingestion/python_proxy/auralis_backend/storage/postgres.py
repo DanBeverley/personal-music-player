@@ -639,13 +639,6 @@ def load_catalog_artist_payloads(
         return {}
 
 
-def load_catalog_artist_payload(artist_id: str) -> Dict[str, Any] | None:
-    normalized_id = str(artist_id or "").strip()
-    if not normalized_id:
-        return None
-    return load_catalog_artist_payloads([normalized_id]).get(normalized_id)
-
-
 def load_active_model_weights(
     model_key: str,
     fallback: Dict[str, float],

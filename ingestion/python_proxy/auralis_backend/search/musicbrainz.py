@@ -6,7 +6,6 @@ import re
 import threading
 import time
 import unicodedata
-from difflib import SequenceMatcher
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -804,75 +803,6 @@ def search_musicbrainz_recording_items(
         for item in items
         if _text(item.get("title")) and _text(item.get("artist"))
     ]
-
-
-def search_musicbrainz_work_recording_items(query: str, *, deadline: float,
-                                          force_refresh: bool = False,
-                                          cached_only: bool = False,
-                                          client: MusicBrainzClient | None = None) -> List[Dict[str, Any]]:
-    """Recover credited performances through provider-owned work aliases.
-
-    A work title is shared by its performances; performer IDs and version
-    attributes remain recording-specific. Absence of a cover flag is not an
-    assertion that a recording is original.
-    """
-    from .cache_runtime import lookup_search_result, store_search_result
-    key = "work1::" + _identity_text(query)
-    cached = None if force_refresh else lookup_search_result("musicbrainz_work", key)
-    if cached is not None:
-        return [dict(row) for row in cached]
-    if cached_only:
-        return []
-    if deadline - time.perf_counter() < .15:
-        raise TimeoutError("Work recovery deadline")
-    resolved = client or MusicBrainzClient(timeout_seconds=min(1.8, deadline - time.perf_counter()))
-    works = resolved.search_works(query, limit=5)
-    needle = _identity_text(query)
-
-    def relevance(work):
-        values = [_identity_text(value) for value in _aliases_from_payload(work)]
-        return max((.96 if len(needle) >= 5 and needle in value else
-                    SequenceMatcher(None, needle, value).ratio() for value in values), default=0)
-
-    works = [work for work in works if relevance(work) >= .78]
-    works.sort(key=lambda work: (bool(work.get("iswcs")), relevance(work),
-                                float(work.get("score") or 0)), reverse=True)
-    rows = []
-    for work in works[:2]:
-        remaining = deadline - time.perf_counter()
-        if remaining < .15:
-            break
-        lookup = client or MusicBrainzClient(timeout_seconds=min(1.8, remaining))
-        detail = lookup.lookup_work(_text(work.get("id")))
-        if detail.get("id") != work.get("id"):
-            continue
-        aliases = list(dict.fromkeys([*_aliases_from_payload(work), *_aliases_from_payload(detail)]))[:32]
-        for relation in detail.get("relations") or []:
-            if not isinstance(relation, dict):
-                continue
-            if relation.get("type") != "performance" or relation.get("target-type") != "recording":
-                continue
-            recording = relation.get("recording") or {}
-            if not recording.get("id") or not _artist_credit_ids(recording.get("artist-credit")):
-                continue
-            item = musicbrainz_recording_to_item(recording)
-            attributes = sorted(set(relation.get("attributes") or []))
-            if set(attributes) & {"medley", "partial"}:
-                continue  # A fragment of a work is not an alternate title of the recording.
-            actual_title = _identity_text(item["title"])
-            if not any((len(value) >= 5 and value in actual_title)
-                       or SequenceMatcher(None, value, actual_title).ratio() >= .85
-                       for value in map(_identity_text, aliases)):
-                continue
-            item.update(title_aliases=list(dict.fromkeys([*item["title_aliases"], *aliases]))[:32],
-                        musicbrainz_score=relevance(work), musicbrainz_work_id=detail["id"],
-                        recording_work_attributes=attributes, recording_work_evidence=True)
-            rows.append(item)
-        if rows:
-            break  # One coherent work; never transfer aliases to another work.
-    if rows:
-        store_search_result("musicbrainz_work", key, rows[:40], ttl_seconds=3600)
-    return rows[:40]
 
 
 def search_musicbrainz_artist_items(

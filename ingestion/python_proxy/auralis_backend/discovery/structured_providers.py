@@ -6,7 +6,7 @@ import os
 import pathlib
 import time
 import re
-import unicodedata
+from ..domain.provider_text import provider_identity as _identity, provider_text as _text
 
 import requests
 
@@ -34,18 +34,6 @@ def configured_provider_value(name: str) -> str:
             if key.strip() == name:
                 return value.strip().strip('"').strip("'")
     return ""
-
-
-def _text(value: Any) -> str:
-    return " ".join(str(value or "").strip().split())
-
-
-def _identity(value: Any) -> str:
-    normalized = unicodedata.normalize("NFKD", _text(value).casefold())
-    normalized = "".join(
-        character for character in normalized if not unicodedata.combining(character)
-    )
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", normalized).split())
 
 
 def _duration_seconds(value: Any) -> int:

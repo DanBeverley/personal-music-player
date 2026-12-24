@@ -1,54 +1,38 @@
 from __future__ import annotations
 
-from functools import wraps
 import time
 
 from auralis_backend.runtime_context import resolve_server
 
 
-def _with_server_globals(fn):
-    @wraps(fn)
-    def _wrapped(*args, **kwargs):
-        server = resolve_server()
-        for key, value in vars(server).items():
-            if not key.startswith("__"):
-                globals()[key] = value
-        return fn(*args, **kwargs)
-
-    return _wrapped
-
-
-@_with_server_globals
 def _recommendation_collaborative_neighbor_tracks(track_id: str, limit: int = 12):
-    normalized_track_id = _recommendation_trim_text(track_id)
+    server = resolve_server()
+    normalized_track_id = server._recommendation_trim_text(track_id)
     if not normalized_track_id:
         return []
-    model = _recommendation_get_collaborative_model()
+    model = server._recommendation_get_collaborative_model()
     if not isinstance(model, dict) or not model.get("ready"):
         return []
     neighbor_ids = [
-        _recommendation_trim_text(item.get("track_id"))
+        server._recommendation_trim_text(item.get("track_id"))
         for item in (model.get("item_neighbors") or {}).get(normalized_track_id, [])[:limit]
-        if _recommendation_trim_text(item.get("track_id"))
+        if server._recommendation_trim_text(item.get("track_id"))
     ]
     return _recommendation_fetch_tracks_for_ids(neighbor_ids, limit=limit)
 
 
-@_with_server_globals
 def _recommendation_collaborative_track_scores(track, profile):
     from auralis_backend.domain.collaborative import track_scores
-    import sys
-
-    return track_scores(sys.modules[__name__], track, profile)
+    return track_scores(resolve_server(), track, profile)
 
 
-@_with_server_globals
 def _recommendation_fetch_tracks_for_ids(track_ids, limit: int = 12):
+    server = resolve_server()
     ordered_ids = []
     seen = set()
-    lookup_cap = min(max(limit + RECOMMENDATION_TRACK_LOOKUP_EXTRA, limit), 48)
+    lookup_cap = min(max(limit + server.RECOMMENDATION_TRACK_LOOKUP_EXTRA, limit), 48)
     for raw_id in track_ids or []:
-        normalized_id = _recommendation_trim_text(raw_id)
+        normalized_id = server._recommendation_trim_text(raw_id)
         if not normalized_id or normalized_id in seen:
             continue
         seen.add(normalized_id)
@@ -60,14 +44,14 @@ def _recommendation_fetch_tracks_for_ids(track_ids, limit: int = 12):
 
     futures = {}
     resolved = {}
-    deadline = time.time() + RECOMMENDATION_TRACK_FETCH_BUDGET_SECONDS
+    deadline = time.time() + server.RECOMMENDATION_TRACK_FETCH_BUDGET_SECONDS
     for track_id in ordered_ids:
-        cached = _recommendation_cached_track(track_id)
+        cached = server._recommendation_cached_track(track_id)
         if cached is not None:
             resolved[track_id] = cached
         else:
-            futures[track_id] = recommendation_executor.submit(
-                _recommendation_fetch_track_for_id,
+            futures[track_id] = server.recommendation_executor.submit(
+                server._recommendation_fetch_track_for_id,
                 track_id,
             )
 
@@ -85,7 +69,7 @@ def _recommendation_fetch_tracks_for_ids(track_ids, limit: int = 12):
                         break
                     track = future.result(
                         timeout=min(
-                            RECOMMENDATION_TRACK_FETCH_PER_FUTURE_TIMEOUT_SECONDS,
+                            server.RECOMMENDATION_TRACK_FETCH_PER_FUTURE_TIMEOUT_SECONDS,
                             remaining,
                         )
                     )
@@ -99,20 +83,20 @@ def _recommendation_fetch_tracks_for_ids(track_ids, limit: int = 12):
     return tracks
 
 
-@_with_server_globals
 def _recommendation_track_signature(track) -> str:
+    server = resolve_server()
     if not isinstance(track, dict):
         return ""
-    track_id = _recommendation_trim_text(
+    track_id = server._recommendation_trim_text(
         track.get("id") or track.get("videoId") or track.get("video_id")
     )
     if track_id:
         return f"id:{track_id}"
-    title = _normalize_text(track.get("title") or track.get("name") or "")
-    artist = _normalize_text(
+    title = server._normalize_text(track.get("title") or track.get("name") or "")
+    artist = server._normalize_text(
         track.get("channel") or track.get("author") or track.get("artist") or ""
     )
-    album = _normalize_text(track.get("album") or track.get("album_title") or "")
+    album = server._normalize_text(track.get("album") or track.get("album_title") or "")
     if not title and not artist:
         return ""
     return f"track:{title}|{artist}|{album}"

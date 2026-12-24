@@ -12,7 +12,6 @@ from concurrent.futures import (
 from dataclasses import replace
 from difflib import SequenceMatcher
 import json
-import html
 from ..playback_policy import demand_driven as metadata_discovery
 import re
 import time
@@ -694,39 +693,6 @@ def _youtube_api_get(server: Any, endpoint: str, params: Dict[str, Any], *, time
     response.raise_for_status()
     payload = response.json()
     return dict(payload) if isinstance(payload, dict) else {}
-
-
-def search_youtube_video_items(server: Any, query: str, *, deadline: float) -> List[Dict[str, Any]]:
-    """Public metadata coverage only; never borrow a recording's performer."""
-    from ..search.cache_runtime import lookup_search_result, store_search_result
-    remaining = deadline - time.monotonic()
-    if remaining <= .05 or not configured_provider_value("YOUTUBE_DATA_API_KEY"):
-        return []
-    if lookup_search_result("provider_health", "youtube_search_cooldown"):
-        raise TimeoutError("Metadata provider cooldown")
-    try:
-        payload = _youtube_api_get(server, "search", {"part": "snippet", "q": query,
-            "type": "video", "maxResults": 12}, timeout_seconds=min(1.5, remaining))
-    except Exception as exc:
-        status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
-        if status in {429, 503}:
-            store_search_result("provider_health", "youtube_search_cooldown", True, ttl_seconds=60)
-        raise
-    rows = []
-    for item in payload.get("items") or []:
-        source_id = _text((item.get("id") or {}).get("videoId"))
-        snippet = item.get("snippet") or {}
-        if not _YOUTUBE_ID_RE.fullmatch(source_id):
-            continue
-        thumbnails = snippet.get("thumbnails") or {}
-        rows.append({"id": source_id, "videoId": source_id,
-            "playback": {"provider": "youtube", "source_id": source_id},
-            "title": html.unescape(_text(snippet.get("title"))), "channel": html.unescape(_text(snippet.get("channelTitle"))),
-            "artist_id": _text(snippet.get("channelId")), "channel_id": _text(snippet.get("channelId")),
-            "thumbnail": _text(((thumbnails.get("high") or thumbnails.get("medium") or {}).get("url"))),
-            "provider": "youtube", "source_provider": "youtube", "source_authority": "user_upload",
-            "result_type": "video", "search_provider_kind": "videos"})
-    return rows
 
 
 def _youtube_metadata(server: Any, video_ids: Iterable[str]) -> List[Dict[str, Any]]:

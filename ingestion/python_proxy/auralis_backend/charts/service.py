@@ -7,7 +7,7 @@ import re
 import sqlite3
 from threading import Lock, Thread
 import time
-import unicodedata
+from ..domain.provider_text import provider_identity as _identity, provider_text as _text
 import uuid
 from typing import Any, Dict, Iterable, List
 
@@ -33,20 +33,6 @@ CHART_PUBLISH_LIMIT = 120
 _SUPPORTED_RANGES = {"week", "month", "quarter", "year", "all_time"}
 _SUPPORTED_SOURCES = {"all", "listenbrainz", "youtube"}
 _YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
-
-def _text(value: Any) -> str:
-    return " ".join(str(value or "").strip().split())
-
-
-def _identity(value: Any) -> str:
-    normalized = unicodedata.normalize("NFKD", _text(value).casefold())
-    normalized = "".join(
-        character
-        for character in normalized
-        if not unicodedata.combining(character)
-    )
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", normalized).split())
-
 
 def _int(value: Any) -> int:
     try:
@@ -152,6 +138,12 @@ class ChartsRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_chart_demand_recent
                     ON chart_demand(last_requested_at DESC);
+                CREATE TABLE IF NOT EXISTS tiktok_matches (
+                    sound_id TEXT PRIMARY KEY,
+                    signature TEXT NOT NULL,
+                    match_json TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS tiktok_chart_refresh (
                     country TEXT PRIMARY KEY,
                     attempted_at REAL NOT NULL
@@ -165,6 +157,38 @@ class ChartsRepository:
                 );
                 """
             )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def sound_matches(self, entries, now):
+        from .sound_match import signature
+
+        expected = {s["sound_id"]: json.dumps(signature(s)) for s in entries}
+        if not expected:
+            return {}
+        placeholders = ",".join("?" for _ in expected)
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                f"SELECT sound_id, signature, match_json FROM tiktok_matches "
+                f"WHERE expires_at > ? AND sound_id IN ({placeholders})", [now, *expected])
+            return {row["sound_id"]: json.loads(row["match_json"]) for row in rows
+                    if row["signature"] == expected[row["sound_id"]]}
+        finally:
+            connection.close()
+
+    def save_sound_matches(self, changes, now):
+        from .sound_match import signature
+
+        connection = self._connect()
+        try:
+            connection.execute("DELETE FROM tiktok_matches WHERE expires_at <= ?", [now])
+            connection.executemany(
+                "INSERT OR REPLACE INTO tiktok_matches(sound_id,signature,match_json,expires_at) "
+                "VALUES (?,?,?,?)",
+                [(sound["sound_id"], json.dumps(signature(sound)), json.dumps(match), expiry)
+                 for sound, match, expiry in changes])
             connection.commit()
         finally:
             connection.close()
@@ -1056,6 +1080,7 @@ class ChartsService:
     def ensure_demand_refreshes(self, *, max_regions: int = 4) -> int:
         """Prewarm Global plus recently requested charts without crawling every region."""
 
+        self.tiktok.schedule("GLOBAL")
         targets = [("GLOBAL", "week")]
         targets.extend(
             self._repository.recent_demand(

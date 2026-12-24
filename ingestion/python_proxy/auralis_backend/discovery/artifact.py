@@ -5,7 +5,6 @@ from .adapters import row_to_storage_payload
 from .config import (
     ARTIFACT_VERSION,
     OPTIONAL_DISCOVERY_ROW_KINDS,
-    POPULAR_RADIO_CARD_MIN_TRACKS,
     ROW_ORDER,
     ROW_RECIPES,
 )
@@ -33,7 +32,6 @@ OPTIONAL_COMPLETE_ROWS = {
     "recommended_albums",
     "made_for_you",
     "recommended_artists",
-    "popular_radio",
 }
 
 ROW_REPLENISHMENT_DOMAINS = {
@@ -149,16 +147,6 @@ def row_contract_report(
             or row_counts.get(kind, 0) >= ROW_RECIPES[kind].min_items
             for kind in ("featured_new_albums", "recommended_albums")
         ),
-        "popular_radio": row_counts.get("popular_radio", 0) == 0
-        or row_counts.get("popular_radio", 0) >= ROW_RECIPES["popular_radio"].min_items,
-        "popular_radio_card_depth": all(
-            len(card.get("tracks") or card.get("items") or [])
-            >= POPULAR_RADIO_CARD_MIN_TRACKS
-            for row in rows or []
-            if row.kind == "popular_radio"
-            for card in row.items or []
-            if isinstance(card, dict)
-        ) if row_counts.get("popular_radio", 0) else True,
         "quiet_picks": row_counts.get("quiet_picks", 0) >= 20,
         "not_two_row_feed": not (row_ids == ["last_played", "frequently_listened"] or len(row_ids) <= 2),
         "complete_home_rows": all(
@@ -295,12 +283,6 @@ def evaluate_quality(
         reasons.append("below_min_accepted_rows")
     if not contracts.get("complete_home_rows"):
         reasons.append("missing_required_rows")
-    if "popular_radio" in row_ids:
-        radio_row = next((row for row in rows if row.kind == "popular_radio"), None)
-        if radio_row is None or len(radio_row.items or []) < 8:
-            reasons.append("popular_radio_below_min_cards")
-        elif not contracts.get("popular_radio_card_depth"):
-            reasons.append("popular_radio_card_depth")
     quiet_picks = next((row for row in rows if row.kind == "quiet_picks"), None)
     if quiet_picks is None:
         reasons.append("missing_quiet_picks")
@@ -328,7 +310,7 @@ def evaluate_quality(
         reasons.append("weak_two_row_feed")
     personalized_core_present = any(
         row_counts.get(kind, 0) > 0
-        for kind in ("made_for_you", "because_you_played", "popular_radio", "quiet_picks")
+        for kind in ("made_for_you", "because_you_played", "quiet_picks")
     )
     if not personalized_core_present:
         reasons.append("missing_personalized_core")
@@ -361,12 +343,6 @@ def build_diagnostics(
         for key, value in candidate_pool_counts.items()
         if key.startswith("breadth_")
     }
-    radio_status = row_status.get("popular_radio") if isinstance(row_status, dict) else {}
-    radio_diagnostics = (
-        dict((radio_status or {}).get("diagnostics") or {})
-        if isinstance(radio_status, dict)
-        else {}
-    )
     quiet_row = next((row for row in rows or [] if row.kind == "quiet_picks"), None)
     return {
         "engine": "discovery_engine",
@@ -388,22 +364,6 @@ def build_diagnostics(
         "row_reserve_counts": {
             row.kind: int((row.meta or {}).get("reserve_count") or 0)
             for row in rows or []
-        },
-        "popular_radio_summary": {
-            "status": (radio_status or {}).get("status") if isinstance(radio_status, dict) else "",
-            "reason": (radio_status or {}).get("reason") if isinstance(radio_status, dict) else "",
-            "card_count": int((radio_status or {}).get("count") or 0) if isinstance(radio_status, dict) else 0,
-            "candidate_artist_count": int(radio_diagnostics.get("candidate_artist_count") or 0),
-            "radio_track_rejected": int(radio_diagnostics.get("radio_track_rejected") or 0),
-            "direct_card_count": int(radio_diagnostics.get("direct_card_count") or 0),
-            "related_card_count": int(radio_diagnostics.get("related_card_count") or 0),
-            "exploratory_card_count": int(radio_diagnostics.get("exploratory_card_count") or 0),
-            "selected_discovery_count": int(radio_diagnostics.get("selected_discovery_count") or radio_diagnostics.get("selected_discovery_card_count") or 0),
-            "novel_identity_count": int(radio_diagnostics.get("novel_identity_count") or 0),
-            "fresh_rotation": bool(radio_diagnostics.get("fresh_rotation")),
-            "rotation_pending": bool(radio_diagnostics.get("rotation_pending") or radio_diagnostics.get("radio_rotation_pending")),
-            "supply_generation_id": str(radio_diagnostics.get("supply_generation_id") or ""),
-            "radio_discovery_cursor_next": int(radio_diagnostics.get("radio_discovery_cursor_next") or 0),
         },
         "quiet_picks_summary": {
             "prepared_count": len(quiet_row.items or []) if quiet_row is not None else 0,

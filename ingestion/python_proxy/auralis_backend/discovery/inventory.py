@@ -665,38 +665,6 @@ def load_candidate_inventory(
     return inventory
 
 
-def inventory_with_row_shortages(
-    inventory: CandidateInventory,
-    shortages: List[str],
-    *,
-    quality_reasons: List[str] | None = None,
-) -> CandidateInventory:
-    normalized = list(
-        dict.fromkeys(
-            str(value or "").strip()
-            for value in shortages or []
-            if str(value or "").strip()
-        )
-    )
-    ledger = dict(inventory.acquisition_ledger or {})
-    ledger["failed_domains"] = normalized
-    ledger["last_row_shortages"] = normalized
-    ledger["last_artifact_quality_reasons"] = list(quality_reasons or [])
-    ledger["replenishment_cycle"] = int(ledger.get("replenishment_cycle") or 0) + 1
-    coverage = dict(inventory.coverage or {})
-    coverage["ready"] = False
-    coverage["row_failed_contracts"] = normalized
-    row_coverage = dict(inventory.row_coverage or {})
-    row_coverage["ready"] = False
-    row_coverage["failed_contracts"] = normalized
-    return replace(
-        inventory,
-        coverage=coverage,
-        row_coverage=row_coverage,
-        acquisition_ledger=ledger,
-    )
-
-
 def canonical_item_identity(item: Dict[str, Any], *, item_type: str = "track") -> str:
     def normalized(value: Any) -> str:
         return " ".join(str(value or "").strip().casefold().split())

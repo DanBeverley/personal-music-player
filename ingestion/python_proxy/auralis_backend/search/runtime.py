@@ -90,54 +90,6 @@ def search_tracks_direct(query: str, limit: int, *, server: Any | None = None,
     return [dict(item) for item in final_results]
 
 
-def _normalize_playlist_entries(
-    server: Any,
-    entries: Any,
-    *,
-    limit: int,
-) -> List[Dict[str, Any]]:
-    output: List[Dict[str, Any]] = []
-    seen: set[str] = set()
-    for entry in entries or []:
-        if not isinstance(entry, dict):
-            continue
-        result_type = str(
-            entry.get("resultType") or entry.get("type") or ""
-        ).strip().lower()
-        if result_type and result_type not in {"playlist", "playlists"}:
-            continue
-        playlist_id = trim_text(
-            entry.get("browseId")
-            or entry.get("playlistId")
-            or entry.get("id")
-        )
-        title = trim_text(entry.get("title") or entry.get("name"))
-        if not playlist_id or not title or playlist_id in seen:
-            continue
-        seen.add(playlist_id)
-        try:
-            track_count = int(
-                str(entry.get("itemCount") or "0").replace(",", "")
-            )
-        except (TypeError, ValueError):
-            track_count = 0
-        output.append(
-            {
-                "id": playlist_id,
-                "name": title,
-                "title": title,
-                "thumbnail": server.extract_thumbnail(entry),
-                "author": server.extract_artist(entry),
-                "track_count": track_count,
-                "result_type": "playlist",
-                "provider": "ytmusic",
-            }
-        )
-        if len(output) >= limit:
-            break
-    return output
-
-
 def search_albums_direct(query: str, limit: int, *, server: Any | None = None, force_refresh: bool = False):
     server = _resolve_server(server)
     query = (query or "").strip()
@@ -164,31 +116,6 @@ def search_albums_direct(query: str, limit: int, *, server: Any | None = None, f
     if final_results:
         store_search_result("albums_direct", cache_key, final_results)
     return [dict(item) for item in final_results]
-
-
-def search_playlists_direct(
-    query: str,
-    limit: int,
-    *,
-    server: Any | None = None,
-):
-    server = _resolve_server(server)
-    query = (query or "").strip()
-    limit = max(1, min(int(limit or 1), 36))
-    if not query:
-        return []
-    cache_key = _search_cache_key(query, limit, server=server)
-    cached = lookup_search_result("playlists_direct", cache_key)
-    if cached is not None:
-        return [dict(item) for item in cached[:limit] if isinstance(item, dict)]
-
-    raw_results = server.search_upstream_call_with_retry(
-        lambda: server.ytmusic.search(query, filter="playlists", limit=limit),
-        default=[],
-    )
-    output = _normalize_playlist_entries(server, raw_results, limit=limit)
-    store_search_result("playlists_direct", cache_key, output)
-    return [dict(item) for item in output]
 
 
 def album_matches_track_anchor(

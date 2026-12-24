@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 from collections import OrderedDict
+import logging
+import sqlite3
 import threading
 import time
 import uuid
@@ -506,6 +508,16 @@ class HomeFeedApi:
             else action
         )
         restore_home_artist_reserve(artifact)
+        from ..charts.tiktok import personal_chart_enabled
+        if (personal_chart_enabled(state.user_scope_id)
+                and getattr(self._server, "RECOMMENDATION_STORE_DB_PATH", None)):
+            from ..charts import get_charts_service
+            try:
+                viral = get_charts_service(self._server).tiktok.home_row()
+                if viral:
+                    artifact.rows.append(viral)
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                logging.getLogger(__name__).warning("TikTok shelf skipped (%s)", type(exc).__name__)
         artifact = self._visible_artifact(artifact)
         _attach_inventory_portraits(artifact.rows, self._server)
         artifact.rows = qualify_home_artist_rows(artifact.rows)

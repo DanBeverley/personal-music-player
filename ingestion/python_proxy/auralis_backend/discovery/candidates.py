@@ -332,14 +332,7 @@ def _merge_source_metadata(output: Dict[str, Any], raw: Dict[str, Any]) -> Dict[
     return merged
 
 
-def _enrich_track_features(server: Any, track: Dict[str, Any]) -> Dict[str, Any]:
-    enriched = normalized_track_payload(track)
-    try:
-        from ..recommend.feature_store import derive_track_feature
-
-        feature = derive_track_feature(server, enriched)
-    except Exception:
-        feature = {}
+def _apply_catalog_features(enriched: Dict[str, Any], feature: Dict[str, Any], *, track: bool) -> None:
     primary_genre = str(feature.get("primary_genre") or "").strip()
     secondary_genres = [
         str(value or "").strip()
@@ -366,9 +359,6 @@ def _enrich_track_features(server: Any, track: Dict[str, Any]) -> Dict[str, Any]
     for source_key, target_key in (
         ("subgenre", "subgenre"),
         ("scene_cluster_ids", "scene_cluster_ids"),
-        ("peer_artist_ids", "peer_artist_ids"),
-        ("track_type_tags", "track_type_tags"),
-        ("mood_axes", "mood_axes"),
         ("confidence", "feature_confidence"),
         ("feature_version", "catalog_feature_version"),
         ("scene_graph_version", "scene_graph_version"),
@@ -382,14 +372,31 @@ def _enrich_track_features(server: Any, track: Dict[str, Any]) -> Dict[str, Any]
         ("region_source", "region_source"),
         ("popularity", "popularity"),
         ("freshness", "freshness"),
-        ("mood_axes", "audio_traits"),
     ):
         value = feature.get(source_key)
         if value not in (None, "", [], {}):
             enriched[target_key] = value
+    if track:
+        for source, target in (("peer_artist_ids", "peer_artist_ids"),
+                               ("track_type_tags", "track_type_tags"),
+                               ("mood_axes", "mood_axes"), ("mood_axes", "audio_traits")):
+            value = feature.get(source)
+            if value not in (None, "", [], {}):
+                enriched[target] = value
     enriched["feature_source"] = str(feature.get("source_kind") or "derived_metadata")
     enriched["discovery_quality_penalty"] = _quality_penalty(enriched)
     enriched["source_authority"] = _source_authority(enriched)
+
+
+def _enrich_track_features(server: Any, track: Dict[str, Any]) -> Dict[str, Any]:
+    enriched = normalized_track_payload(track)
+    try:
+        from ..recommend.feature_store import derive_track_feature
+
+        feature = derive_track_feature(server, enriched)
+    except Exception:
+        feature = {}
+    _apply_catalog_features(enriched, feature, track=True)
     return enriched
 
 
@@ -401,52 +408,7 @@ def _enrich_album_features(server: Any, album: Dict[str, Any]) -> Dict[str, Any]
         feature = derive_album_feature(server, enriched)
     except Exception:
         feature = {}
-    primary_genre = str(feature.get("primary_genre") or "").strip()
-    secondary_genres = [
-        str(value or "").strip()
-        for value in feature.get("secondary_genres") or []
-        if str(value or "").strip()
-    ]
-    if primary_genre:
-        enriched.setdefault("genre", primary_genre)
-    if primary_genre or secondary_genres:
-        enriched["genres"] = list(
-            dict.fromkeys([
-                *(enriched.get("genres") or []),
-                primary_genre,
-                *secondary_genres,
-            ])
-        )
-        enriched["discovery_genres"] = list(
-            dict.fromkeys([
-                *(enriched.get("discovery_genres") or []),
-                primary_genre,
-                *secondary_genres,
-            ])
-        )
-    for source_key, target_key in (
-        ("subgenre", "subgenre"),
-        ("scene_cluster_ids", "scene_cluster_ids"),
-        ("confidence", "feature_confidence"),
-        ("feature_version", "catalog_feature_version"),
-        ("scene_graph_version", "scene_graph_version"),
-        ("release_year", "release_year"),
-        ("era_bucket", "era_bucket"),
-        ("language", "language"),
-        ("language_confidence", "language_confidence"),
-        ("language_source", "language_source"),
-        ("region", "region"),
-        ("region_confidence", "region_confidence"),
-        ("region_source", "region_source"),
-        ("popularity", "popularity"),
-        ("freshness", "freshness"),
-    ):
-        value = feature.get(source_key)
-        if value not in (None, "", [], {}):
-            enriched[target_key] = value
-    enriched["feature_source"] = str(feature.get("source_kind") or "derived_metadata")
-    enriched["discovery_quality_penalty"] = _quality_penalty(enriched)
-    enriched["source_authority"] = _source_authority(enriched)
+    _apply_catalog_features(enriched, feature, track=False)
     if (
         enriched["source_authority"] == "unknown"
         and str(enriched.get("id") or "").strip()

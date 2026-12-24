@@ -229,6 +229,8 @@ def get_suggestions(req: SearchRequest):
 @router.get("/charts")
 def charts(
     background_tasks: BackgroundTasks,
+    request: Request,
+    response: Response,
     country: str = "GLOBAL",
     range: str = "week",
     source: str = "all",
@@ -236,6 +238,13 @@ def charts(
     include_history: bool = True,
     home_collections: bool = False,
 ):
+    if source.strip().lower() == "tiktok":
+        from ..charts.tiktok import personal_chart_enabled
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Vary"] = "Authorization"
+        if country.strip().upper() != "GLOBAL" or not personal_chart_enabled(account_scope(request, "guest")):
+            return {"source": "tiktok", "country": country, "range": "day",
+                    "entries": [], "status": "unavailable", "refreshing": False}
     if home_collections:
         return _require_charts_service().home_collections.get(country.upper())
     return _require_charts_service().get(

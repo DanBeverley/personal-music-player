@@ -470,26 +470,6 @@ def _catalog_memory_track_item(row: Any) -> Dict[str, Any]:
     return item
 
 
-def _catalog_memory_album_item(row: Any) -> Dict[str, Any]:
-    payload = _json_mapping(row["payload_json"])
-    item = dict(payload)
-    if not item.get("title") and _text(row["display_title"]):
-        item["title"] = _text(row["display_title"])
-    if not item.get("artist") and _text(row["display_artist"]):
-        item["artist"] = _text(row["display_artist"])
-    item["catalog_memory_match"] = True
-    item["catalog_entity_confidence"] = max(
-        float(row["confidence"] or 0.0),
-        float(item.get("catalog_entity_confidence") or 0.0),
-    )
-    item["learned_popularity"] = max(
-        float(row["learned_popularity"] or 0.0),
-        float(item.get("learned_popularity") or 0.0),
-    )
-    item.setdefault("source_authority", "catalog_memory")
-    return item
-
-
 def catalog_album_is_detail_ready(payload: Dict[str, Any]) -> bool:
     """Match search publication to the album-detail contract."""
     if not isinstance(payload, dict):
@@ -609,73 +589,6 @@ def catalog_playable_tracks_for_artist(
         if not _artist_key_matches(candidate_artist, artist_name):
             continue
         identity = _track_id(item) or f"{normalize_track_title(_track_title(item))}|{normalize_artist_name(candidate_artist)}"
-        if not identity or identity in seen:
-            continue
-        seen.add(identity)
-        item["catalog_artist_match"] = True
-        item["catalog_artist_query"] = artist_name
-        output.append(item)
-        if len(output) >= max(int(limit or 0), 1):
-            break
-    return output
-
-
-def catalog_albums_for_artist(
-    server: Any,
-    *,
-    artist: str,
-    limit: int = 24,
-) -> List[Dict[str, Any]]:
-    """Return persisted canonical albums for one artist without live retrieval."""
-
-    artist_name = _text(artist)
-    if not normalize_artist_name(artist_name):
-        return []
-    try:
-        connection = open_recommendation_store_connection(server)
-    except Exception:
-        return []
-    try:
-        rows = connection.execute(
-            """
-            SELECT entity_key, display_title, display_artist, display_album,
-                   confidence, popularity, learned_popularity, payload_json, updated_at
-            FROM catalog_entities
-            WHERE entity_type = 'album'
-              AND lower(display_artist) LIKE lower(?)
-            ORDER BY learned_popularity DESC, popularity DESC,
-                     confidence DESC, updated_at DESC
-            LIMIT ?
-            """,
-            [
-                f"%{artist_name}%",
-                max(int(limit or 0), 1) * 24,
-            ],
-        ).fetchall()
-    except Exception:
-        return []
-    finally:
-        connection.close()
-
-    output: List[Dict[str, Any]] = []
-    seen: set[str] = set()
-    for row in rows:
-        item = _catalog_memory_album_item(row)
-        if not catalog_album_is_detail_ready(item):
-            continue
-        candidate_artist = _text(
-            item.get("artist")
-            or item.get("artist_name")
-            or row["display_artist"]
-        )
-        if not _artist_key_matches(candidate_artist, artist_name):
-            continue
-        identity = _text(
-            item.get("canonical_album_identity")
-            or item.get("musicbrainz_release_group_id")
-            or item.get("id")
-            or row["entity_key"]
-        )
         if not identity or identity in seen:
             continue
         seen.add(identity)

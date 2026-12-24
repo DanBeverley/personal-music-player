@@ -342,25 +342,6 @@ def artifact_exposure_entries(
                 )
                 if name:
                     entries.add((row.kind, item_kind, name))
-            if row.kind == "popular_radio":
-                artist_name = " ".join(
-                    str(item.get("artist_name") or "")
-                    .strip()
-                    .casefold()
-                    .split()
-                )
-                if artist_name:
-                    entries.add((row.kind, "artist", f"artist:{artist_name}"))
-                for artist_identity in (
-                    item.get("seed_artist_identity"),
-                    item.get("seed_artist_key"),
-                    *(item.get("seed_artist_identities") or []),
-                ):
-                    normalized_artist = " ".join(
-                        str(artist_identity or "").strip().casefold().split()
-                    )
-                    if normalized_artist:
-                        entries.add((row.kind, "artist", normalized_artist))
             if item_kind == "mix" and item.get("mix_library_version"):
                 continue
             for nested in list(item.get("tracks") or item.get("items") or [])[:24]:

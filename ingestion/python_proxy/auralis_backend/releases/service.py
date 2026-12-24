@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock, Thread
 import time
-import unicodedata
+from ..domain.provider_text import provider_identity as _identity, provider_text as _text
 import uuid
 from typing import Any, Dict, List
 
@@ -21,10 +21,6 @@ RELEASE_PUBLISH_LIMIT = 120
 RELEASE_WINDOW_DAYS = 90
 
 
-def _text(value: Any) -> str:
-    return " ".join(str(value or "").strip().split())
-
-
 def _popularity(value: Any) -> float:
     match = re.search(r"([\d,.]+)\s*([KMB]?)", _text(value).upper())
     if not match:
@@ -33,16 +29,6 @@ def _popularity(value: Any) -> float:
         return float(match[1].replace(",", "")) * {"": 1, "K": 1e3, "M": 1e6, "B": 1e9}[match[2]]
     except ValueError:
         return -1
-
-
-def _identity(value: Any) -> str:
-    normalized = unicodedata.normalize("NFKD", _text(value).casefold())
-    normalized = "".join(
-        character
-        for character in normalized
-        if not unicodedata.combining(character)
-    )
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", normalized).split())
 
 
 def _artist(item: Dict[str, Any]) -> str:

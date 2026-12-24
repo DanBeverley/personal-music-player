@@ -281,51 +281,54 @@ def _derive_taste_profile(server: Any, profile: Dict[str, Any], feedback_rows: D
     album_title_artist_keys: Dict[str, set[str]] = defaultdict(set)
     title_artist_keys: Dict[str, set[str]] = defaultdict(set)
 
+    def accumulate(feature, weight, *, session, session_factor, minimum):
+        if session:
+            _accumulate_feature_counters(
+                feature=feature,
+                weight=weight,
+                genre_counts=short_genres,
+                subgenre_counts=short_subgenres,
+                era_counts=short_eras,
+                language_counts=short_languages,
+                region_counts=short_regions,
+                script_counts=short_scripts,
+                audience_counts=short_audiences,
+                scene_counts=short_scenes,
+                artist_counts=short_artists,
+                album_counts=short_albums,
+                title_counts=short_titles,
+                type_counts=short_types,
+                mood_values=mood_values,
+                popularity_values=popularity_values,
+                freshness_values=freshness_values,
+            )
+        _accumulate_feature_counters(
+            feature=feature,
+            weight=max(weight * (session_factor if session else 1.0), minimum),
+            genre_counts=long_genres,
+            subgenre_counts=long_subgenres,
+            era_counts=long_eras,
+            language_counts=long_languages,
+            region_counts=long_regions,
+            script_counts=long_scripts,
+            audience_counts=long_audiences,
+            scene_counts=long_scenes,
+            artist_counts=long_artists,
+            album_counts=long_albums,
+            title_counts=long_titles,
+            type_counts=long_types,
+            mood_values=mood_values,
+            popularity_values=popularity_values,
+            freshness_values=freshness_values,
+        )
+
     for group_name, tracks, base_weight in _track_groups(profile):
         for index, track in enumerate(tracks):
             if not isinstance(track, dict):
                 continue
             weight = max(base_weight - (index * 0.08), 0.35)
             feature = get_track_feature(server, track)
-            if group_name == "session":
-                _accumulate_feature_counters(
-                    feature=feature,
-                    weight=weight,
-                    genre_counts=short_genres,
-                    subgenre_counts=short_subgenres,
-                    era_counts=short_eras,
-                    language_counts=short_languages,
-                    region_counts=short_regions,
-                    script_counts=short_scripts,
-                    audience_counts=short_audiences,
-                    scene_counts=short_scenes,
-                    artist_counts=short_artists,
-                    album_counts=short_albums,
-                    title_counts=short_titles,
-                    type_counts=short_types,
-                    mood_values=mood_values,
-                    popularity_values=popularity_values,
-                    freshness_values=freshness_values,
-                )
-            _accumulate_feature_counters(
-                feature=feature,
-                weight=max(weight * (0.9 if group_name == "session" else 1.0), 0.25),
-                genre_counts=long_genres,
-                subgenre_counts=long_subgenres,
-                era_counts=long_eras,
-                language_counts=long_languages,
-                region_counts=long_regions,
-                script_counts=long_scripts,
-                audience_counts=long_audiences,
-                scene_counts=long_scenes,
-                artist_counts=long_artists,
-                album_counts=long_albums,
-                title_counts=long_titles,
-                type_counts=long_types,
-                mood_values=mood_values,
-                popularity_values=popularity_values,
-                freshness_values=freshness_values,
-            )
+            accumulate(feature, weight, session=group_name == "session", session_factor=0.9, minimum=0.25)
             title_key = str(feature.get("title_key") or "").strip()
             album_key = str(feature.get("album_key") or "").strip()
             artist_key = str(feature.get("artist_key") or "").strip()
@@ -344,45 +347,7 @@ def _derive_taste_profile(server: Any, profile: Dict[str, Any], feedback_rows: D
                 server,
                 _query_feature_payload(text),
             )
-            if group_name == "session":
-                _accumulate_feature_counters(
-                    feature=feature,
-                    weight=weight,
-                    genre_counts=short_genres,
-                    subgenre_counts=short_subgenres,
-                    era_counts=short_eras,
-                    language_counts=short_languages,
-                    region_counts=short_regions,
-                    script_counts=short_scripts,
-                    audience_counts=short_audiences,
-                    scene_counts=short_scenes,
-                    artist_counts=short_artists,
-                    album_counts=short_albums,
-                    title_counts=short_titles,
-                    type_counts=short_types,
-                    mood_values=mood_values,
-                    popularity_values=popularity_values,
-                    freshness_values=freshness_values,
-                )
-            _accumulate_feature_counters(
-                feature=feature,
-                weight=max(weight * (0.92 if group_name == "session" else 1.0), 0.22),
-                genre_counts=long_genres,
-                subgenre_counts=long_subgenres,
-                era_counts=long_eras,
-                language_counts=long_languages,
-                region_counts=long_regions,
-                script_counts=long_scripts,
-                audience_counts=long_audiences,
-                scene_counts=long_scenes,
-                artist_counts=long_artists,
-                album_counts=long_albums,
-                title_counts=long_titles,
-                type_counts=long_types,
-                mood_values=mood_values,
-                popularity_values=popularity_values,
-                freshness_values=freshness_values,
-            )
+            accumulate(feature, weight, session=group_name == "session", session_factor=0.92, minimum=0.22)
 
     peer_artist_counter: Counter[str] = Counter()
     for index, artist_name in enumerate(

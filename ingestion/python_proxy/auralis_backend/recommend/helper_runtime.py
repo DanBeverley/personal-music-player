@@ -1,21 +1,11 @@
 ﻿from __future__ import annotations
 
-from functools import wraps
+import hashlib
+from typing import Any, Dict, List, Optional
+
 from auralis_backend.runtime_context import resolve_server
 
 
-def _with_server_globals(fn):
-    @wraps(fn)
-    def _wrapped(*args, **kwargs):
-        server = resolve_server()
-        for key, value in vars(server).items():
-            if key.startswith('__'):
-                continue
-            globals()[key] = value
-        return fn(*args, **kwargs)
-
-    return _wrapped
-@_with_server_globals
 def _recommendation_track_text(track: Optional[Dict[str, Any]]) -> str:
     if not isinstance(track, dict):
         return ""
@@ -30,7 +20,6 @@ def _recommendation_track_text(track: Optional[Dict[str, Any]]) -> str:
     return ". ".join(parts)
 
 
-@_with_server_globals
 def _recommendation_artist_text(artist: Optional[Dict[str, Any]]) -> str:
     if not isinstance(artist, dict):
         return ""
@@ -45,7 +34,6 @@ def _recommendation_artist_text(artist: Optional[Dict[str, Any]]) -> str:
     return f"artist {name}"
 
 
-@_with_server_globals
 def _recommendation_album_text(album: Optional[Dict[str, Any]]) -> str:
     if not isinstance(album, dict):
         return ""
@@ -58,8 +46,8 @@ def _recommendation_album_text(album: Optional[Dict[str, Any]]) -> str:
     return ". ".join(parts)
 
 
-@_with_server_globals
 def _recommendation_artist_embedding_key(artist: Optional[Dict[str, Any]]) -> str:
+    server = resolve_server()
     if not isinstance(artist, dict):
         return ""
     artist_id = _recommendation_trim_text(artist.get("id") or artist.get("browseId"))
@@ -68,11 +56,11 @@ def _recommendation_artist_embedding_key(artist: Optional[Dict[str, Any]]) -> st
     name = _recommendation_trim_text(artist.get("name"))
     if not name:
         return ""
-    return f"artist:{_normalize_text(name)}"
+    return f"artist:{server._normalize_text(name)}"
 
 
-@_with_server_globals
 def _recommendation_album_embedding_key(album: Optional[Dict[str, Any]]) -> str:
+    server = resolve_server()
     if not isinstance(album, dict):
         return ""
     album_id = _recommendation_trim_text(album.get("id") or album.get("browseId"))
@@ -82,11 +70,11 @@ def _recommendation_album_embedding_key(album: Optional[Dict[str, Any]]) -> str:
     artist = _recommendation_trim_text(album.get("artist"))
     if not title and not artist:
         return ""
-    return f"album:{_normalize_text(title)}|{_normalize_text(artist)}"
+    return f"album:{server._normalize_text(title)}|{server._normalize_text(artist)}"
 
 
-@_with_server_globals
 def _recommendation_track_embedding_key(track: Optional[Dict[str, Any]]) -> str:
+    server = resolve_server()
     if not isinstance(track, dict):
         return ""
     track_id = _recommendation_trim_text(track.get("id") or track.get("videoId"))
@@ -99,45 +87,45 @@ def _recommendation_track_embedding_key(track: Optional[Dict[str, Any]]) -> str:
     album = _recommendation_trim_text(track.get("album") or track.get("album_title"))
     if not any([title, artist, album]):
         return ""
-    return f"track:{_normalize_text(title)}|{_normalize_text(artist)}|{_normalize_text(album)}"
+    return f"track:{server._normalize_text(title)}|{server._normalize_text(artist)}|{server._normalize_text(album)}"
 
 
-@_with_server_globals
 def _recommendation_text_embedding_key(label: str, value: str) -> str:
-    normalized = _normalize_text(value)
+    server = resolve_server()
+    normalized = server._normalize_text(value)
     if not normalized:
         return ""
     return f"{label}:{hashlib.sha1(normalized.encode('utf-8')).hexdigest()}"
 
 
-@_with_server_globals
 def _recommendation_cached_embedding(namespace: str, key: str):
+    server = resolve_server()
     if not namespace or not key:
         return None
-    return _cache_lookup(
-        recommendation_embedding_cache,
-        recommendation_embedding_lock,
+    return server._cache_lookup(
+        server.recommendation_embedding_cache,
+        server.recommendation_embedding_lock,
         namespace,
         key,
     )
 
 
-@_with_server_globals
 def _recommendation_store_embedding(namespace: str, key: str, value: List[float]):
+    server = resolve_server()
     if not namespace or not key or not value:
         return
-    _cache_store(
-        recommendation_embedding_cache,
-        recommendation_embedding_lock,
+    server._cache_store(
+        server.recommendation_embedding_cache,
+        server.recommendation_embedding_lock,
         namespace,
         key,
         list(value),
-        RECOMMENDATION_EMBED_CACHE_TTL_SECONDS,
+        server.RECOMMENDATION_EMBED_CACHE_TTL_SECONDS,
     )
 
 
-@_with_server_globals
 def _recommendation_embed_entries(namespace: str, keyed_texts):
+    server = resolve_server()
     results = {}
     pending = []
     for key, text in keyed_texts:
@@ -150,9 +138,9 @@ def _recommendation_embed_entries(namespace: str, keyed_texts):
         pending.append((key, text))
 
     if pending:
-        embeddings = _assistant_embed_texts([text for _, text in pending])
+        embeddings = server._assistant_embed_texts([text for _, text in pending])
         for (key, _text), embedding in zip(pending, embeddings):
-            normalized = _vector_normalize(embedding)
+            normalized = server._vector_normalize(embedding)
             if normalized:
                 _recommendation_store_embedding(namespace, key, normalized)
                 results[key] = normalized
@@ -160,7 +148,6 @@ def _recommendation_embed_entries(namespace: str, keyed_texts):
     return results
 
 
-@_with_server_globals
 def _recommendation_track_embeddings(tracks):
     keyed_texts = []
     key_order = []
@@ -178,7 +165,6 @@ def _recommendation_track_embeddings(tracks):
     return resolved
 
 
-@_with_server_globals
 def _recommendation_artist_embeddings(artists):
     keyed_texts = []
     key_order = []
@@ -196,7 +182,6 @@ def _recommendation_artist_embeddings(artists):
     return resolved
 
 
-@_with_server_globals
 def _recommendation_album_embeddings(albums):
     keyed_texts = []
     key_order = []
@@ -218,13 +203,13 @@ def _recommendation_trim_text(value: Optional[str]) -> str:
     return (value or "").strip()
 
 
-@_with_server_globals
 def _recommendation_unique_strings(values, limit: Optional[int] = None):
+    server = resolve_server()
     ordered = []
     seen = set()
     for raw in values or []:
         value = _recommendation_trim_text(raw)
-        normalized = _normalize_text(value)
+        normalized = server._normalize_text(value)
         if not value or normalized in seen:
             continue
         seen.add(normalized)
@@ -234,7 +219,6 @@ def _recommendation_unique_strings(values, limit: Optional[int] = None):
     return ordered
 
 
-@_with_server_globals
 def _recommendation_unique_track_ids(values, limit: Optional[int] = None):
     ordered = []
     seen = set()
@@ -249,14 +233,14 @@ def _recommendation_unique_track_ids(values, limit: Optional[int] = None):
     return ordered
 
 
-@_with_server_globals
 def _recommendation_unique_snapshot_tracks(values, limit: Optional[int] = None):
+    server = resolve_server()
     ordered = []
     seen = set()
     for raw in values or []:
         if not isinstance(raw, dict):
             continue
-        normalized = normalize_recommendation_track(raw)
+        normalized = server.normalize_recommendation_track(raw)
         if normalized is None:
             continue
         track_id = _recommendation_trim_text(normalized.get("id"))
@@ -269,8 +253,8 @@ def _recommendation_unique_snapshot_tracks(values, limit: Optional[int] = None):
     return ordered
 
 
-@_with_server_globals
 def _recommendation_track_from_details(payload: Dict[str, Any]):
+    server = resolve_server()
     if not isinstance(payload, dict):
         return None
     video_id = (
@@ -283,7 +267,7 @@ def _recommendation_track_from_details(payload: Dict[str, Any]):
     return {
         "id": str(video_id),
         "title": payload.get("title") or "Unknown Track",
-        "duration": parse_duration_seconds(payload.get("duration")),
+        "duration": server.parse_duration_seconds(payload.get("duration")),
         "thumbnail": payload.get("thumbnail"),
         "channel": payload.get("author") or payload.get("artist") or "Unknown Artist",
         "album": payload.get("album") or payload.get("album_title"),
@@ -291,23 +275,23 @@ def _recommendation_track_from_details(payload: Dict[str, Any]):
     }
 
 
-@_with_server_globals
 def _recommendation_track_from_song_payload(payload: Dict[str, Any]):
+    server = resolve_server()
     if not isinstance(payload, dict):
         return None
     video_details = payload.get("videoDetails") or {}
-    track_payload = normalize_recommendation_track(
+    track_payload = server.normalize_recommendation_track(
         {
             "id": payload.get("videoId") or video_details.get("videoId"),
             "videoId": video_details.get("videoId"),
             "title": video_details.get("title"),
             "lengthSeconds": video_details.get("lengthSeconds"),
             "author": video_details.get("author"),
-            "thumbnail": extract_thumbnail(video_details),
-            "album": (extract_album_info(payload) or {}).get("title")
-            or (extract_album_info(video_details) or {}).get("title"),
-            "album_id": (extract_album_info(payload) or {}).get("id")
-            or (extract_album_info(video_details) or {}).get("id"),
+            "thumbnail": server.extract_thumbnail(video_details),
+            "album": (server.extract_album_info(payload) or {}).get("title")
+            or (server.extract_album_info(video_details) or {}).get("title"),
+            "album_id": (server.extract_album_info(payload) or {}).get("id")
+            or (server.extract_album_info(video_details) or {}).get("id"),
         }
     )
     if track_payload is None:
@@ -323,15 +307,15 @@ def _usable_track_metadata(track):
                 and str(track.get("artist") or track.get("channel") or "").strip().casefold() not in {"", "unknown", "unknown artist"})
 
 
-@_with_server_globals
 def _recommendation_fetch_track_for_id_lightweight(track_id: str):
+    server = resolve_server()
     normalized_id = _recommendation_trim_text(track_id)
     if not normalized_id:
         return None
-    song_payload = _upstream_call_with_retry(
-        lambda: ytmusic.get_song(normalized_id),
-        attempts=UPSTREAM_RETRY_ATTEMPTS,
-        backoff_seconds=UPSTREAM_RETRY_BACKOFF_SECONDS,
+    song_payload = server._upstream_call_with_retry(
+        lambda: server.ytmusic.get_song(normalized_id),
+        attempts=server.UPSTREAM_RETRY_ATTEMPTS,
+        backoff_seconds=server.UPSTREAM_RETRY_BACKOFF_SECONDS,
         default={},
     )
     track = _recommendation_track_from_song_payload(song_payload or {})
@@ -340,28 +324,28 @@ def _recommendation_fetch_track_for_id_lightweight(track_id: str):
     return None
 
 
-@_with_server_globals
 def _recommendation_cached_track(track_id: str):
-    track = _cache_lookup_recommendation_track_detail(
+    server = resolve_server()
+    track = server._cache_lookup_recommendation_track_detail(
         _recommendation_trim_text(track_id)
     )
     return track if _usable_track_metadata(track) else None
 
 
-@_with_server_globals
 def _recommendation_store_cached_track(track_id: str, track: Dict[str, Any]):
+    server = resolve_server()
     normalized_id = _recommendation_trim_text(track_id)
     if not normalized_id:
         return
-    _cache_store_recommendation_track_detail(
+    server._cache_store_recommendation_track_detail(
         normalized_id,
         track,
-        ttl_seconds=RECOMMENDATION_TRACK_CACHE_TTL_SECONDS,
+        ttl_seconds=server.RECOMMENDATION_TRACK_CACHE_TTL_SECONDS,
     )
 
 
-@_with_server_globals
 def _recommendation_fetch_track_for_id(track_id: str):
+    server = resolve_server()
     cached = _recommendation_cached_track(track_id)
     if cached is not None:
         return cached
@@ -370,7 +354,7 @@ def _recommendation_fetch_track_for_id(track_id: str):
         _recommendation_store_cached_track(track_id, lightweight)
         return lightweight
     try:
-        details = _assistant_tool_get_track_details(track_id)
+        details = server._assistant_tool_get_track_details(track_id)
     except Exception:
         details = {}
     track = _recommendation_track_from_details(details)
@@ -378,7 +362,3 @@ def _recommendation_fetch_track_for_id(track_id: str):
         _recommendation_store_cached_track(track_id, track)
         return track
     return None
-
-
-
-

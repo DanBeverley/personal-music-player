@@ -1,9 +1,18 @@
 ﻿from __future__ import annotations
 
-from functools import wraps
+import hashlib
+import json
+import math
 import os
 import sqlite3
 import time
+import traceback
+import uuid
+from collections import defaultdict
+from threading import Thread
+from typing import Any, Dict, List, Optional
+
+from auralis_backend.contracts import RecommendationInteractionEventRequest, RecommendationSearchEventRequest
 from auralis_backend.runtime_context import resolve_server
 from .turso_store import (
     TursoConnection,
@@ -15,30 +24,18 @@ _HEARTBEAT_BUSY_COUNT = 0
 _training_counts = {}
 
 
-def _with_server_globals(fn):
-    @wraps(fn)
-    def _wrapped(*args, **kwargs):
-        server = resolve_server()
-        for key, value in vars(server).items():
-            if key.startswith('__'):
-                continue
-            globals()[key] = value
-        return fn(*args, **kwargs)
-
-    return _wrapped
-@_with_server_globals
 def _recommendation_external_pg_connection():
-    if psycopg is None or not RECOMMENDATION_SYNC_DATABASE_DSN:
+    server = resolve_server()
+    if server.psycopg is None or not server.RECOMMENDATION_SYNC_DATABASE_DSN:
         return None
-    connection = psycopg.connect(
-        RECOMMENDATION_SYNC_DATABASE_DSN,
+    connection = server.psycopg.connect(
+        server.RECOMMENDATION_SYNC_DATABASE_DSN,
         connect_timeout=5,
     )
     connection.autocommit = True
     return connection
 
 
-@_with_server_globals
 def _recommendation_event_weight(event_type: Optional[str]) -> float:
     normalized = (event_type or "").strip().lower()
     if normalized == "complete":
@@ -60,10 +57,10 @@ def _recommendation_event_weight(event_type: Optional[str]) -> float:
     return 1.0
 
 
-@_with_server_globals
 def _recommendation_sync_state_get(name: str, default: str = "0") -> str:
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     try:
         row = connection.execute(
             "SELECT value FROM recommendation_sync_state WHERE name = ?",
@@ -77,10 +74,10 @@ def _recommendation_sync_state_get(name: str, default: str = "0") -> str:
         connection.close()
 
 
-@_with_server_globals
 def _recommendation_sync_state_set(name: str, value: str, *, busy_timeout_ms: int | None = None):
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     try:
         if busy_timeout_ms is not None:
             set_sqlite_busy_timeout(connection, busy_timeout_ms)
@@ -106,7 +103,6 @@ def _record_worker_state(name: str, value: str):
         print(f"[recommendation_worker] state_write_busy field={name}", flush=True)
 
 
-@_with_server_globals
 def _recommendation_sync_state_float(name: str, default: float = 0.0) -> float:
     try:
         return float(_recommendation_sync_state_get(name, str(default)) or default)
@@ -114,7 +110,6 @@ def _recommendation_sync_state_float(name: str, default: float = 0.0) -> float:
         return default
 
 
-@_with_server_globals
 def _recommendation_mark_external_sync_failure(message: str):
     status, reachable = _recommendation_classify_external_sync_error(message)
     _recommendation_sync_state_set("external_sync_status", status)
@@ -133,7 +128,6 @@ def _recommendation_mark_external_sync_failure(message: str):
     )
 
 
-@_with_server_globals
 def _recommendation_clear_external_sync_failure():
     _recommendation_sync_state_set("external_sync_status", "reachable")
     _recommendation_sync_state_set("external_sync_reachable", "1")
@@ -141,9 +135,9 @@ def _recommendation_clear_external_sync_failure():
     _recommendation_sync_state_set("external_last_sync_failure_at", "0")
 
 
-@_with_server_globals
 def _recommendation_classify_external_sync_error(message: str) -> tuple[str, bool]:
-    normalized = _recommendation_trim_text(message).lower()
+    server = resolve_server()
+    normalized = server._recommendation_trim_text(message).lower()
     if not normalized:
         return "connection_error", False
     if any(
@@ -172,7 +166,6 @@ def _recommendation_classify_external_sync_error(message: str) -> tuple[str, boo
     return "connection_error", False
 
 
-@_with_server_globals
 def _recommendation_mark_external_sync_success():
     now = str(time.time())
     _recommendation_sync_state_set("external_sync_status", "reachable")
@@ -182,15 +175,15 @@ def _recommendation_mark_external_sync_success():
     _recommendation_clear_external_sync_failure()
 
 
-@_with_server_globals
 def _recommendation_external_sync_health_snapshot():
-    status = _recommendation_trim_text(
+    server = resolve_server()
+    status = server._recommendation_trim_text(
         _recommendation_sync_state_get(
             "external_sync_status",
-            "disabled" if not RECOMMENDATION_SYNC_DATABASE_DSN else "unknown",
+            "disabled" if not server.RECOMMENDATION_SYNC_DATABASE_DSN else "unknown",
         )
-    ) or ("disabled" if not RECOMMENDATION_SYNC_DATABASE_DSN else "unknown")
-    last_error = _recommendation_trim_text(
+    ) or ("disabled" if not server.RECOMMENDATION_SYNC_DATABASE_DSN else "unknown")
+    last_error = server._recommendation_trim_text(
         _recommendation_sync_state_get("external_last_sync_error", "")
     )
     last_error_at = _recommendation_sync_state_float("external_last_sync_failure_at", 0.0)
@@ -202,7 +195,7 @@ def _recommendation_external_sync_health_snapshot():
         "reachable": reachable,
         "auth_failed": status == "auth_failed",
         "connect_timeout": status == "connect_timeout",
-        "dsn_configured": bool(RECOMMENDATION_SYNC_DATABASE_DSN),
+        "dsn_configured": bool(server.RECOMMENDATION_SYNC_DATABASE_DSN),
         "last_success_at": last_success_at,
         "last_error_at": last_error_at,
         "last_attempt_at": last_attempt_at,
@@ -210,11 +203,11 @@ def _recommendation_external_sync_health_snapshot():
     }
 
 
-@_with_server_globals
 def _recommendation_should_retry_external_sync(force: bool = False) -> bool:
-    if force or RECOMMENDATION_SYNC_FAILURE_RETRY_SECONDS <= 0:
+    server = resolve_server()
+    if force or server.RECOMMENDATION_SYNC_FAILURE_RETRY_SECONDS <= 0:
         return True
-    last_error = _recommendation_trim_text(
+    last_error = server._recommendation_trim_text(
         _recommendation_sync_state_get("external_last_sync_error", "")
     )
     if not last_error:
@@ -225,13 +218,13 @@ def _recommendation_should_retry_external_sync(force: bool = False) -> bool:
     )
     if last_failure_at <= 0:
         return True
-    return (time.time() - last_failure_at) >= RECOMMENDATION_SYNC_FAILURE_RETRY_SECONDS
+    return (time.time() - last_failure_at) >= server.RECOMMENDATION_SYNC_FAILURE_RETRY_SECONDS
 
 
-@_with_server_globals
 def _recommendation_active_promotion():
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     try:
         row = connection.execute(
             """
@@ -242,12 +235,12 @@ def _recommendation_active_promotion():
             ORDER BY created_at DESC
             LIMIT 1
             """,
-            [RECOMMENDATION_EXPERIMENT_KEY],
+            [server.RECOMMENDATION_EXPERIMENT_KEY],
         ).fetchone()
     finally:
         connection.close()
     if row is None:
-        promoted_variant = _recommendation_trim_text(
+        promoted_variant = server._recommendation_trim_text(
             _recommendation_sync_state_get("experiment_promoted_variant", "")
         )
         if not promoted_variant:
@@ -273,7 +266,7 @@ def _recommendation_active_promotion():
             "evaluation_window_hours": int(
                 _recommendation_sync_state_float(
                     "experiment_promotion_window_hours",
-                    float(RECOMMENDATION_EXPERIMENT_EVAL_WINDOW_HOURS),
+                    float(server.RECOMMENDATION_EXPERIMENT_EVAL_WINDOW_HOURS),
                 )
             ),
             "payload": {},
@@ -299,14 +292,14 @@ def _recommendation_active_promotion():
     }
 
 
-@_with_server_globals
 def _recommendation_find_recent_impression(
     user_scope_id: str,
     track_id: str,
     occurred_at: float,
 ):
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     try:
         return connection.execute(
             """
@@ -322,14 +315,13 @@ def _recommendation_find_recent_impression(
                 user_scope_id,
                 track_id,
                 occurred_at,
-                occurred_at - RECOMMENDATION_ATTRIBUTION_WINDOW_SECONDS,
+                occurred_at - server.RECOMMENDATION_ATTRIBUTION_WINDOW_SECONDS,
             ],
         ).fetchone()
     finally:
         connection.close()
 
 
-@_with_server_globals
 def _recommendation_attribute_interaction_event(
     interaction_id: str,
     *,
@@ -340,6 +332,7 @@ def _recommendation_attribute_interaction_event(
     occurred_at: float,
     payload: Optional[Dict[str, Any]] = None,
 ):
+    server = resolve_server()
     impression = _recommendation_find_recent_impression(
         user_scope_id,
         track_id,
@@ -358,7 +351,7 @@ def _recommendation_attribute_interaction_event(
         },
         ensure_ascii=False,
     )
-    connection = _recommendation_store_connection()
+    connection = server._recommendation_store_connection()
     try:
         connection.execute(
             """
@@ -392,15 +385,15 @@ def _recommendation_attribute_interaction_event(
     return True
 
 
-@_with_server_globals
 def _recommendation_experiment_dashboard(window_hours: int = None):
+    server = resolve_server()
     evaluation_window_hours = max(
         1,
-        int(window_hours or RECOMMENDATION_EXPERIMENT_EVAL_WINDOW_HOURS),
+        int(window_hours or server.RECOMMENDATION_EXPERIMENT_EVAL_WINDOW_HOURS),
     )
     cutoff = time.time() - (evaluation_window_hours * 3600)
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     variants = {}
     model_breakdown = []
     try:
@@ -414,10 +407,10 @@ def _recommendation_experiment_dashboard(window_hours: int = None):
             GROUP BY experiment_variant
             ORDER BY impression_count DESC
             """,
-            [RECOMMENDATION_EXPERIMENT_KEY, cutoff],
+            [server.RECOMMENDATION_EXPERIMENT_KEY, cutoff],
         ).fetchall()
         for row in impression_rows:
-            variant = _recommendation_trim_text(row["experiment_variant"] or "unknown")
+            variant = server._recommendation_trim_text(row["experiment_variant"] or "unknown")
             variants[variant] = {
                 "variant": variant,
                 "impression_count": int(row["impression_count"] or 0),
@@ -439,10 +432,10 @@ def _recommendation_experiment_dashboard(window_hours: int = None):
             GROUP BY experiment_variant, event_type
             ORDER BY experiment_variant ASC, event_type ASC
             """,
-            [RECOMMENDATION_EXPERIMENT_KEY, cutoff],
+            [server.RECOMMENDATION_EXPERIMENT_KEY, cutoff],
         ).fetchall()
         for row in interaction_rows:
-            variant = _recommendation_trim_text(row["experiment_variant"] or "unknown")
+            variant = server._recommendation_trim_text(row["experiment_variant"] or "unknown")
             variant_entry = variants.setdefault(
                 variant,
                 {
@@ -455,7 +448,7 @@ def _recommendation_experiment_dashboard(window_hours: int = None):
                     "weighted_outcome": 0.0,
                 },
             )
-            event_type = _recommendation_trim_text(row["event_type"] or "unknown")
+            event_type = server._recommendation_trim_text(row["event_type"] or "unknown")
             variant_entry["interaction_counts"][event_type] = int(row["event_count"] or 0)
             if event_type in {"play", "complete", "library", "download"}:
                 variant_entry["engaged_impression_count"] += int(
@@ -473,15 +466,15 @@ def _recommendation_experiment_dashboard(window_hours: int = None):
             ORDER BY impression_count DESC
             LIMIT 16
             """,
-            [RECOMMENDATION_EXPERIMENT_KEY, cutoff],
+            [server.RECOMMENDATION_EXPERIMENT_KEY, cutoff],
         ).fetchall()
         for row in model_rows:
             model_breakdown.append(
                 {
-                    "variant": _recommendation_trim_text(
+                    "variant": server._recommendation_trim_text(
                         row["experiment_variant"] or "unknown"
                     ),
-                    "model_id": _recommendation_trim_text(row["model_id"]),
+                    "model_id": server._recommendation_trim_text(row["model_id"]),
                     "impression_count": int(row["impression_count"] or 0),
                 }
             )
@@ -539,25 +532,25 @@ def _recommendation_experiment_dashboard(window_hours: int = None):
     )
     active_promotion = _recommendation_active_promotion()
     return {
-        "experiment_key": RECOMMENDATION_EXPERIMENT_KEY,
+        "experiment_key": server.RECOMMENDATION_EXPERIMENT_KEY,
         "evaluation_window_hours": evaluation_window_hours,
-        "promotion_enabled": RECOMMENDATION_PROMOTE_WINNER,
-        "minimum_impressions": RECOMMENDATION_EXPERIMENT_MIN_IMPRESSIONS,
-        "minimum_margin": RECOMMENDATION_EXPERIMENT_MIN_SCORE_MARGIN,
+        "promotion_enabled": server.RECOMMENDATION_PROMOTE_WINNER,
+        "minimum_impressions": server.RECOMMENDATION_EXPERIMENT_MIN_IMPRESSIONS,
+        "minimum_margin": server.RECOMMENDATION_EXPERIMENT_MIN_SCORE_MARGIN,
         "active_promotion": active_promotion,
         "variants": ranked_variants,
         "model_breakdown": model_breakdown,
     }
 
 
-@_with_server_globals
 def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_hours: int = None):
+    server = resolve_server()
     dashboard = _recommendation_experiment_dashboard(window_hours=window_hours)
     variants = list(dashboard.get("variants") or [])
     eligible_variants = [
         variant
         for variant in variants
-        if int(variant.get("impression_count") or 0) >= RECOMMENDATION_EXPERIMENT_MIN_IMPRESSIONS
+        if int(variant.get("impression_count") or 0) >= server.RECOMMENDATION_EXPERIMENT_MIN_IMPRESSIONS
     ]
     if len(eligible_variants) < 2:
         return {
@@ -574,7 +567,7 @@ def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_h
         - float(runner_up.get("score_per_impression") or 0.0),
         4,
     )
-    if not force_promote and score_margin < RECOMMENDATION_EXPERIMENT_MIN_SCORE_MARGIN:
+    if not force_promote and score_margin < server.RECOMMENDATION_EXPERIMENT_MIN_SCORE_MARGIN:
         return {
             "evaluated": True,
             "promoted": False,
@@ -586,10 +579,10 @@ def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_h
         }
 
     active_promotion = dashboard.get("active_promotion") or {}
-    promoted_variant = _recommendation_trim_text(winner.get("variant"))
+    promoted_variant = server._recommendation_trim_text(winner.get("variant"))
     if (
         promoted_variant
-        and promoted_variant == _recommendation_trim_text(active_promotion.get("promoted_variant"))
+        and promoted_variant == server._recommendation_trim_text(active_promotion.get("promoted_variant"))
     ):
         return {
             "evaluated": True,
@@ -608,8 +601,8 @@ def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_h
         "runner_up": runner_up,
         "dashboard": dashboard,
     }
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     try:
         connection.execute(
             """
@@ -617,7 +610,7 @@ def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_h
             SET is_active = 0
             WHERE experiment_key = ?
             """,
-            [RECOMMENDATION_EXPERIMENT_KEY],
+            [server.RECOMMENDATION_EXPERIMENT_KEY],
         )
         connection.execute(
             """
@@ -630,13 +623,13 @@ def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_h
             """,
             [
                 promotion_id,
-                RECOMMENDATION_EXPERIMENT_KEY,
+                server.RECOMMENDATION_EXPERIMENT_KEY,
                 promoted_variant,
-                _recommendation_trim_text(runner_up.get("variant")) or None,
+                server._recommendation_trim_text(runner_up.get("variant")) or None,
                 float(winner.get("score_per_impression") or 0.0),
                 score_margin,
                 int(winner.get("impression_count") or 0),
-                int(dashboard.get("evaluation_window_hours") or RECOMMENDATION_EXPERIMENT_EVAL_WINDOW_HOURS),
+                int(dashboard.get("evaluation_window_hours") or server.RECOMMENDATION_EXPERIMENT_EVAL_WINDOW_HOURS),
                 json.dumps(payload, ensure_ascii=False),
                 created_at,
             ],
@@ -648,7 +641,7 @@ def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_h
     _recommendation_sync_state_set("experiment_promoted_variant", promoted_variant)
     _recommendation_sync_state_set(
         "experiment_promotion_baseline",
-        _recommendation_trim_text(runner_up.get("variant")),
+        server._recommendation_trim_text(runner_up.get("variant")),
     )
     _recommendation_sync_state_set(
         "experiment_promotion_score",
@@ -664,7 +657,7 @@ def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_h
     )
     _recommendation_sync_state_set(
         "experiment_promotion_window_hours",
-        str(int(dashboard.get("evaluation_window_hours") or RECOMMENDATION_EXPERIMENT_EVAL_WINDOW_HOURS)),
+        str(int(dashboard.get("evaluation_window_hours") or server.RECOMMENDATION_EXPERIMENT_EVAL_WINDOW_HOURS)),
     )
     _recommendation_sync_state_set("experiment_promoted_at", str(created_at))
     return {
@@ -678,10 +671,10 @@ def _recommendation_evaluate_experiment(*, force_promote: bool = False, window_h
     }
 
 
-@_with_server_globals
 def _recommendation_runtime_snapshot(version_limit: int = 5):
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     feature_store_counts = {}
     recent_versions = []
     impressions_by_variant = {}
@@ -697,7 +690,7 @@ def _recommendation_runtime_snapshot(version_limit: int = 5):
             """
         ).fetchall()
         for row in feature_rows:
-            namespace = _recommendation_trim_text(row["namespace"])
+            namespace = server._recommendation_trim_text(row["namespace"])
             if not namespace:
                 continue
             feature_store_counts[namespace] = int(row["row_count"] or 0)
@@ -739,7 +732,7 @@ def _recommendation_runtime_snapshot(version_limit: int = 5):
             """
         ).fetchall()
         for row in variant_rows:
-            variant = _recommendation_trim_text(row["experiment_variant"] or "unknown")
+            variant = server._recommendation_trim_text(row["experiment_variant"] or "unknown")
             impressions_by_variant[variant or "unknown"] = int(
                 row["impression_count"] or 0
             )
@@ -753,7 +746,7 @@ def _recommendation_runtime_snapshot(version_limit: int = 5):
             """
         ).fetchall()
         for row in attributed_rows:
-            variant = _recommendation_trim_text(row["experiment_variant"] or "unknown")
+            variant = server._recommendation_trim_text(row["experiment_variant"] or "unknown")
             attributed_interactions_by_variant[variant or "unknown"] = int(
                 row["interaction_count"] or 0
             )
@@ -768,7 +761,7 @@ def _recommendation_runtime_snapshot(version_limit: int = 5):
         "recent_versions": recent_versions,
         "impressions_by_variant": impressions_by_variant,
         "attributed_interactions_by_variant": attributed_interactions_by_variant,
-        "external_worker_expected": RECOMMENDATION_EXTERNAL_WORKER,
+        "external_worker_expected": server.RECOMMENDATION_EXTERNAL_WORKER,
         "last_external_sync_at": _recommendation_sync_state_float("external_last_sync_at", 0.0),
         "last_external_synced_count": int(
             _recommendation_sync_state_float("external_last_synced_count", 0.0)
@@ -781,7 +774,7 @@ def _recommendation_runtime_snapshot(version_limit: int = 5):
             "external_last_sync_failure_at",
             0.0,
         ),
-        "external_sync_failure_retry_seconds": RECOMMENDATION_SYNC_FAILURE_RETRY_SECONDS,
+        "external_sync_failure_retry_seconds": server.RECOMMENDATION_SYNC_FAILURE_RETRY_SECONDS,
         "last_scheduler_sync_at": _recommendation_sync_state_float(
             "scheduler_last_sync_at",
             0.0,
@@ -807,22 +800,22 @@ def _recommendation_runtime_snapshot(version_limit: int = 5):
             "",
         ),
         "active_promotion": active_promotion,
-        "export_dir": RECOMMENDATION_MODEL_EXPORT_DIR,
+        "export_dir": server.RECOMMENDATION_MODEL_EXPORT_DIR,
     }
 
 
-@_with_server_globals
 def _recommendation_store_search_event(req: RecommendationSearchEventRequest):
-    _recommendation_init_store_db()
-    query = _recommendation_trim_text(req.query)
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    query = server._recommendation_trim_text(req.query)
     if not query:
         return False
-    user_scope_id = _assistant_safe_scope_id(req.user_scope_id or "guest")
+    user_scope_id = server._assistant_safe_scope_id(req.user_scope_id or "guest")
     occurred_at = float(req.occurred_at or time.time())
     payload = dict(req.metadata or {})
-    if _recommendation_trim_text(req.source) == "web_search_selection":
+    if server._recommendation_trim_text(req.source) == "web_search_selection":
         selected_item = payload.get("selected_item")
-        selected_type = _recommendation_trim_text(
+        selected_type = server._recommendation_trim_text(
             payload.get("selected_entity_type") or payload.get("entity_type") or "track"
         ).lower()
         if isinstance(selected_item, dict) and selected_type in {"", "track", "tracks"}:
@@ -830,7 +823,7 @@ def _recommendation_store_search_event(req: RecommendationSearchEventRequest):
                 from ..search.preferences import remember_selected_query
 
                 remember_selected_query(
-                    resolve_server(), user_scope_id=user_scope_id,
+                    server, user_scope_id=user_scope_id,
                     query=query, item=selected_item,
                 )
             except Exception:
@@ -850,7 +843,7 @@ def _recommendation_store_search_event(req: RecommendationSearchEventRequest):
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
-    connection = _recommendation_store_connection()
+    connection = server._recommendation_store_connection()
     try:
         connection.execute(
             """
@@ -864,7 +857,7 @@ def _recommendation_store_search_event(req: RecommendationSearchEventRequest):
                 user_scope_id,
                 query,
                 max(int(req.result_count or 0), 0),
-                _recommendation_trim_text(req.source or "app") or "app",
+                server._recommendation_trim_text(req.source or "app") or "app",
                 json.dumps(payload, ensure_ascii=False),
                 occurred_at,
             ],
@@ -885,7 +878,7 @@ def _recommendation_store_search_event(req: RecommendationSearchEventRequest):
         if isinstance(value, dict):
             selected_item = dict(value)
             break
-    selected_type = _recommendation_trim_text(
+    selected_type = server._recommendation_trim_text(
         payload.get("selected_entity_type")
         or payload.get("clicked_entity_type")
         or payload.get("entity_type")
@@ -896,14 +889,14 @@ def _recommendation_store_search_event(req: RecommendationSearchEventRequest):
             from ..search.intelligence import remember_search_resolution
 
             remember_search_resolution(
-                resolve_server(),
+                server,
                 user_scope_id=user_scope_id,
                 query=query,
                 entity_type=selected_type or "track",
                 item=selected_item,
                 confidence=float(payload.get("confidence") or 0.8),
                 event_weight=max(_recommendation_event_weight(payload.get("event_type") or req.source), 1.0),
-                event_type=_recommendation_trim_text(payload.get("event_type") or req.source),
+                event_type=server._recommendation_trim_text(payload.get("event_type") or req.source),
                 source="search_interaction",
             )
         except Exception:
@@ -912,7 +905,7 @@ def _recommendation_store_search_event(req: RecommendationSearchEventRequest):
     try:
         from ..home_feed.scheduler import HomeJobScheduler
 
-        HomeJobScheduler(resolve_server()).candidates(
+        HomeJobScheduler(server).candidates(
             req,
             reason="signal_reconcile",
             generation_hint=f"search:{event_id}",
@@ -922,12 +915,12 @@ def _recommendation_store_search_event(req: RecommendationSearchEventRequest):
     return True
 
 
-@_with_server_globals
 def _recommendation_feature_store_upsert_many(rows):
+    server = resolve_server()
     if not rows:
         return
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     try:
         connection.executemany(
             """
@@ -945,13 +938,13 @@ def _recommendation_feature_store_upsert_many(rows):
         connection.close()
 
 
-@_with_server_globals
 def _recommendation_assignment_for_user(user_scope_id: str):
-    _recommendation_init_store_db()
-    normalized_user_scope_id = _assistant_safe_scope_id(user_scope_id or "guest")
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    normalized_user_scope_id = server._assistant_safe_scope_id(user_scope_id or "guest")
     active_promotion = _recommendation_active_promotion() or {}
-    promoted_variant = _recommendation_trim_text(active_promotion.get("promoted_variant"))
-    connection = _recommendation_store_connection()
+    promoted_variant = server._recommendation_trim_text(active_promotion.get("promoted_variant"))
+    connection = server._recommendation_store_connection()
     try:
         row = connection.execute(
             """
@@ -959,13 +952,13 @@ def _recommendation_assignment_for_user(user_scope_id: str):
             FROM recommendation_experiment_assignments
             WHERE user_scope_id = ? AND experiment_key = ?
             """,
-            [normalized_user_scope_id, RECOMMENDATION_EXPERIMENT_KEY],
+            [normalized_user_scope_id, server.RECOMMENDATION_EXPERIMENT_KEY],
         ).fetchone()
         if promoted_variant:
             if (
                 row is None
-                or _recommendation_trim_text(row["variant"]) != promoted_variant
-                or _recommendation_trim_text(row["assignment_source"]) != "promotion"
+                or server._recommendation_trim_text(row["variant"]) != promoted_variant
+                or server._recommendation_trim_text(row["assignment_source"]) != "promotion"
             ):
                 connection.execute(
                     """
@@ -980,7 +973,7 @@ def _recommendation_assignment_for_user(user_scope_id: str):
                     """,
                     [
                         normalized_user_scope_id,
-                        RECOMMENDATION_EXPERIMENT_KEY,
+                        server.RECOMMENDATION_EXPERIMENT_KEY,
                         promoted_variant,
                         time.time(),
                         "promotion",
@@ -991,12 +984,12 @@ def _recommendation_assignment_for_user(user_scope_id: str):
             return promoted_variant
 
         if row is not None:
-            existing_source = _recommendation_trim_text(row["assignment_source"])
+            existing_source = server._recommendation_trim_text(row["assignment_source"])
             if existing_source != "promotion":
                 return (row["variant"] or "control").strip() or "control"
 
         digest = hashlib.sha1(
-            f"{RECOMMENDATION_EXPERIMENT_KEY}:{normalized_user_scope_id}".encode("utf-8")
+            f"{server.RECOMMENDATION_EXPERIMENT_KEY}:{normalized_user_scope_id}".encode("utf-8")
         ).hexdigest()
         bucket = int(digest[:8], 16) % 100
         variant = "collab_heavy" if bucket >= 50 else "control"
@@ -1013,7 +1006,7 @@ def _recommendation_assignment_for_user(user_scope_id: str):
             """,
             [
                 normalized_user_scope_id,
-                RECOMMENDATION_EXPERIMENT_KEY,
+                server.RECOMMENDATION_EXPERIMENT_KEY,
                 variant,
                 time.time(),
                 "hash_bucket",
@@ -1026,24 +1019,24 @@ def _recommendation_assignment_for_user(user_scope_id: str):
         connection.close()
 
 
-@_with_server_globals
 def _recommendation_record_impressions(session, rows):
+    server = resolve_server()
     if not isinstance(session, dict):
         return
     if not rows:
         return
-    _recommendation_init_store_db()
-    session_id = _recommendation_trim_text(session.get("session_id"))
-    user_scope_id = _assistant_safe_scope_id(session.get("user_scope_id") or "guest")
+    server._recommendation_init_store_db()
+    session_id = server._recommendation_trim_text(session.get("session_id"))
+    user_scope_id = server._assistant_safe_scope_id(session.get("user_scope_id") or "guest")
     diagnostics = session.get("diagnostics") or {}
-    model_id = _recommendation_trim_text(diagnostics.get("collaborative_model_id"))
-    variant = _recommendation_trim_text(diagnostics.get("experiment_variant") or "control")
+    model_id = server._recommendation_trim_text(diagnostics.get("collaborative_model_id"))
+    variant = server._recommendation_trim_text(diagnostics.get("experiment_variant") or "control")
     created_at = time.time()
     payload_rows = []
     for row in rows:
-        row_id = _recommendation_trim_text(row.get("id"))
+        row_id = server._recommendation_trim_text(row.get("id"))
         for index, item in enumerate(row.get("items") or []):
-            track_id = _recommendation_trim_text(item.get("id"))
+            track_id = server._recommendation_trim_text(item.get("id"))
             if not track_id:
                 continue
             impression_id = hashlib.sha1(
@@ -1055,7 +1048,7 @@ def _recommendation_record_impressions(session, rows):
                     user_scope_id,
                     session_id,
                     model_id or None,
-                    RECOMMENDATION_EXPERIMENT_KEY,
+                    server.RECOMMENDATION_EXPERIMENT_KEY,
                     variant,
                     row_id or None,
                     track_id,
@@ -1072,7 +1065,7 @@ def _recommendation_record_impressions(session, rows):
             )
     if not payload_rows:
         return
-    connection = _recommendation_store_connection()
+    connection = server._recommendation_store_connection()
     try:
         connection.executemany(
             """
@@ -1089,30 +1082,31 @@ def _recommendation_record_impressions(session, rows):
         connection.close()
 
 
-@_with_server_globals
 def _recommendation_invalidate_collaborative_cache():
+    server = resolve_server()
     from auralis_backend.recommend.model_runtime import invalidate_model_cache
     from auralis_backend.recommend.profile_runtime import invalidate_profile_cache
     from auralis_backend.recommend.session_runtime import clear_feed_sessions
 
     invalidate_model_cache()
     invalidate_profile_cache()
-    clear_feed_sessions(sys.modules[__name__])
-    _cache_clear_namespace(
-        search_result_cache,
-        search_result_cache_lock,
+    clear_feed_sessions(server)
+    server._cache_clear_namespace(
+        server.search_result_cache,
+        server.search_result_cache_lock,
         "recommended_artists",
     )
 
 
 def _insert_interaction(connection, repositories, user_scope_id, req):
+    server = resolve_server()
     from ..home_feed.contracts import HomeJobType
 
-    track_id = _recommendation_trim_text(req.track_id)
+    track_id = server._recommendation_trim_text(req.track_id)
     if not track_id:
         raise ValueError("Interaction requires a track")
     event_type = (req.event_type or "play").strip().lower() or "play"
-    artist_name = _recommendation_trim_text(
+    artist_name = server._recommendation_trim_text(
         req.artist_name
         or (req.metadata or {}).get("channel")
         or (req.metadata or {}).get("artist")
@@ -1151,7 +1145,7 @@ def _insert_interaction(connection, repositories, user_scope_id, req):
             track_id,
             artist_name or None,
             event_type,
-            _recommendation_trim_text(req.source or "app") or "app",
+            server._recommendation_trim_text(req.source or "app") or "app",
             _recommendation_event_weight(event_type),
             json.dumps(payload, ensure_ascii=False),
             occurred_at,
@@ -1176,22 +1170,22 @@ def _recommendation_store_interaction_event(req: RecommendationInteractionEventR
     return _recommendation_store_interaction_batch([req])
 
 
-@_with_server_globals
 def _recommendation_store_interaction_batch(events):
     """Commit one account's events and durable feedback jobs together."""
+    server = resolve_server()
     from ..home_feed.repositories import HomeRepositorySet
 
     if not events:
         return False
-    user_scope_id = _assistant_safe_scope_id(events[0].user_scope_id or "guest")
-    if any(_assistant_safe_scope_id(req.user_scope_id or "guest") != user_scope_id
+    user_scope_id = server._assistant_safe_scope_id(events[0].user_scope_id or "guest")
+    if any(server._assistant_safe_scope_id(req.user_scope_id or "guest") != user_scope_id
            for req in events):
         raise ValueError("Mixed account history")
-    _recommendation_init_store_db()
-    repositories = HomeRepositorySet.from_server(resolve_server())
+    server._recommendation_init_store_db()
+    repositories = HomeRepositorySet.from_server(server)
     followups = []
     changed = False
-    connection = _recommendation_store_connection()
+    connection = server._recommendation_store_connection()
     try:
         connection.execute("BEGIN IMMEDIATE")
         for req in events:
@@ -1210,7 +1204,7 @@ def _recommendation_store_interaction_batch(events):
     try:
         from ..domain.user_state import schedule_history_seed_snapshot_refresh
 
-        schedule_history_seed_snapshot_refresh(resolve_server(), user_scope_id)
+        schedule_history_seed_snapshot_refresh(server, user_scope_id)
     except Exception:
         pass
     if not followups:
@@ -1222,10 +1216,10 @@ def _recommendation_store_interaction_batch(events):
     return True
 
 
-@_with_server_globals
 def _apply_interaction_followup(req, event_id, *, retry_errors=False):
-    user_scope_id = _assistant_safe_scope_id(req.user_scope_id or "guest")
-    track_id = _recommendation_trim_text(req.track_id)
+    server = resolve_server()
+    user_scope_id = server._assistant_safe_scope_id(req.user_scope_id or "guest")
+    track_id = server._recommendation_trim_text(req.track_id)
     event_type = (req.event_type or "play").strip().lower()
     occurred_at = float(req.occurred_at or time.time())
     payload = dict(req.metadata or {})
@@ -1246,7 +1240,7 @@ def _apply_interaction_followup(req, event_id, *, retry_errors=False):
         # accepted from a caller's metadata.
         feedback_req = req.model_copy(update={"metadata": {
             **payload, "_feedback_event_id": event_id}})
-        apply_interaction_feedback(resolve_server(), feedback_req)
+        apply_interaction_feedback(server, feedback_req)
         invalidate_profile_cache()
     except Exception:
         if retry_errors:
@@ -1256,7 +1250,7 @@ def _apply_interaction_followup(req, event_id, *, retry_errors=False):
     try:
         from ..home_feed.scheduler import HomeJobScheduler
 
-        HomeJobScheduler(resolve_server()).candidates(
+        HomeJobScheduler(server).candidates(
             req,
             reason="signal_reconcile",
             generation_hint=f"interaction:{event_id}",
@@ -1268,10 +1262,10 @@ def _apply_interaction_followup(req, event_id, *, retry_errors=False):
     return True
 
 
-@_with_server_globals
 def _recommendation_sync_external_events(force: bool = False):
-    _recommendation_init_store_db()
-    if psycopg is None or not RECOMMENDATION_SYNC_DATABASE_DSN:
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    if server.psycopg is None or not server.RECOMMENDATION_SYNC_DATABASE_DSN:
         _recommendation_sync_state_set("external_sync_status", "disabled")
         _recommendation_sync_state_set("external_sync_reachable", "0")
         return {"synced": 0, "enabled": False}
@@ -1305,7 +1299,7 @@ def _recommendation_sync_external_events(force: bool = False):
             "sync_health": _recommendation_external_sync_health_snapshot(),
         }
 
-    local_connection = _recommendation_store_connection()
+    local_connection = server._recommendation_store_connection()
     total_synced = 0
     last_play_ts = float(_recommendation_sync_state_get("external_play_ts", "0") or 0)
     last_library_ts = float(_recommendation_sync_state_get("external_library_ts", "0") or 0)
@@ -1325,14 +1319,14 @@ def _recommendation_sync_external_events(force: bool = False):
                     ORDER BY created_at ASC
                     LIMIT %s
                     """,
-                    [last_play_ts, RECOMMENDATION_SYNC_BATCH_SIZE],
+                    [last_play_ts, server.RECOMMENDATION_SYNC_BATCH_SIZE],
                 )
                 rows = cursor.fetchall()
                 if not rows:
                     break
                 for row in rows:
                     event_id, user_id, track_id, event_type, metadata_json, created_at = row
-                    normalized_track_id = _recommendation_trim_text(track_id)
+                    normalized_track_id = server._recommendation_trim_text(track_id)
                     if not normalized_track_id:
                         continue
                     local_connection.execute(
@@ -1344,7 +1338,7 @@ def _recommendation_sync_external_events(force: bool = False):
                         """,
                         [
                             f"pg_play:{event_id}",
-                            _assistant_safe_scope_id(user_id or "guest"),
+                            server._assistant_safe_scope_id(user_id or "guest"),
                             normalized_track_id,
                             None,
                             (event_type or "play").strip().lower() or "play",
@@ -1357,7 +1351,7 @@ def _recommendation_sync_external_events(force: bool = False):
                     last_play_ts = max(last_play_ts, float(created_at or last_play_ts))
                     total_synced += 1
                 local_connection.commit()
-                if len(rows) < RECOMMENDATION_SYNC_BATCH_SIZE:
+                if len(rows) < server.RECOMMENDATION_SYNC_BATCH_SIZE:
                     break
 
             while True:
@@ -1370,14 +1364,14 @@ def _recommendation_sync_external_events(force: bool = False):
                     ORDER BY created_at ASC
                     LIMIT %s
                     """,
-                    [last_search_ts, RECOMMENDATION_SYNC_BATCH_SIZE],
+                    [last_search_ts, server.RECOMMENDATION_SYNC_BATCH_SIZE],
                 )
                 rows = cursor.fetchall()
                 if not rows:
                     break
                 for row in rows:
                     search_id, user_id, query, result_count, created_at = row
-                    normalized_query = _recommendation_trim_text(query)
+                    normalized_query = server._recommendation_trim_text(query)
                     if not normalized_query:
                         continue
                     local_connection.execute(
@@ -1389,7 +1383,7 @@ def _recommendation_sync_external_events(force: bool = False):
                         """,
                         [
                             f"pg_search:{search_id}",
-                            _assistant_safe_scope_id(user_id or "guest"),
+                            server._assistant_safe_scope_id(user_id or "guest"),
                             normalized_query,
                             max(int(result_count or 0), 0),
                             "supabase_pg",
@@ -1400,7 +1394,7 @@ def _recommendation_sync_external_events(force: bool = False):
                     last_search_ts = max(last_search_ts, float(created_at or last_search_ts))
                     total_synced += 1
                 local_connection.commit()
-                if len(rows) < RECOMMENDATION_SYNC_BATCH_SIZE:
+                if len(rows) < server.RECOMMENDATION_SYNC_BATCH_SIZE:
                     break
 
             while True:
@@ -1414,21 +1408,21 @@ def _recommendation_sync_external_events(force: bool = False):
                     ORDER BY COALESCE(updated_at, added_at) ASC
                     LIMIT %s
                     """,
-                    [last_library_ts, RECOMMENDATION_SYNC_BATCH_SIZE],
+                    [last_library_ts, server.RECOMMENDATION_SYNC_BATCH_SIZE],
                 )
                 rows = cursor.fetchall()
                 if not rows:
                     break
                 for row in rows:
                     library_id, user_id, track_id, metadata_json, updated_at = row
-                    normalized_track_id = _recommendation_trim_text(track_id)
+                    normalized_track_id = server._recommendation_trim_text(track_id)
                     if not normalized_track_id:
                         continue
                     try:
                         payload = json.loads(metadata_json or "{}")
                     except Exception:
                         payload = {}
-                    artist_name = _recommendation_trim_text(
+                    artist_name = server._recommendation_trim_text(
                         payload.get("channel")
                         or payload.get("artist")
                         or payload.get("author")
@@ -1442,7 +1436,7 @@ def _recommendation_sync_external_events(force: bool = False):
                         """,
                         [
                             f"pg_library:{library_id}",
-                            _assistant_safe_scope_id(user_id or "guest"),
+                            server._assistant_safe_scope_id(user_id or "guest"),
                             normalized_track_id,
                             artist_name or None,
                             "library",
@@ -1455,7 +1449,7 @@ def _recommendation_sync_external_events(force: bool = False):
                     last_library_ts = max(last_library_ts, float(updated_at or last_library_ts))
                     total_synced += 1
                 local_connection.commit()
-                if len(rows) < RECOMMENDATION_SYNC_BATCH_SIZE:
+                if len(rows) < server.RECOMMENDATION_SYNC_BATCH_SIZE:
                     break
         sync_succeeded = True
     except Exception as exc:
@@ -1481,10 +1475,10 @@ def _recommendation_sync_external_events(force: bool = False):
     }
 
 
-@_with_server_globals
 def _recommendation_model_source_signature():
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     try:
         remote = isinstance(connection, TursoConnection)
         row = None
@@ -1517,10 +1511,10 @@ def _recommendation_model_source_signature():
                 _training_counts[connection.origin] = row
         payload = {
             "training_contract": "implicit-bpr-v2",
-            "recency_epoch": int(time.time() // max(60, RECOMMENDATION_MODEL_MAX_AGE_SECONDS)),
-            "training_config": [RECOMMENDATION_MODEL_MIN_EVENTS, RECOMMENDATION_MODEL_MAX_EVENTS,
-                                RECOMMENDATION_MODEL_FACTOR_DIM, RECOMMENDATION_MODEL_EPOCHS,
-                                RECOMMENDATION_MODEL_NEIGHBOR_LIMIT],
+            "recency_epoch": int(time.time() // max(60, server.RECOMMENDATION_MODEL_MAX_AGE_SECONDS)),
+            "training_config": [server.RECOMMENDATION_MODEL_MIN_EVENTS, server.RECOMMENDATION_MODEL_MAX_EVENTS,
+                                server.RECOMMENDATION_MODEL_FACTOR_DIM, server.RECOMMENDATION_MODEL_EPOCHS,
+                                server.RECOMMENDATION_MODEL_NEIGHBOR_LIMIT],
             "event_count": int(row["event_count"] or 0),
             "max_occurred_at": round(float(row["max_occurred_at"] or 0), 3),
             "user_count": int(row["user_count"] or 0),
@@ -1535,7 +1529,6 @@ def _recommendation_model_source_signature():
         connection.close()
 
 
-@_with_server_globals
 def _recommendation_seeded_vector(namespace: str, key: str, dimension: int):
     values = []
     for index in range(dimension):
@@ -1545,20 +1538,17 @@ def _recommendation_seeded_vector(namespace: str, key: str, dimension: int):
     return values
 
 
-@_with_server_globals
 def _recommendation_vector_dot(left: Optional[List[float]], right: Optional[List[float]]) -> float:
     if not left or not right or len(left) != len(right):
         return 0.0
     return sum(float(a) * float(b) for a, b in zip(left, right))
 
 
-@_with_server_globals
 def _recommendation_sigmoid(value: float) -> float:
     bounded = max(min(float(value), 18.0), -18.0)
     return 1.0 / (1.0 + math.exp(-bounded))
 
 
-@_with_server_globals
 def _recommendation_sample_negative_item(
     user_id: str,
     positive_item_id: str,
@@ -1580,25 +1570,24 @@ def _recommendation_sample_negative_item(
     return None
 
 
-@_with_server_globals
 def _recommendation_round_vector(values: Optional[List[float]], digits: int = 6):
     if not values:
         return []
     return [round(float(value), digits) for value in values]
 
 
-@_with_server_globals
 def _recommendation_train_collaborative_model(source_signature: str):
-    _recommendation_init_store_db()
-    connection = _recommendation_store_connection()
+    server = resolve_server()
+    server._recommendation_init_store_db()
+    connection = server._recommendation_store_connection()
     try:
         # Both inputs share one read snapshot. Release it before model fitting.
         connection.execute("BEGIN")
         event_count = connection.execute(
             "SELECT count(*) FROM (SELECT 1 FROM recommendation_events LIMIT ?)",
-            [RECOMMENDATION_MODEL_MAX_EVENTS],
+            [server.RECOMMENDATION_MODEL_MAX_EVENTS],
         ).fetchone()[0]
-        if event_count < RECOMMENDATION_MODEL_MIN_EVENTS:
+        if event_count < server.RECOMMENDATION_MODEL_MIN_EVENTS:
             return {
                 "ready": False,
                 "reason": "insufficient_events",
@@ -1625,10 +1614,10 @@ def _recommendation_train_collaborative_model(source_signature: str):
             ORDER BY occurred_at DESC
             LIMIT ?
             """,
-            [RECOMMENDATION_MODEL_MAX_EVENTS],
+            [server.RECOMMENDATION_MODEL_MAX_EVENTS],
         ):
-            user_scope_id = _assistant_safe_scope_id(row["user_scope_id"] or "guest")
-            track_id = _recommendation_trim_text(row["track_id"])
+            user_scope_id = server._assistant_safe_scope_id(row["user_scope_id"] or "guest")
+            track_id = server._recommendation_trim_text(row["track_id"])
             if not track_id:
                 continue
             event_type = (row["event_type"] or "play").strip().lower() or "play"
@@ -1645,7 +1634,7 @@ def _recommendation_train_collaborative_model(source_signature: str):
                 except Exception:
                     payload = {}
                 artist = payload.get("channel") or payload.get("artist") or payload.get("author")
-            artist_name = _recommendation_trim_text(artist)
+            artist_name = server._recommendation_trim_text(artist)
             if artist_name:
                 track_artists[track_id] = artist_name
 
@@ -1665,18 +1654,18 @@ def _recommendation_train_collaborative_model(source_signature: str):
             ORDER BY occurred_at DESC
             LIMIT ?
             """,
-            [RECOMMENDATION_MODEL_MAX_EVENTS],
+            [server.RECOMMENDATION_MODEL_MAX_EVENTS],
         ):
             search_event_count += 1
-            user_scope_id = _assistant_safe_scope_id(row["user_scope_id"] or "guest")
-            query = _recommendation_trim_text(row["query"])
+            user_scope_id = server._assistant_safe_scope_id(row["user_scope_id"] or "guest")
+            query = server._recommendation_trim_text(row["query"])
             if not query:
                 continue
             occurred_at = float(row["occurred_at"] or now)
             age_days = max(0.0, (now - occurred_at) / 86400.0)
             recency_weight = max(0.3, 1.0 / (1.0 + (age_days / 30.0)))
             base_weight = 1.0 + min(max(int(row["result_count"] or 0), 0), 12) * 0.04
-            normalized_query = _normalize_text(query)
+            normalized_query = server._normalize_text(query)
             user_search_weights[user_scope_id][normalized_query] = (
                 user_search_weights[user_scope_id].get(normalized_query, 0.0)
                 + (base_weight * recency_weight)
@@ -1725,7 +1714,7 @@ def _recommendation_train_collaborative_model(source_signature: str):
             "source_signature": source_signature,
         }
 
-    dimension = RECOMMENDATION_MODEL_FACTOR_DIM
+    dimension = server.RECOMMENDATION_MODEL_FACTOR_DIM
     item_factors = {
         track_id: _recommendation_seeded_vector("item", track_id, dimension)
         for track_id in all_items
@@ -1733,21 +1722,21 @@ def _recommendation_train_collaborative_model(source_signature: str):
     user_factors = {}
     for user_scope_id, positives in positive_user_items.items():
         seeded = _recommendation_seeded_vector("user", user_scope_id, dimension)
-        blended = _vector_weighted_average(
+        blended = server._vector_weighted_average(
             [
                 (item_factors[track_id], float(weight))
                 for track_id, weight in positives.items()
                 if track_id in item_factors
             ]
         )
-        user_factors[user_scope_id] = _vector_weighted_average(
+        user_factors[user_scope_id] = server._vector_weighted_average(
             [
                 (seeded, 0.35),
                 (blended, 1.65),
             ]
         ) or seeded
 
-    for epoch in range(RECOMMENDATION_MODEL_EPOCHS):
+    for epoch in range(server.RECOMMENDATION_MODEL_EPOCHS):
         for user_scope_id in sorted(positive_user_items.keys()):
             positives = list(positive_user_items[user_scope_id].items())[:32]
             positive_item_ids = {track_id for track_id, _weight in positives}
@@ -1795,10 +1784,10 @@ def _recommendation_train_collaborative_model(source_signature: str):
                         ((-user_value) * gradient)
                         - (regularization * negative_value)
                     )
-            user_factors[user_scope_id] = _vector_normalize(user_vector)
+            user_factors[user_scope_id] = server._vector_normalize(user_vector)
 
     for track_id in list(item_factors.keys()):
-        item_factors[track_id] = _vector_normalize(item_factors[track_id])
+        item_factors[track_id] = server._vector_normalize(item_factors[track_id])
 
     item_neighbors = {}
     co_occurrence = defaultdict(dict)
@@ -1822,7 +1811,7 @@ def _recommendation_train_collaborative_model(source_signature: str):
         for candidate_id, co_score in (co_occurrence.get(track_id) or {}).items():
             similarity = max(
                 0.0,
-                _assistant_cosine_similarity(
+                server._assistant_cosine_similarity(
                     item_factors.get(track_id) or [],
                     item_factors.get(candidate_id) or [],
                 ),
@@ -1839,7 +1828,7 @@ def _recommendation_train_collaborative_model(source_signature: str):
                 "track_id": candidate_id,
                 "score": round(score, 4),
             }
-            for score, candidate_id in raw_neighbors[:RECOMMENDATION_MODEL_NEIGHBOR_LIMIT]
+            for score, candidate_id in raw_neighbors[:server.RECOMMENDATION_MODEL_NEIGHBOR_LIMIT]
         ]
 
     user_query_profiles = {}
@@ -1865,7 +1854,7 @@ def _recommendation_train_collaborative_model(source_signature: str):
                 query_track_scores[query][track_id] = (
                     query_track_scores[query].get(track_id, 0.0) + boost
                 )
-                artist_key = _normalize_text(track_artists.get(track_id) or "")
+                artist_key = server._normalize_text(track_artists.get(track_id) or "")
                 if artist_key:
                     query_artist_scores[query][artist_key] = (
                         query_artist_scores[query].get(artist_key, 0.0) + boost
@@ -1902,7 +1891,7 @@ def _recommendation_train_collaborative_model(source_signature: str):
         for candidate_id, candidate_vector in item_factors.items():
             if candidate_id in trained_tracks:
                 continue
-            score = max(0.0, _assistant_cosine_similarity(user_vector, candidate_vector))
+            score = max(0.0, server._assistant_cosine_similarity(user_vector, candidate_vector))
             score += float(item_popularity.get(candidate_id) or 0.0) * 0.02
             ranked_candidates.append((score, candidate_id))
         ranked_candidates.sort(key=lambda item: item[0], reverse=True)
@@ -1965,11 +1954,11 @@ def _recommendation_train_collaborative_model(source_signature: str):
     }
 
 
-@_with_server_globals
 def _recommendation_materialize_feature_store(artifact):
+    server = resolve_server()
     if not isinstance(artifact, dict) or not artifact.get("ready"):
         return
-    model_id = _recommendation_trim_text(artifact.get("model_id"))
+    model_id = server._recommendation_trim_text(artifact.get("model_id"))
     if not model_id:
         return
     updated_at = time.time()
@@ -2041,8 +2030,8 @@ def _recommendation_materialize_feature_store(artifact):
     _recommendation_feature_store_upsert_many(rows)
 
 
-@_with_server_globals
 def _recommendation_export_model_artifact(artifact):
+    server = resolve_server()
     export_enabled = os.environ.get(
         "AURALIS_RECOMMEND_EXPORT_MODEL_JSON",
         "0",
@@ -2051,13 +2040,13 @@ def _recommendation_export_model_artifact(artifact):
         return
     if not isinstance(artifact, dict) or not artifact.get("ready"):
         return
-    model_id = _recommendation_trim_text(artifact.get("model_id"))
+    model_id = server._recommendation_trim_text(artifact.get("model_id"))
     if not model_id:
         return
     try:
-        os.makedirs(RECOMMENDATION_MODEL_EXPORT_DIR, exist_ok=True)
+        os.makedirs(server.RECOMMENDATION_MODEL_EXPORT_DIR, exist_ok=True)
         with open(
-            os.path.join(RECOMMENDATION_MODEL_EXPORT_DIR, f"{model_id}.json"),
+            os.path.join(server.RECOMMENDATION_MODEL_EXPORT_DIR, f"{model_id}.json"),
             "w",
             encoding="utf-8",
         ) as handle:
@@ -2067,10 +2056,10 @@ def _recommendation_export_model_artifact(artifact):
             int(os.environ.get("AURALIS_RECOMMEND_MODEL_JSON_RETENTION", "10") or "10"),
         )
         json_files = []
-        for filename in os.listdir(RECOMMENDATION_MODEL_EXPORT_DIR):
+        for filename in os.listdir(server.RECOMMENDATION_MODEL_EXPORT_DIR):
             if not filename.lower().endswith(".json"):
                 continue
-            path = os.path.join(RECOMMENDATION_MODEL_EXPORT_DIR, filename)
+            path = os.path.join(server.RECOMMENDATION_MODEL_EXPORT_DIR, filename)
             try:
                 json_files.append((os.path.getmtime(path), path))
             except Exception:
@@ -2085,17 +2074,17 @@ def _recommendation_export_model_artifact(artifact):
         pass
 
 
-@_with_server_globals
 def _recommendation_store_collaborative_model(artifact):
+    server = resolve_server()
     from .store_runtime import pack_feature_payload
 
-    _recommendation_init_store_db()
-    model_id = _recommendation_trim_text(artifact.get("model_id")) or str(uuid.uuid4())
+    server._recommendation_init_store_db()
+    model_id = server._recommendation_trim_text(artifact.get("model_id")) or str(uuid.uuid4())
     artifact["model_id"] = model_id
     metrics_json = json.dumps(artifact.get("evaluation_metrics") or {}, ensure_ascii=False)
     artifact_json = pack_feature_payload(json.dumps(artifact, ensure_ascii=False))
     created_at = float(artifact.get("trained_at") or time.time())
-    connection = _recommendation_store_connection()
+    connection = server._recommendation_store_connection()
     try:
         connection.execute(
             "UPDATE recommendation_model_versions SET is_active = 0 WHERE is_active <> 0"
@@ -2156,13 +2145,13 @@ def _recommendation_store_collaborative_model(artifact):
     _recommendation_export_model_artifact(artifact)
 
 
-@_with_server_globals
 def _recommendation_run_maintenance_cycle(
     *,
     force_sync: bool = False,
     force_train: bool = False,
     run_experiment_evaluation: bool = False,
 ):
+    server = resolve_server()
     cycle_started_at = time.time()
     result = {
         "synced": 0,
@@ -2173,8 +2162,8 @@ def _recommendation_run_maintenance_cycle(
         "experiment_evaluation": None,
     }
     try:
-        _recommendation_init_store_db()
-        if force_sync or bool(RECOMMENDATION_SYNC_DATABASE_DSN):
+        server._recommendation_init_store_db()
+        if force_sync or bool(server.RECOMMENDATION_SYNC_DATABASE_DSN):
             sync_result = _recommendation_sync_external_events(force=force_sync)
             result["synced"] = int((sync_result or {}).get("synced") or 0)
             _recommendation_sync_state_set("scheduler_last_sync_at", str(time.time()))
@@ -2190,15 +2179,15 @@ def _recommendation_run_maintenance_cycle(
         train_due = (
             force_train
             or signature_changed
-            or (cycle_started_at - last_train_at) >= RECOMMENDATION_MODEL_MAX_AGE_SECONDS
+            or (cycle_started_at - last_train_at) >= server.RECOMMENDATION_MODEL_MAX_AGE_SECONDS
         )
         if train_due:
             from .model_runtime import refresh_collaborative_model
             previous_id = _recommendation_sync_state_get("scheduler_last_model_id", "")
-            model = refresh_collaborative_model(resolve_server(), force=force_train)
+            model = refresh_collaborative_model(server, force=force_train)
             result["trained"] = (model or {}).get("model_id", "") != previous_id
             result["model_ready"] = bool((model or {}).get("ready"))
-            result["model_id"] = _recommendation_trim_text((model or {}).get("model_id"))
+            result["model_id"] = server._recommendation_trim_text((model or {}).get("model_id"))
             _recommendation_sync_state_set("scheduler_last_train_at", str(time.time()))
             _recommendation_sync_state_set(
                 "scheduler_last_trained_signature",
@@ -2208,7 +2197,7 @@ def _recommendation_run_maintenance_cycle(
                 "scheduler_last_model_id",
                 result["model_id"],
             )
-        if RECOMMENDATION_PROMOTE_WINNER and run_experiment_evaluation:
+        if server.RECOMMENDATION_PROMOTE_WINNER and run_experiment_evaluation:
             evaluation = _recommendation_evaluate_experiment()
             result["experiment_evaluation"] = evaluation
             if evaluation.get("evaluated"):
@@ -2218,7 +2207,7 @@ def _recommendation_run_maintenance_cycle(
                 )
                 _recommendation_sync_state_set(
                     "experiment_last_evaluation_reason",
-                    _recommendation_trim_text(evaluation.get("reason", "")),
+                    server._recommendation_trim_text(evaluation.get("reason", "")),
                 )
                 if evaluation.get("promoted"):
                     _recommendation_sync_state_set(
@@ -2240,22 +2229,22 @@ def _recommendation_run_maintenance_cycle(
     return result
 
 
-@_with_server_globals
 def _recommendation_bootstrap_once():
+    server = resolve_server()
     _recommendation_run_maintenance_cycle(
-        force_sync=bool(RECOMMENDATION_SYNC_DATABASE_DSN),
+        force_sync=bool(server.RECOMMENDATION_SYNC_DATABASE_DSN),
         force_train=False,
         run_experiment_evaluation=True,
     )
 
 
-@_with_server_globals
 def _recommendation_worker_heartbeat(worker_mode: str, status: str):
+    server = resolve_server()
     global _HEARTBEAT_BUSY_COUNT
     connection = None
     try:
-        _recommendation_init_store_db()
-        connection = _recommendation_store_connection()
+        server._recommendation_init_store_db()
+        connection = server._recommendation_store_connection()
         set_sqlite_busy_timeout(connection, 1000)
         now = time.time()
         connection.executemany(
@@ -2285,7 +2274,6 @@ def _recommendation_worker_heartbeat(worker_mode: str, status: str):
     return True
 
 
-@_with_server_globals
 def _run_home_feed_jobs(max_jobs: int = 8) -> int:
     """Drain a bounded batch through the four independently owned Home lanes."""
 
@@ -2333,9 +2321,8 @@ def _home_feed_lane_loop(server, stop_event, lane_name, job_types, worker_mode):
         stop_event.wait(0.25 if lane_name == "compose" else 1.0)
 
 
-@_with_server_globals
 def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
-    from threading import Thread
+    server = resolve_server()
     from auralis_backend.home_feed.repositories import HomeRepositorySet
     from auralis_backend.home_feed.repository_records import EXPOSURE_PRUNE_BATCH
     from auralis_backend.home_feed.worker import HOME_WORKER_LANES
@@ -2347,21 +2334,21 @@ def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
     next_train_at = 0.0
     next_eval_at = 0.0
     next_charts_at = 0.0
+    next_sounds_at = 0.0
     next_heartbeat_at = 0.0
     next_cache_prune_at = 0.0
     next_exposure_prune_at = time.time() + 60
-    minimum_sync_interval = max(30, RECOMMENDATION_SYNC_INTERVAL_SECONDS)
-    minimum_train_interval = max(60, RECOMMENDATION_TRAIN_INTERVAL_SECONDS)
-    minimum_eval_interval = max(60, RECOMMENDATION_EXPERIMENT_EVAL_INTERVAL_SECONDS)
+    minimum_sync_interval = max(30, server.RECOMMENDATION_SYNC_INTERVAL_SECONDS)
+    minimum_train_interval = max(60, server.RECOMMENDATION_TRAIN_INTERVAL_SECONDS)
+    minimum_eval_interval = max(60, server.RECOMMENDATION_EXPERIMENT_EVAL_INTERVAL_SECONDS)
     _record_worker_state("worker_started_at", str(time.time()))
     _recommendation_worker_heartbeat(worker_mode, "running")
-    server = resolve_server()
     lane_threads = [
         Thread(
             target=_home_feed_lane_loop,
             args=(
                 server,
-                recommendation_scheduler_stop,
+                server.recommendation_scheduler_stop,
                 lane_name,
                 job_types,
                 worker_mode,
@@ -2374,7 +2361,7 @@ def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
     for thread in lane_threads:
         thread.start()
     try:
-        while not recommendation_scheduler_stop.is_set():
+        while not server.recommendation_scheduler_stop.is_set():
             now = time.time()
             if now >= next_cache_prune_at:
                 prune_hot_runtime_caches()
@@ -2394,12 +2381,19 @@ def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
                     next_exposure_prune_at = now + 60
                     if not _sqlite_write_contended(exc):
                         traceback.print_exc()
+            if idle and now >= next_sounds_at and os.environ.get("NEATIE_TIKTOK_HISTORY"):
+                next_sounds_at = now + 1800
+                try:
+                    from ..charts import get_charts_service
+                    get_charts_service(server).tiktok.schedule("GLOBAL")
+                except Exception:
+                    traceback.print_exc()
             if idle:
-                recommendation_scheduler_stop.wait(5.0)
+                server.recommendation_scheduler_stop.wait(5.0)
                 continue
             should_sync = now >= next_sync_at
             should_train = now >= next_train_at
-            should_evaluate = RECOMMENDATION_PROMOTE_WINNER and now >= next_eval_at
+            should_evaluate = server.RECOMMENDATION_PROMOTE_WINNER and now >= next_eval_at
             if now >= next_charts_at:
                 try:
                     from ..charts import get_charts_service
@@ -2439,7 +2433,7 @@ def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
                 )
                 _record_worker_state(
                     "experiment_last_evaluation_reason",
-                    _recommendation_trim_text(evaluation.get("reason", "")),
+                    server._recommendation_trim_text(evaluation.get("reason", "")),
                 )
                 if evaluation.get("promoted"):
                     _recommendation_sync_state_set(
@@ -2451,54 +2445,48 @@ def _recommendation_scheduler_loop(worker_mode: str = "embedded"):
                 min(
                     next_sync_at - time.time(),
                     next_train_at - time.time(),
-                    next_eval_at - time.time() if RECOMMENDATION_PROMOTE_WINNER else 30.0,
+                    next_eval_at - time.time() if server.RECOMMENDATION_PROMOTE_WINNER else 30.0,
                     next_charts_at - time.time(),
                     5.0,
                 ),
             )
-            recommendation_scheduler_stop.wait(sleep_for)
+            server.recommendation_scheduler_stop.wait(sleep_for)
     finally:
         for thread in lane_threads:
             thread.join(timeout=2.0)
     _recommendation_worker_heartbeat(worker_mode, "stopped")
 
 
-@_with_server_globals
 def _recommendation_start_scheduler():
-    global recommendation_scheduler_thread
+    server = resolve_server()
     if (
-        recommendation_scheduler_thread is not None
-        and recommendation_scheduler_thread.is_alive()
+        server.recommendation_scheduler_thread is not None
+        and server.recommendation_scheduler_thread.is_alive()
     ):
         return
-    recommendation_scheduler_stop.clear()
-    recommendation_scheduler_thread = Thread(
+    server.recommendation_scheduler_stop.clear()
+    server.recommendation_scheduler_thread = Thread(
         target=_recommendation_scheduler_loop,
         kwargs={"worker_mode": "embedded"},
         name="recommendation-scheduler",
         daemon=True,
     )
-    recommendation_scheduler_thread.start()
+    server.recommendation_scheduler_thread.start()
 
 
-@_with_server_globals
 def _recommendation_stop_scheduler():
-    global recommendation_scheduler_thread
-    recommendation_scheduler_stop.set()
-    thread = recommendation_scheduler_thread
-    recommendation_scheduler_thread = None
+    server = resolve_server()
+    server.recommendation_scheduler_stop.set()
+    thread = server.recommendation_scheduler_thread
+    server.recommendation_scheduler_thread = None
     if thread is not None and thread.is_alive():
         thread.join(timeout=5)
 
 
-@_with_server_globals
 def run_recommendation_worker_forever():
-    recommendation_scheduler_stop.clear()
+    server = resolve_server()
+    server.recommendation_scheduler_stop.clear()
     try:
         _recommendation_scheduler_loop(worker_mode="external")
     finally:
         _recommendation_worker_heartbeat("external", "stopped")
-
-
-
-

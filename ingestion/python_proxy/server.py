@@ -1100,16 +1100,6 @@ def _normalize_song_result(entry):
 
     return normalize_song_result(sys.modules[__name__], entry)
 
-def _ytmusic_song_search(query: str, limit: int):
-    from auralis_backend.search.upstream_runtime import ytmusic_song_search
-
-    return ytmusic_song_search(sys.modules[__name__], query, limit)
-
-def _ytdlp_song_search(query: str, limit: int):
-    from auralis_backend.search.upstream_runtime import ytdlp_song_search
-
-    return ytdlp_song_search(sys.modules[__name__], query, limit)
-
 def lookup_album_for_song(video_id: str, title: str, artist: str):
     candidates = []
     raw_results = _upstream_call_with_retry(
@@ -2336,7 +2326,3 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
     print(f"Starting Auralis Proxy Server on port {port}...")
     uvicorn.run(app, host="0.0.0.0", port=port)
-
-
-
-

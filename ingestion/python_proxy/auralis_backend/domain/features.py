@@ -5,7 +5,7 @@ from typing import Any, Dict
 from ..contracts import SearchRequest
 from .server_adapter import adapt_domain_server
 from .ranking import model_version
-from .user_state import build_home_state, build_similar_artists_state
+from .user_state import build_home_state
 
 
 def trim_text(value: str | None) -> str:
@@ -16,12 +16,6 @@ def build_home_profile(
     req: SearchRequest,
 ):
     return build_home_state(req)
-
-
-def build_similar_artists_profile(
-    req: SearchRequest,
-):
-    return build_similar_artists_state(req)
 
 
 def build_recommendation_model_version(

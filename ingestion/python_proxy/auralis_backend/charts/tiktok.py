@@ -1,5 +1,7 @@
-"""Save daily TikTok sound rankings from Apify's free allowance."""
+"""Read an optional local global edition. No remote chart jobs or credentials."""
 
+import hashlib
+import json
 from datetime import datetime
 import os
 from pathlib import Path
@@ -9,25 +11,12 @@ from threading import Lock, Thread
 import time
 from urllib.parse import urlsplit
 
+from .sound_match import prepare
 from ..recommend.turso_store import sqlite_temporarily_unavailable
 
-_API = "https://api.apify.com/v2"
 _RANGE = "tiktok:day"
 _DAY = 24 * 60 * 60
-_SECRET = Path("/run/neatie-secrets/apify-tiktok-token")
 _COVER_DOMAINS = ("tiktokcdn.com", "tiktokcdn-eu.com", "tiktokcdn-us.com")
-_SOURCES = {
-    "VN": ("s_actors~tiktok-trending-sounds-scraper", 0.12, {
-        "countries": ["VN"], "categories": ["All"], "sampleVideos": 1200,
-        "maxSounds": 25, "minVideos": 2, "downloadAudio": False,
-        "excludeOriginalSounds": False, "onlyNew": False, "monitorName": "neatie-vietnam",
-    }),
-    "GLOBAL": ("coregent~tiktok-sound-music-scraper", 0.01, {
-        "inputMode": "trending_viral", "maxSounds": 25, "maxVideosPerSound": 1,
-        "includeSoundSummary": True, "includeVideoFields": False,
-        "enrichCreators": False, "downloadCovers": False,
-    }),
-}
 
 
 def _sample_time(value):
@@ -80,7 +69,7 @@ def sound_edition(country, rows, now):
             rank, original = row.get("trendRank"), row.get("soundIsOriginal")
             thumbnail = _cover_url(row.get("soundCoverUrl"))
         if (not re.fullmatch(r"[0-9]{15,24}", sound_id) or sound_id in entries
-                or type(rank) is not int or not 1 <= rank <= 25 or rank in used_ranks
+                or type(rank) is not int or not 1 <= rank <= (25 if vietnam else 50) or rank in used_ranks
                 or not isinstance(title, str) or not title.strip() or not isinstance(url, str)):
             continue
         try:
@@ -90,6 +79,7 @@ def sound_edition(country, rows, now):
         if (parsed.scheme != "https" or parsed.netloc not in {"www.tiktok.com", "tiktok.com"}
                 or not re.fullmatch(r"/music/(?:[^/]+-)?" + sound_id, parsed.path)):
             continue
+        seconds = row.get("musicDurationSeconds" if vietnam else "soundDuration")
         entries[sound_id] = {
             "entity_key": f"tiktok:{sound_id}", "sound_id": sound_id,
             "sound_url": f"https://www.tiktok.com{parsed.path}",
@@ -97,6 +87,9 @@ def sound_edition(country, rows, now):
             **({"thumbnail": thumbnail} if thumbnail else {}),
             "chart_providers": ["tiktok"], "provider_ranks": {"tiktok": rank},
             "original_sound": original is True,
+            **({"clip_seconds": seconds} if type(seconds) is int and seconds > 0 else {}),
+            **({"usage_count": row["soundUsageCount"]}
+               if type(row.get("soundUsageCount")) is int and row["soundUsageCount"] >= 0 else {}),
             **({"videos_in_sample": plays} if vietnam else {}),
         }
         used_ranks.add(rank)
@@ -106,88 +99,64 @@ def sound_edition(country, rows, now):
     return sorted(entries.values(), key=lambda entry: entry["provider_ranks"]["tiktok"]), facts
 
 
+def personal_chart_enabled(scope):
+    """Scopes come from verified accounts. New users and guests default to denied."""
+    if not scope or scope.startswith("guest"):
+        return False
+    digest = hashlib.sha256(scope.encode()).hexdigest()
+    return digest in os.environ.get("NEATIE_TIKTOK_ACCOUNTS", "").split(",")
+
+
 class TikTokCharts:
     def __init__(self, server, repository):
         self._server = server
         self._repository = repository
-        self._token = os.environ.get("APIFY_API_TOKEN", "").strip()
-        if not self._token and _SECRET.is_file():
-            self._token = _SECRET.read_text(encoding="ascii").strip()
+        self._history = os.environ.get("NEATIE_TIKTOK_HISTORY", "").strip()
+        self._edition = os.environ.get("NEATIE_TIKTOK_EDITION", "").strip()
         self._lock = Lock()
         self._running = set()
         self._next_claim = {}
 
-    def _request(self, method, path, **kwargs):
-        response = getattr(self._server.upstream_http, method)(
-            _API + path, headers={"Authorization": f"Bearer {self._token}"},
-            timeout=(5, 14), allow_redirects=False, **kwargs,
-        )
-        response.raise_for_status()
-        return response.json()
-
-    def _recover_global_run(self, now, observed_at):
-        actor, _, inputs = _SOURCES["GLOBAL"]
-        runs = self._request("get", f"/acts/{actor}/runs",
-                             params={"status": "SUCCEEDED", "desc": "true", "limit": 4})["data"]["items"]
-        for run in runs:
-            finished = _sample_time(run.get("finishedAt"))
-            if not max(now - _DAY, observed_at) < finished <= now:
-                continue
-            store = run["defaultKeyValueStoreId"]
-            saved = self._request("get", f"/key-value-stores/{store}/records/INPUT")
-            if all(saved.get(key) == value for key, value in inputs.items()):
-                return run, finished
-        return None, 0
-
     def _refresh(self, country):
         try:
+            if country == "GLOBAL" and self._history:
+                from .regional import daily
+                return daily(self._server,self._repository,self._history)
+            if country != "GLOBAL" or not self._edition:
+                return
+            with Path(self._edition).open("rb") as stream:
+                raw = stream.read(2_000_001)
+            if len(raw) > 2_000_000:
+                return
+            edition = json.loads(raw)
             now = time.time()
+            observed = _sample_time(edition.get("date"))
+            rows = edition.get("rows")
+            if (edition.get("country") != country or not 0 <= now - observed < 2 * _DAY
+                    or not isinstance(rows, list) or not 25 <= len(rows) <= 50):
+                return
+            entries, facts = sound_edition(country, rows, now)
+            ranks = [entry["provider_ranks"]["tiktok"] for entry in entries]
+            if ranks != list(range(1, len(rows) + 1)):
+                return
             previous = self._repository.latest(country, _RANGE)
             earlier = (previous or {}).get("provider_status", {}).get("tiktok", {})
-            run, finished = None, 0
-            if country == "GLOBAL" and (previous or {}).get("generated_at", 0) <= now - _DAY:
-                run, finished = self._recover_global_run(now, earlier.get("observed_at", 0))
-            if run is None:
-                if not self._repository.claim_tiktok_refresh(country, now=now, interval=_DAY):
-                    with self._lock:
-                        self._next_claim[country] = now + 5 * 60
-                    return
-                with self._lock:
-                    self._next_claim[country] = now + _DAY
-                actor, cap, inputs = _SOURCES[country]
-                limits = self._request("get", "/users/me/limits")["data"]
-                if (limits["limits"]["maxMonthlyUsageUsd"] != 5
-                        or limits["current"]["monthlyUsageUsd"] + cap > 5):
-                    print(f"[EBB:tiktok-charts] market={country} result=allowance_guard", flush=True)
-                    return
-                run = self._request("post", f"/acts/{actor}/runs", json=inputs,
-                                    params={"maxTotalChargeUsd": cap, "timeout": 165})["data"]
-                deadline = time.monotonic() + 185
-                while run["status"] not in {"SUCCEEDED", "ABORTED", "FAILED", "TIMED-OUT"}:
-                    if time.monotonic() >= deadline:
+            if observed < earlier.get("observed_at", 0):
+                return
+            if observed == earlier.get("observed_at", 0):
+                if self._server is not None:
+                    prepare(self._server, self._repository, previous["entries"])
+                return
+            facts.update(observed_at=observed, edition=str(observed))
+            if self._server is not None:
+                prepare(self._server, self._repository, entries)
+                if previous and any(self._repository.sound_matches(previous["entries"], now).values()):
+                    if not any(self._repository.sound_matches(entries, now).values()):
                         return
-                    run = self._request("get", f'/actor-runs/{run["id"]}',
-                                        params={"waitForFinish": 8})["data"]
-                if run["status"] != "SUCCEEDED":
-                    print(f"[EBB:tiktok-charts] market={country} result={run['status']}", flush=True)
-                    return
-                finished = _sample_time(run.get("finishedAt"))
-            rows = self._request("get", f'/datasets/{run["defaultDatasetId"]}/items', params={"limit": 25})
-            now = time.time()
-            entries, facts = sound_edition(country, rows, now)
-            if not entries:
-                print(f"[EBB:tiktok-charts] market={country} result=empty_edition", flush=True)
-                return
-            if country == "VN" and facts["observed_at"] <= earlier.get("observed_at", 0):
-                return
-            if country == "GLOBAL":
-                facts["observed_at"] = finished or now
             for delay in (1, 3, 0):
                 try:
                     self._repository.publish(country=country, range_key=_RANGE, entries=entries,
                                              provider_status={"tiktok": facts})
-                    with self._lock:
-                        self._next_claim[country] = facts["observed_at"] + _DAY if country == "GLOBAL" else now + _DAY
                     break
                 except sqlite3.OperationalError as error:
                     # Only retry known lock collisions. An uncertain commit could already have published.
@@ -197,22 +166,66 @@ class TikTokCharts:
         except Exception as exc:
             print(f"[EBB:tiktok-charts] market={country} error={type(exc).__name__} "
                   f"database_code={getattr(exc, 'sqlite_errorname', '')}", flush=True)
-            with self._lock:
-                self._next_claim[country] = max(self._next_claim.get(country, 0), time.time() + 60)
         finally:
             with self._lock:
                 self._running.discard(country)
 
+    def schedule(self, country):
+        if country != "GLOBAL" or not (self._edition or self._history):
+            return False
+        with self._lock:
+            now = time.time()
+            if country not in self._running and self._next_claim.get(country, 0) <= now:
+                self._next_claim[country] = now + 600
+                self._running.add(country)
+                Thread(target=self._refresh, args=(country,), daemon=True).start()
+            return country in self._running
+
+    def _matched(self, snapshot, now):
+        entries = snapshot["entries"]
+        matches = self._repository.sound_matches(entries, now)
+        seen = set()
+        for row in entries:
+            match = matches.get(row["sound_id"])
+            if match and match["playable_source_id"] not in seen:
+                seen.add(match["playable_source_id"])
+                yield {**row, **match}
+            else:
+                yield row
+
+    def home_row(self):
+        """Saved playable subset only. Preserve the provider's rank, including gaps."""
+        from ..discovery.schema import DiscoveryRow
+
+        now = time.time()
+        snapshot = self._repository.latest("GLOBAL", _RANGE)
+        if not snapshot or now - snapshot["generated_at"] > 2 * _DAY:
+            return None
+        observed = snapshot["provider_status"].get("tiktok", {}).get("observed_at")
+        if not observed or not 0 <= now - observed < 2 * _DAY:
+            return None
+        tracks = []
+        for entry in self._matched(snapshot, now):
+            source = entry.get("playable_source_id")
+            if not source:
+                continue
+            tracks.append({**entry, "id": source, "videoId": source, "track_key": source,
+                           "channel": entry["artist"], "playable": True,
+                           "tiktok_rank": entry["provider_ranks"]["tiktok"],
+                           "playback": {"provider": "youtube", "source_id": source}})
+        if len(tracks) < 3:
+            return None
+        market = "MULTI" if snapshot["provider_status"]["tiktok"].get("method") == "regional_growth" else "GLOBAL"
+        return DiscoveryRow("tiktok-global", "Viral on TikTok", "tiktok_trending", "track",
+                            tracks, meta={"observed_at": observed, "market": market})
+
     def get(self, country, include_history):
         result = {"source": "tiktok", "country": country, "range": "day",
                   "entries": [], "status": "unavailable", "refreshing": False}
-        if country not in _SOURCES:
+        if country not in {"GLOBAL", "VN"}:
             return result
         now = time.time()
         with self._lock:
-            if self._token and country not in self._running and self._next_claim.get(country, 0) <= now:
-                self._running.add(country)
-                Thread(target=self._refresh, args=(country,), daemon=True).start()
             refreshing = country in self._running
         snapshot = self._repository.latest(country, _RANGE)
         result["refreshing"] = refreshing
@@ -225,17 +238,19 @@ class TikTokCharts:
             try:
                 history = self._repository.chart_history(
                     country=country, range_key=_RANGE, source="tiktok",
-                    latest=snapshot["generated_at"], limit=8,
+                    latest=snapshot["generated_at"], limit=8, entry_limit=100,
                 )
             except sqlite3.OperationalError as error:
                 if not sqlite_temporarily_unavailable(error):
                     raise
                 history_available = False
+        entries = self._matched(snapshot, now) if country == "GLOBAL" else snapshot["entries"]
+        observed = snapshot["provider_status"].get("tiktok", {}).get("observed_at", 0)
         result.update(
-            status="stale" if now - snapshot["generated_at"] > 2 * _DAY else "ready",
+            status="ready" if observed and 0 <= now - observed < 2 * _DAY else "stale",
             total_count=len(snapshot["entries"]),
             generated_at=snapshot["generated_at"], provider_status=snapshot["provider_status"],
-            entries=[{**row, "rank": row["provider_ranks"]["tiktok"]} for row in snapshot["entries"]],
+            entries=[{**row, "rank": row["provider_ranks"]["tiktok"]} for row in entries],
             chart_history=history, history_available=history_available,
         )
         return result

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from ..storage.postgres import db_available, get_connection
 from .feature_store import (
@@ -262,56 +262,4 @@ def warm_scene_graph_records(
     return {
         "artist_records": artist_count,
         "scene_records": scene_count,
-    }
-
-
-def expand_profile_scene_graph(
-    server: Any,
-    *,
-    artist_keys: Iterable[str],
-    scene_cluster_ids: Iterable[str],
-) -> Dict[str, Any]:
-    peer_artist_keys = set()
-    scene_artist_keys = set()
-    for artist_key in artist_keys or []:
-        record = load_artist_graph(server, _normalize_key(server, "artist", artist_key))
-        if not isinstance(record, dict):
-            continue
-        peer_artist_keys.update(
-            _normalize_key(server, "artist", item)
-            for item in list(record.get("peer_artist_ids") or [])[:12]
-            if _normalize_key(server, "artist", item)
-        )
-        for cluster_id in list(record.get("scene_cluster_ids") or [])[:8]:
-            scene_record = load_scene_cluster_graph(
-                server,
-                _normalize_key(server, "scene_cluster", cluster_id),
-            )
-            if not isinstance(scene_record, dict):
-                continue
-            scene_artist_keys.update(
-                _normalize_key(server, "artist", item)
-                for item in list(scene_record.get("artist_keys") or [])[:24]
-                if _normalize_key(server, "artist", item)
-            )
-    for cluster_id in scene_cluster_ids or []:
-        scene_record = load_scene_cluster_graph(
-            server,
-            _normalize_key(server, "scene_cluster", cluster_id),
-        )
-        if not isinstance(scene_record, dict):
-            continue
-        scene_artist_keys.update(
-            _normalize_key(server, "artist", item)
-            for item in list(scene_record.get("artist_keys") or [])[:24]
-            if _normalize_key(server, "artist", item)
-        )
-        peer_artist_keys.update(
-            _normalize_key(server, "artist", item)
-            for item in list(scene_record.get("peer_artist_ids") or [])[:24]
-            if _normalize_key(server, "artist", item)
-        )
-    return {
-        "peer_artist_keys": sorted(peer_artist_keys),
-        "scene_artist_keys": sorted(scene_artist_keys),
     }

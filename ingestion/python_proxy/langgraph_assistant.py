@@ -2342,42 +2342,33 @@ def _with_stage_timing(
     return diagnostics
 
 
-def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
-    if not LANGGRAPH_AVAILABLE:
-        raise RuntimeError(f"LangGraph is not available: {LANGGRAPH_IMPORT_ERROR}")
-    total_started_at = time.perf_counter()
-    fast_event_payload = _fast_event_playlist_response(req, deps)
-    if fast_event_payload is not None:
-        return fast_event_payload
-    fast_context_payload = _fast_context_playlist_response(req, deps)
-    if fast_context_payload is not None:
-        return fast_context_payload
-    if _looks_like_simple_conversation(getattr(req, "message", "")):
-        reply = deps["fallback_chat_reply"](req)
-        total_ms = int((time.perf_counter() - total_started_at) * 1000)
-        return {
-            "status": "success",
-            "mode": "conversation",
-            "reply": reply,
-            "follow_up_question": None,
-            "tracks": [],
-            "playlist_draft": None,
-            "target_playlist": None,
-            "playlist_options": [],
-            "fact_cards": [],
-            "source_links": [],
-            "clarification_options": [],
-            "action_type": "chat",
-            "diagnostics": {
-                "timings_ms": {"fast_conversation": total_ms},
-                "mode": "conversation",
-                "planned_tools": [],
-                "executed_tools": [],
-                "total_ms": total_ms,
-            },
-        }
+def _conversation_payload(reply: str) -> Dict[str, Any]:
+    return {
+        "status": "success",
+        "mode": "conversation",
+        "reply": reply,
+        "follow_up_question": None,
+        "tracks": [],
+        "playlist_draft": None,
+        "target_playlist": None,
+        "playlist_options": [],
+        "fact_cards": [],
+        "source_links": [],
+        "clarification_options": [],
+        "action_type": "chat",
+    }
 
-    def classify_intent(state: AssistantGraphState) -> AssistantGraphState:
+
+class _AssistantRun:
+    """One request's graph nodes and dependencies. Never shared between sessions."""
+
+    def __init__(self, req: Any, deps: Dict[str, Any], total_started_at: float):
+        self.req = req
+        self.deps = deps
+        self.total_started_at = total_started_at
+
+    def classify_intent(self, state: AssistantGraphState) -> AssistantGraphState:
+        req, deps = self.req, self.deps
         started_at = time.perf_counter()
         prompt = {
             "user_message": req.message,
@@ -2485,6 +2476,7 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
         )
         return {"classification": classification, "diagnostics": diagnostics}
 
+    @staticmethod
     def route_after_classification(state: AssistantGraphState) -> str:
         classification = state.get("classification") or {}
         if classification.get("tool_calls"):
@@ -2499,7 +2491,8 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
             return "retrieve_memory"
         return "finalize_direct_response"
 
-    def retrieve_memory(state: AssistantGraphState) -> AssistantGraphState:
+    def retrieve_memory(self, state: AssistantGraphState) -> AssistantGraphState:
+        req, deps = self.req, self.deps
         started_at = time.perf_counter()
         classification = state.get("classification") or {}
         queries = [req.message]
@@ -2517,7 +2510,8 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
         )
         return {"memory_hits": memory_hits, "diagnostics": diagnostics}
 
-    def execute_tools(state: AssistantGraphState) -> AssistantGraphState:
+    def execute_tools(self, state: AssistantGraphState) -> AssistantGraphState:
+        req, deps = self.req, self.deps
         started_at = time.perf_counter()
         classification = state.get("classification") or {}
         tool_calls = list(classification.get("tool_calls") or [])
@@ -2813,7 +2807,8 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
             "diagnostics": diagnostics,
         }
 
-    def synthesize_response(state: AssistantGraphState) -> AssistantGraphState:
+    def synthesize_response(self, state: AssistantGraphState) -> AssistantGraphState:
+        req, deps = self.req, self.deps
         started_at = time.perf_counter()
         classification = state.get("classification") or {}
         execution = state.get("execution") or {
@@ -2881,7 +2876,9 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
         )
         return {"response_payload": response_payload, "diagnostics": diagnostics}
 
-    def finalize_direct_response(state: AssistantGraphState) -> AssistantGraphState:
+    def finalize_direct_response(self, state: AssistantGraphState) -> AssistantGraphState:
+        req, deps = self.req, self.deps
+        total_started_at = self.total_started_at
         started_at = time.perf_counter()
         classification = state.get("classification") or {}
         reply = _trim_text(classification.get("reply")) or deps["fallback_chat_reply"](req)
@@ -2934,7 +2931,9 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
             "diagnostics": diagnostics,
         }
 
-    def finalize_payload(state: AssistantGraphState) -> AssistantGraphState:
+    def finalize_payload(self, state: AssistantGraphState) -> AssistantGraphState:
+        req, deps = self.req, self.deps
+        total_started_at = self.total_started_at
         started_at = time.perf_counter()
         if state.get("final_payload"):
             return {}
@@ -3219,7 +3218,9 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
         final_payload["diagnostics"] = diagnostics
         return {"final_payload": final_payload, "diagnostics": diagnostics}
 
-    def persist_memory(state: AssistantGraphState) -> AssistantGraphState:
+    def persist_memory(self, state: AssistantGraphState) -> AssistantGraphState:
+        req, deps = self.req, self.deps
+        total_started_at = self.total_started_at
         started_at = time.perf_counter()
         final_payload = state.get("final_payload") or {}
         execution = state.get("execution") or {"track_map": {}}
@@ -3254,18 +3255,44 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
         final_payload["diagnostics"] = diagnostics
         return {"diagnostics": diagnostics, "final_payload": final_payload}
 
+
+def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
+    if not LANGGRAPH_AVAILABLE:
+        raise RuntimeError(f"LangGraph is not available: {LANGGRAPH_IMPORT_ERROR}")
+    total_started_at = time.perf_counter()
+    fast_event_payload = _fast_event_playlist_response(req, deps)
+    if fast_event_payload is not None:
+        return fast_event_payload
+    fast_context_payload = _fast_context_playlist_response(req, deps)
+    if fast_context_payload is not None:
+        return fast_context_payload
+    if _looks_like_simple_conversation(getattr(req, "message", "")):
+        reply = deps["fallback_chat_reply"](req)
+        total_ms = int((time.perf_counter() - total_started_at) * 1000)
+        return {
+            **_conversation_payload(reply),
+            "diagnostics": {
+                "timings_ms": {"fast_conversation": total_ms},
+                "mode": "conversation",
+                "planned_tools": [],
+                "executed_tools": [],
+                "total_ms": total_ms,
+            },
+        }
+
+    run = _AssistantRun(req, deps, total_started_at)
     graph = StateGraph(AssistantGraphState)
-    graph.add_node("classify_intent", classify_intent)
-    graph.add_node("retrieve_memory", retrieve_memory)
-    graph.add_node("execute_tools", execute_tools)
-    graph.add_node("synthesize_response", synthesize_response)
-    graph.add_node("finalize_direct_response", finalize_direct_response)
-    graph.add_node("finalize_payload", finalize_payload)
-    graph.add_node("persist_memory", persist_memory)
+    graph.add_node("classify_intent", run.classify_intent)
+    graph.add_node("retrieve_memory", run.retrieve_memory)
+    graph.add_node("execute_tools", run.execute_tools)
+    graph.add_node("synthesize_response", run.synthesize_response)
+    graph.add_node("finalize_direct_response", run.finalize_direct_response)
+    graph.add_node("finalize_payload", run.finalize_payload)
+    graph.add_node("persist_memory", run.persist_memory)
     graph.add_edge(START, "classify_intent")
     graph.add_conditional_edges(
         "classify_intent",
-        route_after_classification,
+        run.route_after_classification,
         {
             "retrieve_memory": "retrieve_memory",
             "finalize_direct_response": "finalize_direct_response",
@@ -3315,17 +3342,4 @@ def run_langgraph_assistant(req: Any, deps: Dict[str, Any]) -> Dict[str, Any]:
         )
     else:
         result = compiled.invoke(initial_state)
-    return result.get("final_payload") or {
-        "status": "success",
-        "mode": "conversation",
-        "reply": deps["fallback_chat_reply"](req),
-        "follow_up_question": None,
-        "tracks": [],
-        "playlist_draft": None,
-        "target_playlist": None,
-        "playlist_options": [],
-        "fact_cards": [],
-        "source_links": [],
-        "clarification_options": [],
-        "action_type": "chat",
-    }
+    return result.get("final_payload") or _conversation_payload(deps["fallback_chat_reply"](req))

@@ -47,6 +47,7 @@ _CLIENT_TRACK_FIELDS = {
     "release_date",
     "recommendation_reason",
     "recommendation_chart_rank_gain",
+    "tiktok_rank",
     "related_to_track",
     "related_to_artist",
     "listening_seed_title",

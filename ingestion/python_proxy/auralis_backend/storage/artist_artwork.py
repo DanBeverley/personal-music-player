@@ -652,15 +652,6 @@ def entity_artwork_token(
     )
 
 
-def entity_artwork_path(
-    item: Dict[str, Any],
-    *,
-    entity_type: str,
-) -> str:
-    token = entity_artwork_token(item, entity_type=entity_type)
-    return f"/entity_artwork/{token}" if token else ""
-
-
 def _entity_artwork_source_urls(
     item: Dict[str, Any],
     *,
@@ -986,27 +977,6 @@ def schedule_entity_artwork_cache(
 
     _EXECUTOR.submit(run)
     return True
-
-
-def attach_entity_artwork_proxy(
-    server: Any,
-    item: Dict[str, Any],
-    *,
-    entity_type: str,
-) -> Dict[str, Any]:
-    """Compatibility wrapper; no proxy is attached until bytes exist."""
-    updated = attach_cached_entity_artwork(
-        server,
-        item,
-        entity_type=entity_type,
-    )
-    if not _clean(updated.get("thumbnail")).startswith("/entity_artwork/"):
-        schedule_entity_artwork_cache(
-            server,
-            updated,
-            entity_type=entity_type,
-        )
-    return updated
 
 
 def read_entity_artwork(

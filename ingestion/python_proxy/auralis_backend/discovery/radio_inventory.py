@@ -1,14 +1,10 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping
-import json
-import time
-from ..recommend.store_runtime import open_recommendation_store_connection
 from ..storage.artist_artwork import artist_artwork_token
 from .candidates import artist_name
 from .config import POPULAR_RADIO_CARD_MIN_TRACKS
 from .inventory import canonical_item_identity
-from ..storage.inventory_codec import decode_inventory_payload
 
 
 RADIO_INVENTORY_NAMESPACE = "discovery_artist_radio_inventory"
@@ -169,49 +165,3 @@ def _from_payload(payload: Dict[str, Any] | None) -> ArtistRadioInventory | None
         reservoir_cards=[dict(card) for card in payload.get("reservoir_cards") or payload.get("cards") or [] if isinstance(card, dict)],
         diagnostics=dict(payload.get("diagnostics") or {}),
     )
-
-
-def artist_radio_inventory_from_payload(
-    payload: Dict[str, Any] | None,
-) -> ArtistRadioInventory | None:
-    """Deserialize one radio reservoir from durable Home storage."""
-
-    return _from_payload(payload)
-
-
-def load_artist_radio_inventory(
-    server: Any,
-    user_scope_id: str,
-    *,
-    profile_fingerprint: str = "",
-    allow_profile_mismatch: bool = False,
-    allow_expired: bool = False,
-) -> ArtistRadioInventory | None:
-    try:
-        connection = open_recommendation_store_connection(server)
-        row = connection.execute(
-            "SELECT payload_json FROM recommendation_feature_store WHERE namespace = ? AND entity_id = ?",
-            [RADIO_INVENTORY_NAMESPACE, _key(user_scope_id)],
-        ).fetchone()
-    except Exception:
-        return None
-    finally:
-        try:
-            connection.close()
-        except Exception:
-            pass
-    if row is None:
-        return None
-    try:
-        inventory = _from_payload(decode_inventory_payload(json.loads(row["payload_json"] or "{}"), "radio"))
-    except Exception:
-        return None
-    if inventory is None or (
-        profile_fingerprint
-        and inventory.profile_fingerprint != profile_fingerprint
-        and not allow_profile_mismatch
-    ):
-        return None
-    if inventory.expires_at <= time.time() and not allow_expired:
-        return None
-    return inventory

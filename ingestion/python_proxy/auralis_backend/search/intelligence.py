@@ -118,16 +118,6 @@ def search_match_key(value: str) -> str:
     return ' '.join(output)
 
 
-def query_is_artist(query: str, artist: str) -> bool:
-    left, right = search_match_key(query), search_match_key(artist)
-    for marker in ('artist', 'band', 'singer'):
-        if left == marker + ' ' + right or left == right + ' ' + marker:
-            return True
-    return bool(right and (left.replace(' ', '') == right.replace(' ', '')
-                          or len(left.split()) == len(right.split())
-                          and search_text_similarity(left, right) >= .90))
-
-
 def search_word_distance(a: str, b: str, limit: int = 2) -> int:
     """Bounded word edits, including adjacent transpositions."""
     if abs(len(a) - len(b)) > limit:
@@ -688,10 +678,6 @@ def annotate_source_identity(server: Any, item: Dict[str, Any]) -> Dict[str, Any
     return annotated
 
 
-def annotate_source_identities(server: Any, items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [annotate_canonical_entity(server, item) for item in items or [] if isinstance(item, dict)]
-
-
 def _entity_key(entity_type: str, item: Dict[str, Any]) -> str:
     explicit = _text(
         item.get("canonical_title_artist_identity")
@@ -1102,23 +1088,6 @@ def load_catalog_artist_records(
                     combined[metadata_key] = preferred[metadata_key]
             records[key] = combined
     return records
-
-
-def query_mentions_artist(query: str, artist: str) -> bool:
-    """Catalog popularity cannot turn a partial name into an artist query."""
-    query_tokens = search_match_key(query).split()
-    artist_tokens = search_match_key(artist).split()
-    if not artist_tokens:
-        return False
-    if ''.join(query_tokens) == ''.join(artist_tokens):
-        return True
-    exact = any(
-        query_tokens[i:i + len(artist_tokens)] == artist_tokens
-        for i in range(len(query_tokens) - len(artist_tokens) + 1))
-    typo = len(query_tokens) == len(artist_tokens) and all(
-        a == b or min(len(a), len(b)) >= 4 and SequenceMatcher(None, a, b).ratio() >= .88
-        for a, b in zip(query_tokens, artist_tokens))
-    return exact or typo
 
 
 def _intrinsic_catalog_prefix_matches(connection, query_key, entity_type, limit):

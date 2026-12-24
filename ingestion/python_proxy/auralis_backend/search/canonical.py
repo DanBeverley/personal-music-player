@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import re
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, Tuple
 
 from ..domain.catalog import (
     catalog_source_authority,
@@ -147,90 +146,6 @@ def source_popularity_score(server: SearchServerAdapter, item: Dict[str, Any]) -
     if "official" in text or "vevo" in text or "topic" in text:
         return 0.72
     return 0.0
-
-
-def source_official_artist_score(server: SearchServerAdapter, item: Dict[str, Any]) -> float:
-    text = server.normalize_text(
-        " ".join(
-            _text(item.get(key))
-            for key in ("artist", "channel", "author", "uploader", "uploader_id")
-        )
-    )
-    if not text:
-        return 0.0
-    score = 0.0
-    if "vevo" in text:
-        score += 1.35
-    if "official" in text:
-        score += 0.15 if source_is_self_labeled_official(server, item) else 0.95
-    if "topic" in text:
-        score += 0.9
-    if any(token in text for token in ("cover", "karaoke", "tribute", "piano", "instrumental")):
-        score -= 1.25
-    if source_is_self_labeled_official(server, item):
-        score -= 0.35
-    return score
-
-
-def source_artist_key(
-    server: SearchServerAdapter,
-    query: str,
-    item: Dict[str, Any] | None,
-) -> str:
-    if not isinstance(item, dict):
-        return ""
-    normalized_query = normalize_track_title(query)
-    raw_title = _text(item.get("title") or item.get("name"))
-    title_parts = re.split(r"\s+[-â€“â€”]\s+", raw_title, maxsplit=1)
-    if len(title_parts) == 2 and normalized_query:
-        prefix = normalize_track_title(title_parts[0])
-        suffix = normalize_track_title(title_parts[1])
-        if prefix and (suffix == normalized_query or normalized_query in suffix):
-            return prefix
-    artist = server.normalize_text(
-        item.get("channel")
-        or item.get("artist")
-        or item.get("author")
-        or item.get("uploader")
-        or ""
-    )
-    if not artist:
-        return ""
-    artist = re.sub(r"\b(official|topic|vevo|records|recordings|music)\b", " ", artist)
-    return re.sub(r"\s+", " ", artist).strip()
-
-
-def source_exact_title_diversity(
-    server: SearchServerAdapter,
-    query: str,
-    tracks: List[Dict[str, Any]],
-) -> int:
-    normalized_query = normalize_track_title(query)
-    artists = {
-        server.normalize_text(track.get("channel") or track.get("artist") or "")
-        for track in tracks or []
-        if normalize_track_title(track.get("title") or "") == normalized_query
-    }
-    artists.discard("")
-    return len(artists)
-
-
-def has_trusted_exact_source(
-    server: SearchServerAdapter,
-    query: str,
-    tracks: List[Dict[str, Any]],
-) -> bool:
-    normalized_query = normalize_track_title(query)
-    if not normalized_query:
-        return False
-    for track in tracks or []:
-        if normalize_track_title(track.get("title") or "") != normalized_query:
-            continue
-        if source_quality_score(server, track) >= 1.0:
-            return True
-        if source_popularity_score(server, track) >= 0.72:
-            return True
-    return False
 
 
 def _split_artist_title(raw_title: str) -> Tuple[str, str]:
